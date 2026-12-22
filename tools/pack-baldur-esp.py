@@ -76,11 +76,11 @@ def main() -> None:
     board = tomllib.loads((ROOT / "boards/baldur/board.toml").read_text(encoding="utf-8"))
     gop = tomllib.loads((ROOT / "boards/baldur/gop.toml").read_text(encoding="utf-8"))
 
-    # Match baldur-adt.dts memory@8c0000000 (13 GiB clean high-DDR banks):
-    # - 8.0 GiB (0x200000000) managed window (WindowSize.h max without XNU/boot_b rebuild)
+    # Match baldur-adt.dts memory@8c0000000 (13 GiB clean high-DDR bank):
+    # - 12.75 GiB (0x330000000) managed window (leaves 256 MiB headroom for UEFI DXE; requires updated boot_b DarwinBoot)
     board.setdefault("payload", {})["dram_size"] = "0x340000000"
     p_adt = board["payload"].setdefault("adt", {})
-    p_adt["owned_memory_size"] = "0x200000000"
+    p_adt["owned_memory_size"] = "0x330000000"
     p_adt["root_match_volume_uuid"] = root_uuid
     p_adt["packed_data_ramdisk"] = True
     p_adt["persistent_data"] = True

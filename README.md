@@ -24,7 +24,7 @@
 | 子系统 / 功能 | 硬件芯片 / 总线 | 当前状态 | 实机表现与说明 |
 | --- | --- | :---: | --- |
 | **CPU / SMP 多核** | Qualcomm SM8850 (8 核 Oryon) | ✅ 可用 | 8 核全开；Cinebench 2026 实测 **单核 229 pts / 多核 1055 pts** |
-| **内存 (RAM)** | 16 GiB LPDDR5X | ⚠️ 部分可用 | 当前 XNU 可管理窗口为 **8.0 GiB**（高地址干净 DDR 区域 `0x8c0000000` 起，系统可用约 7.5–8 GiB） |
+| **内存 (RAM)** | 16 GiB LPDDR5X | ✅ 可用 | XNU 可管理窗口已提升至 **12.75 GiB**（`0x330000000`，位于高地址干净 13 GiB DDR 区域 `0x8C0000000..0xC00000000`；低 3 GiB 为高通 TZ/ADSP/Modem/帧缓冲保留区，需同步更新 `boot_b`） |
 | **内置存储 (UFS 4.1)** | Qualcomm UFSHC (`0x1d84000`, SMMU SID `0x60`) | ✅ 可用 | 原生 `NativeUfs` 读写 LUN0 `macos` APFS 持久化系统盘与 `macos_nvram` 诊断分区 |
 | **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **165Hz 原生刷新率**工作正常，支持菜单栏 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
 | **硬件背光控制** | Awinic AW99706A (`I2C12 / GPIO 208-209 @ 0x76`) | ✅ 已接入 | `BaldurBacklight` 原生接入 macOS 控制中心亮度滑块，息屏物理关断背光（`CFGD=0x00`） |

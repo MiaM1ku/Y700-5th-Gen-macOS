@@ -77,9 +77,8 @@ gMemoryDescriptor[] = {
   {"DXE_Heap",           0xB8000000, 0x0A000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   // 0xF0000000..0xF3800000 (56 MiB): ends cleanly at TRUST_UI_VM_REGION (0xF3800000).
   {"XNU_Payload",        0xF0000000, 0x03800000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
-  // High DDR banks from live 16 GB TB-323FU FDT (5 GiB + 8 GiB = 13 GiB contiguous conventional RAM for DarwinBoot/XNU).
-  {"RAM_High_5G",       0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  {"RAM_High_8G",       0xA00000000, 0x200000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // High DDR bank from live 16 GB TB-323FU FDT (single 13 GiB contiguous conventional RAM span for DarwinBoot/XNU).
+  {"RAM_High_13G",      0x8C0000000, 0x340000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM_Base",          0x14680000, 0x0002A000, NoHob,  MMAP_IO, INITIALIZED, Conv, NS_DEVICE},

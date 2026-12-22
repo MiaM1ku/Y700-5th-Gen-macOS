@@ -1,5 +1,11 @@
 # 更新日志 (Changelog)
 
+## v0.2.1 (2026-12-23)
+
+- **解锁大内存窗口（8 GiB → 12.75 GiB）**：
+  - 将 `DarwinBoot` (`WindowSize.h`) 与 `devicetree.py` 内存窗口上限由 `0x200000000` (8 GiB) 放宽至 `0x400000000` (16 GiB)；
+  - 将 UEFI `MemoryMapLib.c` 高地址 DDR 合并为单段连续 13 GiB (`0x8C0000000 + 0x340000000`) 常规内存，并将 `pack-baldur-esp.py` 默认 `owned_memory_size` 提升至 `0x330000000`（**12.75 GiB**，为 UEFI DXE 留出 256 MiB 余量，需同步更新 `boot_b` 与 `macos_esp`）。
+
 ## v0.2.0 (2026-12-23)
 
 ### 重大重构与品牌统一
