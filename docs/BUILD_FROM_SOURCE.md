@@ -1,6 +1,6 @@
 # 从源码完整编译指南（Lenovo Legion Tab Y700 5th Gen / `baldur`）
 
-本指南说明如何在 **Linux（推荐 Ubuntu 24.04 x86_64，≥ 16 GiB RAM、≥ 120 GiB 可用磁盘）+ Docker** 环境下，从本仓库源码完整编译出可直接刷入 `macos_esp` 的 `baldur-macos-esp.img.gz`。
+本指南说明如何在 **x86_64 Linux（推荐 Ubuntu 24.04，≥ 8 核 CPU、≥ 16 GiB RAM、≥ 120 GiB 可用磁盘，启用 `/dev/kvm`）+ 系统级 Docker** 环境下，从本仓库源码编译出可直接刷入 `macos_esp` 的 `baldur-macos-esp.img.gz`，并说明 **KDK `25F84`** 与 **GitHub Actions CI** 的实际能力边界。
 
 ---
 
@@ -10,31 +10,59 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git python3 python3-pip docker.io dosfstools mtools device-tree-compiler gcc-aarch64-linux-gnu
-sudo usermod -aG docker "$USER"
+sudo apt-get install -y \
+  git python3 python3-pip python3-cryptography docker.io \
+  dosfstools mtools device-tree-compiler gcc-aarch64-linux-gnu \
+  gcc-13 7zip qemu-system-x86 busybox-static liblzfse1 libelf1t64
+sudo usermod -aG docker,kvm "$USER"
 ```
 
-### 2. 准备 `inputs/` 目录（需自行合法获取，仓库不包含专有文件）
+> **说明**：如果当前 Ubuntu 源没有 `libelf1t64`，请改安装 `libelf1`。`xnu-kit/tools/build` 的 Apple 链接器容器需要系统级 Docker（支持 `SYS_ADMIN`、`SYS_PTRACE` 与 `seccomp=unconfined`），不建议使用 rootless Docker 或 Podman。
 
-在仓库同级目录建立 `../inputs/`（或通过 `--inputs` 指定路径），放入以下文件：
+### 2. 准备 `../inputs/` 目录（仓库不包含专有文件）
 
-| 文件 / 目录 | 用途 |
-| --- | --- |
-| `MacOSX26.1.sdk/` | 编译 macOS ARM64e 用户态工具（`baldur-osk`、`sm8750-rotated`、`sm8750-wifi-*`） |
-| `iPhoneOS26.5.sdk/` | 编译 XNU 内核与原生 IOKit kext |
-| `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | XNU 构建与 KDK 符号/头文件 |
-| `CLTools-*.pkg` / `apple-codesign-*.tar.gz` | 交叉链接与 Mach-O 签名工具 |
-| `linux-image-6.14.0-29-generic_*.deb` | `build_volumes.py` 构建 APFS `Project` 叠加镜像用的 guest 内核 |
+在仓库同级目录建立 `../inputs/`（或通过 `--inputs` 指定路径）。各类输入的获取方式与校验来源如下：
+
+| 文件 / 目录 | 获取方式 | 用途与固定校验 |
+| --- | --- | --- |
+| `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | **可免登录直连镜像下载**（Dortania KdkSupportPkg）或 Apple Developer | 仅通过 `kdk-headers.py` 提取 XNU 12377 编译期私有头文件（固定 SHA-256 见 `xnu-kit/pins/kernel-build.lock.toml`） |
+| `iPhoneOS26.5.sdk/` | **需 Apple Developer 登录下载** `Xcode_26.5_Apple_silicon.xip` 并解包 | 编译 XNU `xnu-12377.121.6` 内核与原生 IOKit kext（`SDKSettings.json` SHA-256 `6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0`） |
+| `MacOSX26.1.sdk/` | **需 Apple Developer 登录下载** `Xcode_26.1_Apple_silicon.xip` 并解包 | 编译 macOS ARM64e 用户态组件（`baldur-osk`、`sm8750-rotated`、`sm8750-wifi-*`、`NativeAdrenoMetal`）与 `display-abi`（`SDKSettings.json` SHA-256 `5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff`） |
+| `CLTools-052-59890.pkg`、`apple-codesign-0.29.0`、`debs_20260608.zip` | **公开地址自动拉取**（`xnu-kit/tools/build` 自动下载并校验） | 交叉链接器、内核运行时与 Mach-O 签名工具 |
+| macOS 27.3（`26C5035r`）与 27.0.1（`26A434`）IPSW 组件 | **公开 CDN 自动按需分段拉取**（`xnu-kit/tools/fetch-inputs.py`，见 `xnu-kit/pins/apple.lock.toml`） | 提供 `kernelcache.release.mac17j`（`desktop_collection`）、`kernelcache.release.vma2`（`display_reference`）及构建系统卷所需的 OS / Cryptex 镜像 |
+| `linux-image-6.14.0-29-generic_*.deb` 等 3 个内核包 | **公开地址自动拉取**（见 `xnu-kit/pins/image-tools.lock.toml`） | `build_volumes.py` 与 `tools/build-baldur-project.py` 的 QEMU APFS 辅助虚拟机内核 |
+
+#### 2.1 下载并校验 KDK `26.5.2`（Build `25F84`）
+
+`xnu-kit/pins/kernel-build.lock.toml` 固定的 `[kdk]` 正是 `Kernel_Debug_Kit_26.5.2_build_25F84.dmg`。可直接从 Dortania 镜像拉取并与固定 SHA-256 核对，无需 Apple Developer 登录：
+
+```bash
+mkdir -p ../inputs
+curl -fL --retry 3 \
+  -o ../inputs/Kernel_Debug_Kit_26.5.2_build_25F84.dmg \
+  "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+echo "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab  ../inputs/Kernel_Debug_Kit_26.5.2_build_25F84.dmg" | sha256sum -c -
+```
+
+#### 2.2 在 Linux 上解包 Xcode SDK
+
+从 Apple Developer 下载 `Xcode_26.5_Apple_silicon.xip` 与 `Xcode_26.1_Apple_silicon.xip` 后，直接用仓库脚本解包并校验 `SDKSettings.json`：
+
+```bash
+python3 ./xnu-kit/tools/apple-sdk --inputs ../inputs \
+  /path/to/Xcode_26.5_Apple_silicon.xip \
+  /path/to/Xcode_26.1_Apple_silicon.xip
+```
 
 ### 3. 从本机提取厂商固件（放入 `build/baldur-fw/`）
 
-在已 Root 的 TB-323FU Android 系统中提取以下固件文件并放置到对应路径：
+在已 Root 的 `TB-323FU` Android 系统中提取以下固件文件并放置到对应路径：
 
 | 路径 | 来源 |
 | --- | --- |
-| `build/baldur-fw/WCN7860/` | `amss20.bin`, `phy_ucode20.elf`, `aux_ucode20.elf`, `bdwlan.elf`, `regdb.bin`, `qdss_trace_config_v2.cfg` |
+| `build/baldur-fw/WCN7860/` | `amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` |
 | `build/baldur-fw/touch/novatek_ts_fw.bin` | 本机 `/vendor/firmware/novatek_ts_fw.bin` |
-| `build/baldur-fw/baldur-sensors-fallback.pack` | 用 `tools/baldur-pack-sensors.c` 打包本机 `/mnt/vendor/persist/sensors/` 与 `/vendor/etc/sensors/` |
+| `build/baldur-fw/baldur-sensors-fallback.pack` | 使用 `tools/baldur-pack-sensors.c` 打包本机 `/mnt/vendor/persist/sensors/` 与 `/vendor/etc/sensors/` |
 
 ---
 
@@ -53,7 +81,7 @@ python3 firmware/baldur/validate_memory_map.py
 bash tools/build-baldur-uefi.sh
 ```
 
-输出位于 `build/uefi/`，将纯内核载荷通过本机原厂 `boot` 备份重打包后写入 `boot_b`。
+输出位于 `build/uefi/`。重打包 `boot-baldur-uefi-v4.img` 时，必须使用目标机本机备份的 `boot_a` 作为底座，再写入 `boot_b`。
 
 ---
 
@@ -66,6 +94,7 @@ bash tools/build-baldur-uefi.sh
 ./xnu-kit/tools/build wifi       --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 ./xnu-kit/tools/build rotate     --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 
+mkdir -p build/xnu build/baldur-fw/userland
 cp -f build/xnu-sm8850/kernelcollection-persistent.bin build/xnu/kernelcollection.bin
 cp -f build/xnu-sm8850/rotate/install/usr/local/libexec/sm8750-rotated build/baldur-fw/userland/sm8750-rotated
 ```
@@ -88,6 +117,7 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
 ### 3. 编译 Android 端安全切槽工具（`baldur-set-tries1`）
 
 ```bash
+mkdir -p build/release
 aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o build/release/baldur-set-tries1 tools/baldur-set-tries1.c
 ```
 
@@ -129,4 +159,33 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
 ```
 
-完成后即可按 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md) 刷入设备。
+完成后可按 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md) 或 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 刷入设备。
+
+---
+
+## 六、GitHub Actions CI 与 KDK `25F84` 能力边界
+
+本仓库支持通过 Dortania 镜像 URL（`Kernel_Debug_Kit_26.5.2_build_25F84.dmg`）免登录下载并校验 KDK `25F84`，但在 GitHub Actions 环境中必须明确区分 **KDK `25F84` 能提供什么** 与 **它不能提供什么**。
+
+### 1. KDK `25F84` 在构建链中的真实作用
+
+| 项目 | KDK `25F84`（macOS `26.5.2`）能否提供 | 技术说明 |
+| --- | :---: | --- |
+| XNU 12377 编译期私有头文件 | **可以** | `xnu-kit/tools/build-support/kdk-headers.py` 仅从 `KDK_SDK.pkg/Payload` 与 `KDK.pkg/Payload` 提取 `CoreEntitlements`、`TrustCache`、`CodeSignature`、`TrustedExecutionMonitor` 四个头文件目录作为 headers-only `KDKROOT`。该脚本刻意跳过 KDK 静态库（`.a`）与 `25F84` 内核二进制。 |
+| 最终 macOS 27.3（`26C5035r`）KernelCollection 底座 | **不能** | 目标运行系统是 **macOS 27.3（`26C5035r` / `Mac17,11`）**，不是 `26.5.2`。链接最终 fileset `kernelcollection-persistent.bin` 必须依赖 `26C5035r` IPSW 的 `kernelcache.release.mac17j`（`desktop_collection`）与 `26A434` 的 `kernelcache.release.vma2`（`display_reference`），由 `xnu-kit/tools/fetch-inputs.py` 从 Apple CDN 自动分段拉取。 |
+| `iPhoneOS26.5.sdk` 与 `MacOSX26.1.sdk` | **不能** | 这两份 SDK 分别来自 Xcode 26.5 与 Xcode 26.1，必须登录 Apple Developer 下载并由 `xnu-kit/tools/apple-sdk` 解包；KDK `25F84` 不包含这两份 SDK。 |
+| 本机闭源厂商固件（`build/baldur-fw/`） | **不能** | WCN7860 Wi-Fi/BT 固件、NT36536 触控固件与传感器校准包必须从本机 `TB-323FU` 提取，不进入 Git 仓库。 |
+| GitHub 免费托管 `ubuntu-24.04` Runner 直接端到端出包 | **不能** | `xnu-kit/tools/build-support/preflight.py` 要求 **≥ 8 vCPU**、**≥ 14 GiB 容器内存**、**≥ 75 GiB 可用磁盘**（首次编译）、支持 `SYS_ADMIN`/`SYS_PTRACE`/`seccomp=unconfined` 的 Docker 守护进程以及 **`/dev/kvm`**（APFS 辅助虚拟机）。GitHub 免费托管 Runner 仅提供 4 vCPU、受限磁盘且默认无上述 Xcode SDK 与 `/dev/kvm` 完整环境。 |
+
+### 2. 仓库已配置的两套 GitHub Actions 工作流
+
+1. **`.github/workflows/ci.yml`（默认托管 Runner 轻量校验 + 可选 KDK `25F84` 头文件提取验证）**：
+   - 每次 `push` / `pull_request` 仅执行快速离线验证：板级契约检查、UEFI 内存图校验、`baldur-adt.dts` 编译、Python 语法检查、`baldur-pack-sensors` 与 `baldur-set-tries1` 编译、以及旧代号门禁。
+   - 在 GitHub Actions 页面手动触发 `workflow_dispatch` 并勾选 `verify_kdk_headers: true` 时，会在标准 `ubuntu-24.04` 托管 Runner 上通过 Dortania 镜像拉取 `Kernel_Debug_Kit_26.5.2_build_25F84.dmg`，核对 `xnu-kit/pins/kernel-build.lock.toml` 固定的 SHA-256，并实测 `kdk-headers.py` 提取全部 4 个私有头文件模块（不影响日常提交速度）。
+2. **`.github/workflows/build-baldur.yml`（仅手动触发的自托管 x86_64 Linux Runner 完整构建流水线）**：
+   - 面向用户自己搭建的 x86_64 Linux 自托管 Runner（满足 ≥ 8 vCPU、系统 Docker、`/dev/kvm`，并在 `inputs_dir` 中预先放入 `iPhoneOS26.5.sdk` 与 `MacOSX26.1.sdk`）。
+   - 支持三种构建档位：
+     - `kdk-and-preflight`：自动下载并校验 KDK `25F84` 到 `inputs_dir`，校验两份 Xcode SDK 的 `SDKSettings.json` SHA-256、Docker 与主机环境。
+     - `xnu-collection`：在预检基础上自动拉取 `26C5035r` `kernelcache.release.mac17j` 并编译 `collection`、`wifi`、`rotate`。
+     - `full-esp`：在自托管 Runner 已放置 `build/baldur-fw/` 与 `build/macos-volumes/volumes/` 的前提下，编译 `baldur-osk`、更新 TrustCache、生成 `scratch-project.img` 与 1 GiB `build/release/baldur-macos-esp.img.gz`。
+   - **合规保护**：工作流产物（Artifact）只上传 `SHA256SUMS*.txt` 校验清单，绝不将包含 Apple 或厂商专有二进制的镜像上传到 GitHub Actions。

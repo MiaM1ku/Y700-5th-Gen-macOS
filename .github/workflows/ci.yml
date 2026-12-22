@@ -5,6 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      verify_kdk_headers:
+        description: 'Download pinned KDK 26.5.2 (25F84) DMG and verify headers-only extraction via kdk-headers.py'
+        type: boolean
+        required: false
+        default: false
+      kdk_url:
+        description: 'Direct download mirror URL for Kernel_Debug_Kit_26.5.2_build_25F84.dmg'
+        type: string
+        required: false
+        default: 'https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg'
 
 jobs:
   verify:
@@ -64,3 +76,47 @@ jobs:
               sys.exit(1)
           print("Zero unexpected legacy 'erhai' references.")
           PY
+
+  verify-kdk-headers:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_kdk_headers }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install 7zip for KDK DMG extraction
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq 7zip
+
+      - name: Fetch KDK 25F84 and verify headers-only KDKROOT extraction
+        env:
+          KDK_URL: ${{ inputs.kdk_url }}
+        run: |
+          set -euo pipefail
+          KDK_SHA256="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          pin = tomllib.loads(Path("xnu-kit/pins/kernel-build.lock.toml").read_text(encoding="utf-8"))
+          print(pin["kdk"]["sha256"])
+          PY
+          )"
+          echo "Pinned KDK 25F84 SHA-256: $KDK_SHA256"
+          python3 xnu-kit/tools/build-support/kdk-headers.py \
+            --url "$KDK_URL" \
+            --sha256 "$KDK_SHA256" \
+            --cache /tmp/kdk-cache \
+            /tmp/kdk-out
+          for mod in CoreEntitlements TrustCache CodeSignature TrustedExecutionMonitor; do
+            dir="/tmp/kdk-out/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/$mod"
+            test -d "$dir"
+            count="$(find "$dir" -type f -name '*.h' | wc -l)"
+            echo "$mod: $count headers"
+            test "$count" -gt 0
+          done
+          ks="/tmp/kdk-out/System/Library/KernelSupport/CoreEntitlements"
+          test -d "$ks"
+          ks_count="$(find "$ks" -type f -name '*.h' | wc -l)"
+          echo "KernelSupport/CoreEntitlements: $ks_count headers"
+          test "$ks_count" -gt 0
+          rm -rf /tmp/kdk-cache /tmp/kdk-out

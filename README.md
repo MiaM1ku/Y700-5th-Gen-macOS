@@ -6,7 +6,7 @@
 
 8.8 英寸 · 3040×1904 @ **165Hz** · **Adreno 840v2** · **UFS 4.1 持久化 APFS** · **免解 BL (`efisp`) 无损 Android ↔ macOS 双系统**
 
-[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [交流群](#交流群) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
+[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [Windows AI 一键装机提示词](docs/AI_WINDOWS_INSTALL_PROMPT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [交流群](#交流群) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
 
 </div>
 
@@ -23,27 +23,28 @@
 
 | 子系统 / 功能 | 硬件芯片 / 总线 | 当前状态 | 实机表现与说明 |
 | --- | --- | :---: | --- |
-| **CPU / SMP 多核** | Qualcomm SM8850 (8 核 Oryon) | ✅ 可用 | 8 核全开；Cinebench 2026 实测 **单核 229 pts / 多核 1055 pts** |
+| **CPU / SMP 多核与调频温控** | Qualcomm SM8850 (8 核 Oryon) | ✅ 可用 | 8 核全频运行（6×Perf 最高 3.63 GHz + 2×Prime 最高 4.61 GHz，PDP SCMI 动态调频 + 55 路 TSENS 温控）；**7-Zip (`7zz b`) 全频实测单核 7,492 MIPS（@ 4.39 GHz）/ 多核 42,452 MIPS（@ 3.68 GHz）**（Apple M2–M3 级别） |
 | **内存 (RAM)** | 16 GiB LPDDR5X | ✅ 可用 | 实机已验证 **12.5 GB 可用**（XNU 窗口 `12.75 GiB` = `0x330000000`，位于高地址干净 13 GiB DDR 区域 `0x8C0000000..0xC00000000`；低 3 GiB 为高通 TZ/ADSP/Modem/帧缓冲保留区，需同步更新 `boot_b`） |
 | **内置存储 (UFS 4.1)** | Qualcomm UFSHC (`0x1d84000`, SMMU SID `0x60`) | ✅ 可用 | 原生 `NativeUfs` 读写 LUN0 `macos` APFS 持久化系统盘与 `macos_nvram` 诊断分区 |
-| **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **165Hz 原生刷新率**工作正常，支持菜单栏 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
+| **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **60 / 90 / 120 / 165Hz 原生刷新率切换**（默认 165Hz）工作正常，支持 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
 | **硬件背光控制** | Awinic AW99706A (`I2C12 / GPIO 208-209 @ 0x76`) | ✅ 可用 | `BaldurBacklight` 实机已验证接入 macOS 控制中心亮度滑块，息屏物理关断背光（`CFGD=0x00`） |
-| **GPU 图形加速** | Adreno 840v2 (`chipid 0x44050a01`) | ⚠️ 部分可用 | `BaldurGpu` + `NativeAdrenoMetal` / Turnip 框架已挂载，桌面流畅 165Hz；复杂 Metal 3D 负载仍在持续完善 |
+| **GPU 图形加速** | Adreno 840v2 (`chipid 0x44050a31`) | ✅ 可用 | `BaldurGpu` + `NativeAdrenoMetal` 实机已验证硬件 Metal、**1200 MHz（18 OPP）动态 DCVS + TSENS5 温控**与硬件 IO 一致性（桌面 165Hz 流畅、零故障）；复杂 3D 与 IFPC/ACD 省电持续优化 |
 | **多点触控屏** | Novatek NT36536 (`SPI19 @ 0x1a80000`) | ✅ 可用 | 原生 10 点直触响应正常，四向旋屏坐标自动对齐；息屏自动屏蔽误触 |
-| **虚拟键盘 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | 类 iPadOS Liquid Glass **悬浮迷你 / 底部全宽停靠**双形态，含 `^C/^D/^L/^R/Home/End` 终端栏、Key Flicks 划键、输入框自动弹出与登录界面显示 |
+| **虚拟键盘 & 控制中心 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | Liquid Glass 控制中心与悬浮/停靠双形态虚拟键盘，支持旋转 HUD、动态音量键、外接 USB/蓝牙键盘自动隐藏 OSK 与 0% 空闲 CPU 占用 |
 | **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
 | **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL） |
 | **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
 | **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`） |
-| **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + UCSI Alt-Mode | ❌ 暂不支持 | 尚未适配 SM8850 DisplayPort Alt-Mode 与外接视频输出 |
+| **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + FSA4480 | 🔄 适配中 | 实机已打通 FSA4480 SBU 切换、PMIC-GLINK AltMode 事件、DP0 AUX 与外接显示器 256B EDID 读取；链路训练与 DPU 13 外接输出调试中 |
 | **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
-| **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD；**短按电源键**物理息屏/秒亮屏（无锁屏卡死）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
+| **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
+| **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD 并支持随旋屏动态换向；**短按电源键**息屏/亮屏；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
 | **扬声器 / 麦克风** | 2 × AW882xx + WCD9395 + ADSP | ❌ 暂不支持 | 尚未完成 SM8850 音频拓扑与功放驱动适配（可通过 USB/蓝牙音频过渡） |
-| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ❌ 暂不支持 | 待移植 SM8850 Iris VPU 4.0 固件加载与解码器 |
+| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | 🔄 适配中 | 已接入 SM8850 Iris 4.0 驱动与 VideoToolbox 虚拟化注册；固件按需拉起与硬件解码会话调试中 |
 | **摄像头 / 闪光灯** | CAMSS (S5KJN5 / GC08A8) | ❌ 暂不支持 | 未适配 |
 | **microSD 读卡器** | SDHCI | ❌ 暂不支持 | macOS 侧暂无 SDHCI 驱动（建议用于 Android/共享备份） |
-| **深度休眠 (S2idle)** | PSCI / RPMh | ❌ 暂不支持 | 当前短按电源键采用硬件背光关断 + 触控屏蔽（瞬时唤醒、不断网、不触发锁屏卡死） |
+| **深度休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | 🔄 适配中 | 8 核 PSCI `ret` 运行期 cpuidle 已实机验证；S2idle 休眠唤醒后的 USB OTG 恢复与锁屏交互正在修复 |
 
 ---
 
@@ -53,11 +54,11 @@
 
 ### 1. 首次装机（0 → 1）
 
-详见完整图文步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)，核心步骤：
+详见完整步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)；仅使用 Windows 电脑的用户可直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](docs/AI_WINDOWS_INSTALL_PROMPT.md) 中的提示词交给 AI 助手按安全门控分步执行。核心步骤：
 
-1. **9008 全量备份**：备份除 `userdata` 外的全部关键分区（尤其是 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`）。
-2. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，禁用系统 OTA。
-3. **划分 UFS LUN0 分区**：保持 `userdata` 之前的 15 个原厂分区一字节不动，切分出 `macos_esp` (1 GiB)、`macos_nvram` (4–8 MiB)、`macos` (≥ 64 GiB APFS)。
+1. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
+2. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA。
+3. **图形化划分 UFS LUN0 分区**：使用 **紫罗兰工具箱** 或 **LTBox** 缩小 `userdata`（不要手动计算 LBA，不动 `userdata` 之前的任何原厂分区），依次新建 `macos_esp`（1 GiB，FAT32）、`macos_nvram`（8 MiB，兼容 4–8 MiB）、`macos`（≥ 64 GiB APFS，建议 128 GiB）。
 4. **写入 `boot_b`（SM8850 UEFI）与 `macos` 系统盘**，再刷入最新版 `baldur-macos-esp.img.gz`。
 
 ### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）
@@ -102,16 +103,16 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 
 ```text
 .
-├── .github/workflows/        # CI 校验与自动 Release 发布流水线
+├── .github/workflows/        # CI 校验、KDK 25F84 头文件验证、自托管构建与自动 Release
 ├── boards/baldur/            # TB-323FU (baldur) 板级契约、ADT DTS、16GB 内存表、GOP 配置
 ├── firmware/baldur/          # SM8850 Mu-Silicium UEFI (baldurPkg) 与内存映射校验器
 ├── xnu-kit/                  # XNU 12377.121.6 补丁集、SM8850/Baldur 全部内核驱动与用户态服务
 │   ├── drivers/board/baldur/ # BaldurBacklight (AW99706A)、BaldurButtons、BaldurTouch (NT36536)
-│   ├── drivers/soc/          # BaldurGpu (Adreno 840)、Sm8750Wifi/BT/UsbHost/Sensors/Power/Ufs
-│   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列
+│   ├── drivers/soc/          # BaldurGpu (Adreno 840)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
+│   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列（含 PMK8850 RTC / PSCI cpuidle）
 │   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
 ├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本
-├── docs/                     # 刷机、双系统、免解 BL、源码编译文档
+├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词与源码编译文档
 ├── PORTING_STATUS.md         # 逐子系统技术架构与移植状态
 ├── CHANGELOG.md              # 版本变更记录
 └── AGENTS.md                 # AI 助手操作红线规范

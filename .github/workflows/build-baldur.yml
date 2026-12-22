@@ -1,0 +1,234 @@
+name: Self-Hosted Baldur Build
+
+# Manual-only workflow for a self-hosted x86_64 Linux builder (>=8 vCPU, >=16 GiB RAM,
+# >=75 GiB free disk, system Docker daemon with SYS_ADMIN/SYS_PTRACE/seccomp=unconfined,
+# /dev/kvm, and pre-staged iPhoneOS26.5.sdk + MacOSX26.1.sdk).
+#
+# Why this cannot run end-to-end on free GitHub-hosted ubuntu-24.04 runners:
+#   1. KDK 26.5.2 (25F84) only supplies 4 private header modules for XNU 12377 compilation.
+#   2. Linking the macOS 27.3 (26C5035r) KernelCollection still requires Xcode SDKs
+#      (Apple Developer login-gated), 26C5035r IPSW desktop_collection, and local vendor
+#      firmware extracted from TB-323FU.
+#   3. No Apple or vendor proprietary binaries are ever uploaded as workflow artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'Self-hosted x86_64 Linux runner label'
+        type: string
+        required: true
+        default: 'self-hosted'
+      inputs_dir:
+        description: 'Host directory containing iPhoneOS26.5.sdk and MacOSX26.1.sdk'
+        type: string
+        required: true
+        default: '../inputs'
+      kdk_url:
+        description: 'Direct download mirror for pinned KDK 26.5.2 (25F84) DMG'
+        type: string
+        required: true
+        default: 'https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg'
+      output_dir:
+        description: 'Persistent xnu-kit build output directory (relative to repo root)'
+        type: string
+        required: true
+        default: 'build/xnu-sm8850'
+      build_target:
+        description: 'Build stage to run on the self-hosted runner'
+        type: choice
+        required: true
+        default: 'xnu-collection'
+        options:
+          - kdk-and-preflight
+          - xnu-collection
+          - full-esp
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner_label }}
+    steps:
+      # clean: false preserves pre-staged build/baldur-fw/ and build/macos-volumes/ on self-hosted runners.
+      - name: Checkout repository (preserve local build inputs)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Validate Baldur board contract and memory map
+        run: |
+          python3 tools/check-board-contract.py
+          python3 firmware/baldur/validate_memory_map.py
+
+      - name: Ensure pinned KDK 25F84 DMG is staged and SHA-256 verified
+        env:
+          INPUTS_DIR: ${{ inputs.inputs_dir }}
+          KDK_URL: ${{ inputs.kdk_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$INPUTS_DIR"
+          read -r KDK_FILE KDK_SHA256 <<<"$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          pin = tomllib.loads(Path("xnu-kit/pins/kernel-build.lock.toml").read_text(encoding="utf-8"))
+          print(pin["kdk"]["filename"], pin["kdk"]["sha256"])
+          PY
+          )"
+          DEST="$INPUTS_DIR/$KDK_FILE"
+          if [ -f "$DEST" ] && printf '%s  %s\n' "$KDK_SHA256" "$DEST" | sha256sum -c --status -; then
+            echo "KDK already present and verified: $DEST"
+          else
+            echo "Downloading $KDK_FILE from $KDK_URL"
+            PART="$DEST.part"
+            rm -f "$PART"
+            curl -fL --retry 3 --retry-delay 5 -o "$PART" "$KDK_URL"
+            printf '%s  %s\n' "$KDK_SHA256" "$PART" | sha256sum -c -
+            mv -f "$PART" "$DEST"
+            echo "KDK staged and verified: $DEST"
+          fi
+
+      - name: Verify Xcode SDKs, Docker daemon, and runner resources
+        env:
+          INPUTS_DIR: ${{ inputs.inputs_dir }}
+          BUILD_TARGET: ${{ inputs.build_target }}
+        run: |
+          set -euo pipefail
+          python3 - "$INPUTS_DIR" <<'PY'
+          import hashlib, sys, tomllib
+          from pathlib import Path
+
+          inputs = Path(sys.argv[1]).resolve()
+          pin = tomllib.loads(Path("xnu-kit/pins/kernel-build.lock.toml").read_text(encoding="utf-8"))
+          errors = []
+          for key, xcode in (("sdk", "Xcode 26.5"), ("mac_sdk", "Xcode 26.1")):
+              entry = pin[key]
+              settings = inputs / entry["directory"] / "SDKSettings.json"
+              if not settings.is_file():
+                  errors.append(
+                      f"Missing {entry['directory']} in {inputs}: KDK 25F84 cannot replace {xcode}. "
+                      f"Extract it with: python3 xnu-kit/tools/apple-sdk --inputs {inputs} <Xcode.xip>"
+                  )
+                  continue
+              actual = hashlib.sha256(settings.read_bytes()).hexdigest()
+              if actual != entry["settings_sha256"]:
+                  errors.append(
+                      f"SHA-256 mismatch for {settings}: got {actual}, expected {entry['settings_sha256']}"
+                  )
+              else:
+                  print(f"OK: {entry['directory']} verified")
+          if errors:
+              for e in errors:
+                  print("ERROR:", e, file=sys.stderr)
+              sys.exit(1)
+          PY
+          echo "Host CPUs: $(nproc)"
+          docker info --format 'Docker OK: {{.NCPU}} CPUs, {{.MemTotal}} B RAM'
+          if [ "$BUILD_TARGET" = "full-esp" ] && [ ! -r /dev/kvm -o ! -w /dev/kvm ]; then
+            echo "ERROR: /dev/kvm is required for full-esp APFS helper VM" >&2
+            exit 1
+          fi
+
+      - name: Build XNU 27.3 kernelcollection, wifi, and rotate
+        if: ${{ inputs.build_target == 'xnu-collection' || inputs.build_target == 'full-esp' }}
+        env:
+          INPUTS_DIR: ${{ inputs.inputs_dir }}
+          OUTPUT_DIR: ${{ inputs.output_dir }}
+        run: |
+          set -euo pipefail
+          ./xnu-kit/tools/build collection --persistent-data --output "$OUTPUT_DIR" --inputs "$INPUTS_DIR"
+          ./xnu-kit/tools/build wifi       --persistent-data --output "$OUTPUT_DIR" --inputs "$INPUTS_DIR"
+          ./xnu-kit/tools/build rotate     --persistent-data --output "$OUTPUT_DIR" --inputs "$INPUTS_DIR"
+          mkdir -p build/xnu build/baldur-fw/userland build/release
+          cp -f "$OUTPUT_DIR/kernelcollection-persistent.bin" build/xnu/kernelcollection.bin
+          cp -f "$OUTPUT_DIR/rotate/install/usr/local/libexec/sm8750-rotated" build/baldur-fw/userland/sm8750-rotated
+          sha256sum \
+            build/xnu/kernelcollection.bin \
+            build/baldur-fw/userland/sm8750-rotated \
+            > build/release/SHA256SUMS-xnu.txt
+          cat build/release/SHA256SUMS-xnu.txt
+
+      - name: Build baldur-osk, TrustCache, Project APFS, and 1 GiB macos_esp
+        if: ${{ inputs.build_target == 'full-esp' }}
+        env:
+          INPUTS_DIR: ${{ inputs.inputs_dir }}
+          OUTPUT_DIR: ${{ inputs.output_dir }}
+        run: |
+          set -euo pipefail
+          for req in \
+            build/baldur-fw/WCN7860/amss20.bin \
+            build/baldur-fw/touch/novatek_ts_fw.bin \
+            build/baldur-fw/baldur-sensors-fallback.pack \
+            build/macos-volumes/volumes/disk.json \
+            build/macos-volumes/volumes/apple.trustcache \
+            build/macos-volumes/volumes/scratch-disk.img; do
+            if [ ! -f "$req" ]; then
+              echo "ERROR: missing required local device/volume asset: $req" >&2
+              exit 1
+            fi
+          done
+
+          CONTAINER_IMAGE="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          pin = tomllib.loads(Path("xnu-kit/pins/kernel-build.lock.toml").read_text(encoding="utf-8"))
+          print(pin["container"]["image"])
+          PY
+          )"
+          INPUTS_ABS="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$INPUTS_DIR")"
+          REPO_ABS="$(pwd)"
+
+          docker run --rm \
+            -v "$REPO_ABS:/repo" \
+            -v "$INPUTS_ABS:/inputs:ro" \
+            "$CONTAINER_IMAGE" bash -lc '
+              set -euo pipefail
+              clang -target arm64-apple-macos15.0 -isysroot /inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -Wall -Wextra -fobjc-arc \
+                -framework Cocoa -framework CoreGraphics -framework CoreServices \
+                -framework ApplicationServices -framework IOKit -framework QuartzCore \
+                -Wl,-adhoc_codesign \
+                -o /repo/build/baldur-fw/userland/baldur-osk \
+                /repo/tools/baldur-osk/baldur-osk.m
+            '
+
+          python3 - "$OUTPUT_DIR" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "xnu-kit/tools/build-support")
+          import trustcache
+
+          root = pathlib.Path(".")
+          out_dir = root / sys.argv[1]
+          machos = [
+              root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
+              root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
+              out_dir / "wifi/install/usr/local/libexec/wcn7860-firmware",
+              out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-controls",
+              out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
+              out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-join",
+              root / "build/baldur-fw/userland/sm8750-rotated",
+              root / "build/baldur-fw/userland/baldur-osk",
+          ]
+          missing = [str(p) for p in machos if not p.is_file()]
+          if missing:
+              raise SystemExit("Missing Mach-O binaries for TrustCache:\n  " + "\n  ".join(missing))
+          hashes = [trustcache.cdhash(p) for p in machos]
+          orig = (root / "build/macos-volumes/volumes/apple.trustcache").read_bytes()
+          out = trustcache.trust_bundle(hashes, orig, namespace="org.baldur.trustcache")
+          (root / "build/baldur-fw/baldur.trustcache").write_bytes(out)
+          print(f"TrustCache updated: {len(hashes)} Mach-Os ({len(out)} bytes)")
+          PY
+
+          PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+          python3 tools/pack-baldur-esp.py
+          mkdir -p build/release
+          gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
+          sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
+          cat build/release/SHA256SUMS.txt
+          echo "Local ESP image ready on runner: $(pwd)/build/release/baldur-macos-esp.img.gz"
+
+      - name: Upload checksum summary only (no proprietary binaries)
+        if: ${{ inputs.build_target != 'kdk-and-preflight' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-build-checksums-${{ github.run_id }}
+          path: build/release/SHA256SUMS*.txt
+          if-no-files-found: ignore

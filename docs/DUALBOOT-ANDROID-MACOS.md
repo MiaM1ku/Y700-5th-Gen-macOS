@@ -1,41 +1,43 @@
-# Android + macOS 双系统方案（`android-macos` 布局，兼容锁 BL + `efisp`）
+# Android + macOS 双系统方案（`TB-323FU` / `baldur`，兼容锁 BL + `efisp`）
 
-## 1. 引导链设计（无需反复刷写 `boot_a`）
+## 1. 当前实机验证的引导链设计（A/B 双槽单次启动方案）
 
-已从 `TB-323FU_9008_ZUI_18.0.12.104(GLOBAL)` 的原厂 `boot.img` 实测确认：
-- 原厂 `boot.img` 为 **Android Boot Header v4**，分区总容量 **96.00 MiB**；
-- 内部原厂 Android GKI 内核仅占 **38.10 MiB**（`39,954,944` 字节），`ramdisk_size = 0`；
-- 剩余 **~57.9 MiB** 空间，完全足以与 `xnu-kit` 一样，通过 Stage 0（`~20 KiB`）+ SM8850 UEFI FD（`3 MiB`）与原厂 Android 内核**同装进 `boot_a`**（合计仅 ~41.2 MiB）。
+在 **拯救者 Y700 5代（`TB-323FU`，代号 `baldur`）** 上，项目当前采用 **锁 BL（LTBox `efisp`）+ A/B 双槽单次安全回退** 架构：
 
-配合 LTBox 写入 `efisp` 的 `gbl_root_baldur`，日常双系统切换流程如下：
+- **槽位 A（`boot_a`）**：完整保留原厂 Android（ZUI / ColorOS + KernelSU Root），日常升级 macOS 时完全不修改 `boot_a`。
+- **槽位 B（`boot_b`）**：存放基于本机原厂 `boot` 备份重打包的 96 MiB SM8850 UEFI 镜像（`boot-baldur-uefi-v4.img`，内置 `baldurPkg` + `UniXNU.efi`）。
+- **单次启动保护**：在 Android Root 下写入 `macos_esp` 后，通过 `IBootControl` 编号 `9` 切至槽位 B，并运行 `/data/local/tmp/baldur-set-tries1 /dev/block/sde` 将 `boot_b` 的剩余尝试次数设为 `1`（`tries=1, successful=0`），同时保证 `boot_a` 保持 `successful=1`。
 
 ```text
-开机 → XBL → ABL (锁 BL / 绿标, efisp 内存放行 boot_a)
-       └─ boot_a (Stage 0)
-            ├─ 关机充电 / Recovery 参数 ──→ 直接跳转内嵌的原厂 Android 内核
-            ├─ PMIC SDAM 一次性 Android 请求 ─→ 直接跳转内嵌的原厂 Android 内核
-            └─ 默认 / 音量键 ────────────→ SM8850 UEFI (baldurPkg) → UniXNU.efi 启动菜单
-                 ├─ macOS   → 从 macos_esp 读取 EFI/DARWIN/BOOT.BIN → DarwinBoot → XNU EL1
-                 └─ Android → 写 PMIC SDAM 一次性请求并重启 → Stage 0 直进原厂 Android
+开机 → XBL → ABL（锁 BL / 绿标，efisp 内存放行 boot_a / boot_b）
+       ├─ 默认（槽位 A，boot_a）──────→ 原厂 Android（ZUI / ColorOS + KernelSU）
+       └─ 单次切换（槽位 B，tries=1）─→ SM8850 UEFI (baldurPkg) → UniXNU.efi
+            ├─ macOS 27.3 ──→ 读取 macos_esp（kernel.macho / ADT / TrustCache / Project 叠加盘）→ XNU EL1
+            └─ 任意重启 / 异常 ──→ tries=1 耗尽，下次开机自动回退槽位 A（Android）
 ```
 
-此外建议将原厂 `boot_a` 额外备份一份到 `boot_b`（作为紧急回退备份；日常切换不改写 `boot_a` 和 `boot_b`）。
+> **说明（单槽 Stage 0 备选架构）**：实测 `TB-323FU_9008_ZUI_18.0.12.104(GLOBAL)` 原厂 `boot.img`（Android Boot Header v4，96.00 MiB）内含 38.10 MiB GKI 内核且 `ramdisk_size = 0`，剩余约 57.9 MiB 空间理论上支持将 Stage 0 与 UEFI 同装进 `boot_a`。但实机日常使用中，**A/B 双槽隔离方案**不会改动原厂 `boot_a`，回退链路更简单可靠，因此作为当前标准方案（详细操作见 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md)）。
+
+---
 
 ## 2. 内置 UFS（LUN 0）分区规划
 
-保持 `userdata_first_lba = 5921576` 之前的 **15 个原厂保护分区（含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动**，仅切分原 `userdata` 空间（首次缩小 `userdata` 需要 Android 恢复出厂设置一次，之后日常升级 macOS 均无损）：
+> **注意**：不要手动计算或输入 LBA 偏移量。请使用 **紫罗兰工具箱（Violet Toolbox）** 或 [LTBox](https://github.com/miner7222/LTBox) 的图形化 9008 分区功能，保持 `userdata` 之前的所有原厂保护分区（原厂 ZUI 为 15 个，ColorOS 17 为 13 个，含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动，仅缩小 `userdata` 并在其后方新建三个 macOS 分区。
 
-| 分区名 | 类型 | 推荐大小（512 GB 机型） | 推荐大小（256 GB 机型） | 用途 |
-| --- | --- | --- | --- | --- |
-| `userdata` | Android F2FS/ext4 | 按需（如 180–256 GiB） | 按需（如 96–128 GiB） | 原生 Android（ZUI）用户数据 |
-| `macos_esp` | EFI System (FAT32) | 1 GiB | 1 GiB | `UniXNU.efi`、`unixnu.toml`、`EFI/DARWIN/BOOT.BIN`、固件与校准文件 |
-| `macos_nvram` | 固定自定义 GUID | 8 MiB | 8 MiB | macOS NVRAM 预留分区 |
-| `macos` | Apple APFS | 剩余全部（≥ 64 GiB，建议 ≥ 128 GiB） | 剩余全部（≥ 64 GiB） | macOS 系统盘（ISC + 主容器 System/Data/Preboot/VM） |
+首次缩小 `userdata` 需要在 Recovery 格式化一次 `userdata`（清空一次 Android 用户数据）；完成后，后续更新 `macos_esp` 均 100% 无损。
 
-> 为什么不把 macOS 装在 microSD 卡上？
-> TB-323FU 内置 UFS 4.1 读写速度极高，且可直接复用 `UfsEspDxe` + `drivers/soc/ufs/` 驱动；而 microSD 默认仅 ~47 MB/s（校准后 ~90 MB/s），且目前 XNU 侧尚无现成 SDHCI 驱动。microSD 卡非常适合用来作为 **Android 与 macOS 共享的 exFAT 大容量数据盘**，或在调试期存放备份镜像。
+| 分区名 | 文件系统 | GPT Type GUID | 推荐大小（512 GB 机型） | 推荐大小（256 GB 机型） | 用途 |
+| --- | --- | --- | --- | --- | --- |
+| `userdata` | Android F2FS / ext4 | `1B81E7E6-F50D-419B-A739-2AEEF8DA3335` | 剩余空间（如 180–256 GiB） | 剩余空间（如 96–128 GiB） | 原厂 Android 用户数据 |
+| `macos_esp` | EFI System（FAT32，4096B 扇区） | `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` | **1 GiB**（1024 MiB） | **1 GiB**（1024 MiB） | `UniXNU` 配置、XNU 内核、ADT、TrustCache、Project 叠加盘 |
+| `macos_nvram` | Raw（固定自定义 GUID） | `7E0056A9-C6BC-4A77-BDBA-D5535F1C827B` | **8 MiB**（兼容 4–8 MiB） | **8 MiB**（兼容 4–8 MiB） | macOS NVRAM 与诊断日志回传分区 |
+| `macos` | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | **≥ 64 GiB**（建议 128 GiB） | **≥ 64 GiB** | macOS 27.3 主容器（Macintosh HD / Data / Preboot / VM） |
+
+> **说明（为什么不把 macOS 安装在 microSD 卡上）**：`TB-323FU` 内置 UFS 4.1 带宽远高于 microSD，且 XNU 侧已具备原生 `NativeUfs` 驱动；目前 macOS 侧尚无现成 SDHCI 驱动，microSD 更适合作为 Android 侧备份盘或 exFAT 大容量存储。
+
+---
 
 ## 3. 安全回退保障
 
-- **启动守卫**：macOS 若在 180 秒内未能拉起 `WindowServer`，Stage 0 自动计数并在下次启动回退到 `UniXNU.efi` 菜单（可一键进 Android）。
-- **紧急恢复 Android**：随时可在 `UniXNU.efi` 菜单选择 Android，或在极端异常下通过 LTBox 9008 刷回 `boot_a` 原厂备份。
+1. **自动单次切槽回退**：通过 `IBootControl` 切槽 B 并运行 `baldur-set-tries1 /dev/block/sde` 后，只要设备重启（无论从 macOS 菜单栏点击「重启到安卓」、在 `UniXNU` 菜单选择 `Restart to Android`，还是长按电源键强制重启），高通 ABL 都会因 `boot_b` 的 `tries=1` 耗尽而自动切回槽位 A（Android）。
+2. **完整 9008 兜底恢复**：在极端异常情况下，随时可以通过 **紫罗兰工具箱** 或 **LTBox** 进入 9008 模式恢复事先备份的原厂 `boot_a` 与 GPT 分区表。
