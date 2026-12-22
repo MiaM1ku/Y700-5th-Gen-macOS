@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Generate baldur first-boot desktop seed files + project.toml and build scratch-project.img."""
+from __future__ import annotations
+
+import hashlib
+import os
+import plistlib
+import struct
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+XNU_KIT = ROOT / "xnu-kit"
+FW = ROOT / "build/baldur-fw"
+SEED_DIR = FW / "firstboot-seed"
+
+USER = "baldur"
+PASSWORD = b"baldur"
+UID = 501
+GID = 20
+# Stable generated GUID so repeated project image rebuilds stay deterministic
+USER_GUID = "B41D0001-7005-4850-A840-000000000501"
+
+SKIP_PANES = (
+    "Accessibility AdditionalPrivacySettings Appearance AppleID AppStore Biometric Diagnostics "
+    "DisplayTone EnableLockdownMode FileVault iCloudDiagnostics iCloudStorage Intelligence Location "
+    "OSShowcase Privacy Restore Safety ScreenTime Siri SoftwareUpdate TermsOfAddress TextSize TOS "
+    "TouchIDPrompt UnlockWithWatch Wallpaper Welcome"
+).split()
+
+
+def write_bplist(path: Path, obj: object, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(obj, fmt=plistlib.FMT_BINARY))
+    os.chmod(path, mode)
+
+
+def kcpassword_encode(pw: bytes) -> bytes:
+    key = bytes.fromhex("7d895223d2bcddeaa3b91f")
+    padded = pw + b"\0"
+    padded += bytes(-len(padded) % 12)
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
+
+
+def build_seed_files() -> list[tuple[Path, str, int]]:
+    SEED_DIR.mkdir(parents=True, exist_ok=True)
+    files: list[tuple[Path, str, int]] = []
+
+    def add(src: Path, proj_path: str, mode: int) -> None:
+        files.append((src, proj_path, mode))
+
+    # 1. User record plist (SALTED-SHA512-PBKDF2 + DisabledTags;SecureToken)
+    salt = hashlib.sha256(b"baldur-y700-5th-salt-v1").digest()
+    rounds = 100000
+    verifier = hashlib.pbkdf2_hmac("sha512", PASSWORD, salt, rounds, 128)
+    shadow = plistlib.dumps(
+        {"SALTED-SHA512-PBKDF2": {"entropy": verifier, "iterations": rounds, "salt": salt}},
+        fmt=plistlib.FMT_BINARY,
+    )
+    user_record = {
+        "name": [USER],
+        "realname": ["Lenovo Y700"],
+        "uid": [str(UID)],
+        "gid": [str(GID)],
+        "home": [f"/Users/{USER}"],
+        "shell": ["/bin/zsh"],
+        "generateduid": [USER_GUID],
+        "passwd": ["********"],
+        "authentication_authority": [
+            ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
+            ";DisabledTags;SecureToken",
+        ],
+        "ShadowHashData": [shadow],
+    }
+    p_user = SEED_DIR / f"{USER}.plist"
+    write_bplist(p_user, user_record, 0o600)
+    add(p_user, f"opt/baldur/seed/{USER}.plist", 0o600)
+
+    # 2. SetupAssistant managed skip plist
+    p_setup = SEED_DIR / "com.apple.SetupAssistant.managed.plist"
+    write_bplist(p_setup, {"SkipSetupItems": SKIP_PANES}, 0o644)
+    add(p_setup, "opt/baldur/seed/com.apple.SetupAssistant.managed.plist", 0o644)
+
+    # 3. GlobalPreferences (Simplified Chinese + en-CN fallback)
+    p_global = SEED_DIR / "GlobalPreferences.plist"
+    write_bplist(p_global, {"AppleLanguages": ["zh-Hans-CN", "en-CN"], "AppleLocale": "zh_CN"}, 0o644)
+    add(p_global, "opt/baldur/seed/GlobalPreferences.plist", 0o644)
+
+    # 4. HIToolbox (ABC + Pinyin Simplified)
+    abc = {"InputSourceKind": "Keyboard Layout", "KeyboardLayout ID": 252, "KeyboardLayout Name": "ABC"}
+    hitoolbox = {
+        "AppleEnabledInputSources": [
+            abc,
+            {"Bundle ID": "com.apple.inputmethod.SCIM", "InputSourceKind": "Keyboard Input Method"},
+            {"Bundle ID": "com.apple.inputmethod.SCIM", "Input Mode": "com.apple.inputmethod.SCIM.ITABC", "InputSourceKind": "Input Mode"},
+        ],
+        "AppleSelectedInputSources": [abc],
+        "AppleCurrentKeyboardLayoutInputSourceID": "com.apple.keylayout.ABC",
+    }
+    p_hi = SEED_DIR / "com.apple.HIToolbox.plist"
+    write_bplist(p_hi, hitoolbox, 0o644)
+    add(p_hi, "opt/baldur/seed/com.apple.HIToolbox.plist", 0o644)
+
+    # 5. SoftwareUpdate (disable macOS OTA auto-check)
+    p_su = SEED_DIR / "com.apple.SoftwareUpdate.plist"
+    write_bplist(
+        p_su,
+        {
+            "AutomaticCheckEnabled": False,
+            "AutomaticDownload": False,
+            "AutomaticallyInstallMacOSUpdates": False,
+            "ConfigDataInstall": True,
+            "CriticalUpdateInstall": True,
+        },
+        0o644,
+    )
+    add(p_su, "opt/baldur/seed/com.apple.SoftwareUpdate.plist", 0o644)
+
+    # 6. UniversalAccess (baldur-osk replaces Apple's bulky Accessibility Keyboard)
+    kb_cfg = {"virtualKeyboardOnOff": False, "AssistiveControlType": 2}
+    p_ua = SEED_DIR / "com.apple.universalaccess.plist"
+    write_bplist(p_ua, {**kb_cfg, "virtualKeyboardEnabledByAccessibility": False}, 0o644)
+    add(p_ua, "opt/baldur/seed/com.apple.universalaccess.plist", 0o644)
+
+    # 7. loginwindow (autoLoginUser + virtual keyboard)
+    p_lw = SEED_DIR / "com.apple.loginwindow.plist"
+    write_bplist(
+        p_lw,
+        {
+            "autoLoginUser": USER,
+            "autoLoginUserScreenLocked": False,
+            "accessibilitySettings": kb_cfg,
+        },
+        0o644,
+    )
+    add(p_lw, "opt/baldur/seed/com.apple.loginwindow.plist", 0o644)
+
+    # 8. kcpassword
+    p_kc = SEED_DIR / "kcpassword"
+    p_kc.write_bytes(kcpassword_encode(PASSWORD))
+    os.chmod(p_kc, 0o600)
+    add(p_kc, "opt/baldur/seed/kcpassword", 0o600)
+
+    # 9. disabled-jobs list from xnu-kit
+    p_dis = SEED_DIR / "disabled-jobs"
+    p_dis.write_bytes((XNU_KIT / "image/disabled-jobs").read_bytes())
+    os.chmod(p_dis, 0o644)
+    add(p_dis, "opt/baldur/seed/disabled-jobs", 0o644)
+
+    # 10. firstboot.sh (idempotent root daemon run by launchd at boot)
+    firstboot_sh = f"""#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+set -u
+say() {{ printf 'baldur-firstboot: %s\\n' "$*"; }}
+SEED=/opt/baldur/seed
+[ -d "$SEED" ] || SEED=/System/Volumes/Data/opt/baldur/seed
+say "start (seed=$SEED)"
+
+# 1. Disable crash-looping / unsupported system daemons persistently
+if [ -f "$SEED/disabled-jobs" ]; then
+    disabled=$(/bin/launchctl print-disabled system 2>/dev/null || :)
+    while read -r job; do
+        [ -n "$job" ] || continue
+        case $disabled in
+            *"\\"$job\\" => disabled"*) ;;
+            *) /bin/launchctl disable "system/$job" 2>/dev/null && say "disabled $job" ;;
+        esac
+    done < "$SEED/disabled-jobs"
+fi
+
+# 2. Seed SetupDone + local admin user '{USER}' + auto-login once on Data volume
+NEED_LOGIN_RESTART=0
+if [ ! -f /private/var/db/.AppleSetupDone ] || [ ! -f /private/var/db/dslocal/nodes/Default/users/{USER}.plist ]; then
+    say "seeding .AppleSetupDone + user {USER} + autologin"
+    /bin/mkdir -p "/Library/Managed Preferences" /Library/Preferences /private/var/db/dslocal/nodes/Default/users /Users/{USER}/Library/Preferences
+    /usr/bin/touch /private/var/db/.AppleSetupDone
+    /bin/chmod 644 /private/var/db/.AppleSetupDone
+
+    /bin/cp "$SEED/com.apple.SetupAssistant.managed.plist" "/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+    /bin/cp "$SEED/GlobalPreferences.plist" "/Library/Preferences/.GlobalPreferences.plist"
+    /bin/cp "$SEED/com.apple.SoftwareUpdate.plist" "/Library/Preferences/com.apple.SoftwareUpdate.plist"
+    /bin/cp "$SEED/com.apple.loginwindow.plist" "/Library/Preferences/com.apple.loginwindow.plist"
+    /bin/cp "$SEED/kcpassword" /private/etc/kcpassword
+    /bin/chmod 600 /private/etc/kcpassword
+    /bin/ln -sfn /var/db/timezone/zoneinfo/Asia/Shanghai /private/etc/localtime
+
+    /bin/cp "$SEED/{USER}.plist" "/private/var/db/dslocal/nodes/Default/users/{USER}.plist"
+    /bin/chmod 600 "/private/var/db/dslocal/nodes/Default/users/{USER}.plist"
+
+    # Populate home skeleton
+    for d in Desktop Documents Downloads Library Movies Music Pictures Public; do
+        /bin/mkdir -p "/Users/{USER}/$d"
+    done
+    /usr/bin/touch "/Users/{USER}/.skipbuddy"
+    /bin/cp "$SEED/GlobalPreferences.plist" "/Users/{USER}/Library/Preferences/.GlobalPreferences.plist"
+    /bin/cp "$SEED/com.apple.HIToolbox.plist" "/Users/{USER}/Library/Preferences/com.apple.HIToolbox.plist"
+    /bin/cp "$SEED/com.apple.universalaccess.plist" "/Users/{USER}/Library/Preferences/com.apple.universalaccess.plist"
+    /usr/sbin/chown -R {UID}:{GID} "/Users/{USER}"
+    /bin/chmod 600 "/Users/{USER}/.skipbuddy"
+
+    # Wait briefly for opendirectoryd and add {USER} to admin & staff groups
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if /usr/bin/dscl . -read /Groups/admin >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 1
+        i=$((i + 1))
+    done
+    /usr/bin/dscl . -append /Groups/admin GroupMembership {USER} 2>/dev/null || :
+    /usr/bin/dscl . -append /Groups/admin GroupMembers {USER_GUID} 2>/dev/null || :
+    /usr/bin/dscl . -append /Groups/staff GroupMembership {USER} 2>/dev/null || :
+    /usr/bin/dscl . -append /Groups/staff GroupMembers {USER_GUID} 2>/dev/null || :
+    /bin/sync
+    NEED_LOGIN_RESTART=1
+    say "seeded user {USER} (id=$(/usr/bin/id {USER} 2>&1 || echo pending))"
+fi
+
+# Pre-seed ANSI keyboard types (40) so Keyboard Setup Assistant does not pop up for virtual/USB keyboards
+/usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
+
+# Grant TCC Accessibility permission to baldur-osk so virtual keyboard auto-pops up on text input focus
+TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
+    HAS_AX=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='kTCCServiceAccessibility' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
+    if [ "$HAS_AX" != "2" ]; then
+        /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('kTCCServiceAccessibility', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, 0);" 2>/dev/null || :
+        /usr/bin/killall tccd 2>/dev/null || :
+        say "granted kTCCServiceAccessibility to baldur-osk"
+    fi
+fi
+
+# Keep display awake & ALWAYS prevent Lock Screen / Unlock password trap on boot or wake
+/usr/bin/pmset -a displaysleep 0 sleep 0 2>/dev/null || :
+if [ ! -f /private/etc/kcpassword ] && [ -f "$SEED/kcpassword" ]; then
+    /bin/cp "$SEED/kcpassword" /private/etc/kcpassword
+    /bin/chmod 600 /private/etc/kcpassword
+fi
+LOCKED_BEFORE=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null || echo 0)
+/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string {USER} 2>/dev/null || :
+/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false 2>/dev/null || :
+/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true 2>/dev/null || :
+/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLockImmediate -bool true 2>/dev/null || :
+/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false 2>/dev/null || :
+/usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 0 2>/dev/null || :
+/usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver idleTime -int 0 2>/dev/null || :
+/usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
+/usr/sbin/sysadminctl -screenLock off -password baldur >/dev/null 2>&1 || :
+if [ "$LOCKED_BEFORE" = "1" ] || [ "$LOCKED_BEFORE" = "true" ]; then
+    say "clearing stale autoLoginUserScreenLocked -> restarting loginwindow"
+    NEED_LOGIN_RESTART=1
+fi
+
+# One-time migration: turn off Apple's giant Accessibility Keyboard now that baldur-osk is active
+if [ -x /opt/baldur/libexec/baldur-osk ] && [ ! -f /Users/{USER}/Library/Preferences/.baldur_osk_migrated ]; then
+    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.universalaccess virtualKeyboardOnOff -bool false 2>/dev/null || :
+    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.universalaccess virtualKeyboardEnabledByAccessibility -bool false 2>/dev/null || :
+    /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow accessibilitySettings -dict virtualKeyboardOnOff -bool false AssistiveControlType -int 2 2>/dev/null || :
+    /usr/bin/touch /Users/{USER}/Library/Preferences/.baldur_osk_migrated 2>/dev/null || :
+    /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.universalaccess.plist /Users/{USER}/Library/Preferences/.baldur_osk_migrated 2>/dev/null || :
+    /usr/bin/killall AssistiveControl 2>/dev/null || :
+    say "migrated from Apple Accessibility Keyboard to baldur-osk"
+fi
+
+# If Language Chooser or loginwindow already started before .AppleSetupDone landed, restart loginwindow
+if [ "$NEED_LOGIN_RESTART" = 1 ]; then
+    /usr/bin/killall -9 "Language Chooser" 2>/dev/null || :
+    /usr/bin/killall -TERM loginwindow 2>/dev/null || :
+    /bin/sleep 5
+    if /usr/bin/pgrep -x "Language Chooser" >/dev/null 2>&1; then
+        say "Language Chooser still alive after first kick, kicking again"
+        /usr/bin/killall -9 "Language Chooser" 2>/dev/null || :
+        /usr/bin/killall -TERM loginwindow 2>/dev/null || :
+    fi
+fi
+say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bin/tr '\\n' ' '))"
+
+# Background root diagnostics snapshot to Desktop (35s + 75s) for Wi-Fi / Sensors / RAM debugging
+(
+    dump_diag() {{
+        OUT="/Users/{USER}/Desktop/baldur-diag.txt"
+        /bin/mkdir -p "/Users/{USER}/Desktop" 2>/dev/null || :
+        {{
+            echo "=== BALDUR DIAG ($1) ==="
+            /bin/date
+            /usr/sbin/sysctl hw.memsize kern.bootargs 2>&1
+            echo "--- Firmware & libexec ---"
+            /bin/ls -la /Library/Firmware/WCN7860 /opt/baldur/libexec 2>&1
+            echo "--- Launchd jobs ---"
+            /bin/launchctl list 2>&1 | /usr/bin/grep -E "baldur|baldur" || true
+            echo "--- LoginWindow & ScreenLock ---"
+            /usr/bin/defaults read /Library/Preferences/com.apple.loginwindow 2>&1 || true
+            /bin/ps aux 2>&1 | /usr/bin/grep -iE "loginwindow|LockScreen|ScreenLock|SecurityAgent|WindowServer|CoreAuthUI|baldur-osk|sm8750-rotated|sm8750-wifi" | /usr/bin/grep -v grep || true
+            echo "--- IOReg BaldurVkbd ---"
+            /usr/sbin/ioreg -r -c BaldurVirtualKbdHID -d 3 2>&1 | /usr/bin/head -n 40
+            /usr/sbin/ioreg -l -r -c BaldurVkbdCtrlHID -d 2 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 35
+            echo "--- baldur-osk logs & TCC ---"
+            /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE client LIKE '%baldur%';" 2>&1 || true
+            for lf in /tmp/baldur-osk*.log; do
+                if [ -f "$lf" ]; then
+                    echo ">>> $lf"
+                    /usr/bin/tail -n 60 "$lf" 2>&1
+                fi
+            done
+            echo "--- ifconfig en0 ---"
+            /sbin/ifconfig en0 2>&1 || true
+            echo "--- IOReg Sm8750Wifi ---"
+            /usr/sbin/ioreg -l -r -c Sm8750Wifi -d 1 2>&1 | /usr/bin/grep -v '"sm8750-wifi-scan" =' | /usr/bin/head -n 60
+            echo "--- IOReg Sm8750AirLinkController ---"
+            /usr/sbin/ioreg -l -r -c Sm8750AirLinkController -d 1 2>&1 | /usr/bin/grep -v '"IOReportLegend" =' | /usr/bin/head -n 50
+            echo "--- IOReg Sm8750Sensors ---"
+            /usr/sbin/ioreg -l -r -c Sm8750Sensors -d 1 2>&1 | /usr/bin/head -n 80
+            echo "--- Battery & Power (pmset / BaldurPower / AppleSmartBattery) ---"
+            /usr/bin/pmset -g batt 2>&1 || true
+            /usr/sbin/ioreg -l -r -c BaldurPower -d 2 2>&1 | /usr/bin/head -n 80
+            /usr/sbin/ioreg -l -r -c AppleSmartBattery -d 2 2>&1 | /usr/bin/head -n 80
+            echo "--- IOReg BaldurButtons & BaldurBacklight ---"
+            /usr/sbin/ioreg -l -r -c BaldurButtons -d 2 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 45
+            /usr/sbin/ioreg -l -r -c BaldurBacklight -d 1 2>&1 | /usr/bin/head -n 45
+            echo "--- IOReg Sm8750UsbHost & USB Devices ---"
+            /usr/sbin/ioreg -l -r -c Sm8750UsbHost -d 1 2>&1 | /usr/bin/head -n 45
+            /usr/sbin/ioreg -r -c Sm8750UsbHostNub -d 4 2>&1 | /usr/bin/head -n 55
+            /usr/sbin/ioreg -r -c IOUSBHostDevice -d 5 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 140
+            /usr/sbin/ioreg -r -c IOUSBHostHIDDevice -d 3 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 80
+            echo "--- IOReg Sm8750Bluetooth ---"
+            /usr/sbin/ioreg -l -r -c Sm8750Bluetooth -d 2 2>&1 | /usr/bin/head -n 60
+            /bin/ps aux 2>&1 | /usr/bin/grep -iE "bluetoothd|BlueTool" | /usr/bin/grep -v grep || true
+            echo "--- Wi-Fi daemon logs ---"
+            for lf in /private/var/log/wcn7860-firmware.log /private/var/log/sm8750-wifi-controls.log /private/var/log/sm8750-wifi-supplicant.log /private/var/log/sm8750-wifi-join.log /private/var/log/sm8750-airportd-kick.log; do
+                if [ -f "$lf" ]; then
+                    echo ">>> $lf"
+                    /usr/bin/tail -n 40 "$lf" 2>&1
+                fi
+            done
+            echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
+            echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / RAM; Wi-Fi scan spam omitted) ---"
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|wcn7860|project image|memory outside|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 260
+        }} > "$OUT.tmp" 2>&1
+        /bin/mv -f "$OUT.tmp" "$OUT" 2>/dev/null || :
+        /bin/cp -f "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :
+        /usr/sbin/chown {UID}:{GID} "$OUT" 2>/dev/null || :
+        /bin/chmod 644 "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :
+        # Flush directly to unused macos_nvram (sda16) so Android shell can always read it even after cold reboot
+        if /usr/sbin/sysctl -w machdep.baldur_diag=RESET >/dev/null 2>&1; then
+            /usr/bin/base64 -b 512 -i "$OUT" 2>/dev/null | while read -r chunk; do
+                [ -n "$chunk" ] && /usr/sbin/sysctl -w "machdep.baldur_diag=$chunk" >/dev/null 2>&1 || break
+            done
+            /usr/sbin/sysctl -w machdep.baldur_diag=FLUSH >/dev/null 2>&1 || :
+        fi
+    }}
+    /bin/rm -f /tmp/baldur-power-req
+    # Root power-action helper for baldur-osk Power Menu (Restart to Android / Shut Down)
+    (
+        while true; do
+            if [ -f /tmp/baldur-power-req ]; then
+                act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
+                /bin/rm -f /tmp/baldur-power-req
+                case "$act" in
+                    reboot)
+                        dump_diag "pre-reboot"
+                        /bin/sync
+                        /sbin/reboot
+                        ;;
+                    shutdown)
+                        dump_diag "pre-shutdown"
+                        /bin/sync
+                        /sbin/shutdown -h now
+                        ;;
+                esac
+            fi
+            /bin/sleep 0.5
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    /bin/sleep 20
+    dump_diag "t+20s"
+    /bin/sleep 25
+    dump_diag "t+45s"
+    /bin/sleep 45
+    dump_diag "t+90s"
+) </dev/null >/dev/null 2>&1 &
+"""
+    p_sh = SEED_DIR / "firstboot.sh"
+    p_sh.write_text(firstboot_sh, encoding="utf-8")
+    os.chmod(p_sh, 0o755)
+    add(p_sh, "opt/baldur/firstboot.sh", 0o755)
+
+    # 11. LaunchDaemon plist (union-mounted into /System/Library/LaunchDaemons/)
+    plist_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.baldur.firstboot</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/opt/baldur/firstboot.sh</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>AbandonProcessGroup</key><true/>
+    <key>StandardOutPath</key><string>/dev/console</string>
+    <key>StandardErrorPath</key><string>/dev/console</string>
+</dict>
+</plist>
+"""
+    p_ld = SEED_DIR / "com.baldur.firstboot.plist"
+    p_ld.write_text(plist_xml, encoding="utf-8")
+    os.chmod(p_ld, 0o644)
+    add(p_ld, "System/Library/LaunchDaemons/com.baldur.firstboot.plist", 0o644)
+
+    # 12. Built-in Retina HiDPI display override (Vendor 0x610, Product 0x8750 -> 1904x3040 8.8" 406 PPI).
+    # 100% = native 1904x3040 (built-in), plus HiDPI 125%..250% (200% = 952x1520 pt recommended).
+    # Mounted before launchd so WindowServer reads it on boot.
+    panel_w, panel_h = 1904, 3040
+    hidpi_modes = [
+        struct.pack(">II", 2 * ((panel_w * 100 + pct // 2) // pct), 2 * ((panel_h * 100 + pct // 2) // pct))
+        for pct in (125, 150, 175, 200, 225, 250)
+    ]
+    p_disp = SEED_DIR / "DisplayProductID-8750"
+    p_disp.write_bytes(
+        plistlib.dumps(
+            {
+                "DisplayVendorID": 0x610,
+                "DisplayProductID": 0x8750,
+                "DisplayProductName": "Lenovo Legion Y700",
+                "IOGFlags": 4,
+                "scale-resolutions": hidpi_modes,
+            }
+        )
+    )
+    os.chmod(p_disp, 0o644)
+    add(p_disp, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750", 0o644)
+
+    # 13. sm8750-rotated LaunchAgent (4-way IMU auto-rotation) + baldur-osk LaunchAgent (floating dark mini keyboard)
+    rot_plist = SEED_DIR / "org.baldur.sm8750-rotated.plist"
+    rot_xml = (XNU_KIT / "drivers/soc/sensors/Sm8750Rotate/daemon/org.baldur.sm8750-rotated.plist").read_text(encoding="utf-8")
+    rot_xml = rot_xml.replace("/usr/local/libexec/sm8750-rotated", "/opt/baldur/libexec/sm8750-rotated")
+    rot_plist.write_text(rot_xml, encoding="utf-8")
+    os.chmod(rot_plist, 0o644)
+    add(rot_plist, "System/Library/LaunchAgents/org.baldur.sm8750-rotated.plist", 0o644)
+    add(ROOT / "tools/baldur-osk/org.baldur.osk.plist", "System/Library/LaunchAgents/org.baldur.osk.plist", 0o644)
+
+    # 14. WCN7860 Wi-Fi LaunchDaemons + airportd kick script (paths rewritten to /opt/baldur/libexec/)
+    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
+    wifi_plists = [
+        "org.baldur.wcn7860-firmware.plist",
+        "org.baldur.sm8750-wifi-controls.plist",
+        "org.baldur.sm8750-wifi-supplicant.plist",
+        "org.baldur.sm8750-wifi-join.plist",
+        "org.baldur.sm8750-airportd-kick.plist",
+    ]
+    for pname in wifi_plists:
+        src_p = wifi_install / "Library/LaunchDaemons" / pname
+        dst_p = SEED_DIR / pname
+        txt = src_p.read_text(encoding="utf-8").replace("/usr/local/libexec/", "/opt/baldur/libexec/")
+        if "StandardOutPath" not in txt:
+            log_base = pname.removeprefix("org.baldur.").removesuffix(".plist")
+            log_path = f"/private/var/log/{log_base}.log"
+            head, sep, tail = txt.rpartition("</dict>")
+            if sep:
+                txt = (
+                    head
+                    + f"\t<key>StandardOutPath</key><string>{log_path}</string>\n"
+                    + f"\t<key>StandardErrorPath</key><string>{log_path}</string>\n"
+                    + sep
+                    + tail
+                )
+        dst_p.write_text(txt, encoding="utf-8")
+        os.chmod(dst_p, 0o644)
+        add(dst_p, f"System/Library/LaunchDaemons/{pname}", 0o644)
+    kick_src = wifi_install / "usr/local/libexec/sm8750-airportd-kick"
+    kick_dst = SEED_DIR / "sm8750-airportd-kick"
+    kick_txt = kick_src.read_text(encoding="utf-8").replace(
+        'case " $(/usr/sbin/sysctl -n kern.bootargs) " in\n  *" sm8750-wifi-native-boot=1 "*) ;;',
+        'case " $(/usr/sbin/sysctl -n kern.bootargs) machdep=$(/usr/sbin/sysctl -n machdep.sm8750_wifi_native_boot 2>/dev/null) " in\n  *" sm8750-wifi-native-boot=1 "*|*" machdep=1 "*) ;;',
+    )
+    kick_dst.write_text(kick_txt, encoding="utf-8")
+    os.chmod(kick_dst, 0o755)
+    add(kick_dst, "opt/baldur/libexec/sm8750-airportd-kick", 0o755)
+
+    return files
+
+
+def main() -> None:
+    seed_files = build_seed_files()
+
+    metal = FW / "metal-addon/GPUBundles"
+    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
+    wifi_fw_dir = FW / "WCN7860" if (FW / "WCN7860").is_dir() else (XNU_KIT / "firmware/vendor/baldur/WCN7860")
+    wifi_fw_names = (
+        "amss20.bin",
+        "phy_ucode20.elf",
+        "aux_ucode20.elf",
+        "bdwlan.elf",
+        "regdb.bin",
+        "qdss_trace_config_v2.cfg",
+    )
+    wifi_bins = (
+        "wcn7860-firmware",
+        "sm8750-wifi-controls",
+        "sm8750-wifi-supplicant",
+        "sm8750-wifi-join",
+    )
+    base_files = [
+        (metal / "NativeAdrenoMetal.bundle/Contents/Info.plist",
+         "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Info.plist", 0o644),
+        (metal / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
+         "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755),
+        (metal / "NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
+         "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib", 0o755),
+        (metal / "NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json",
+         "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json", 0o644),
+        (metal / "NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources",
+         "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources", 0o644),
+        (metal / "NativeAdrenoMetal.publish",
+         "System/Library/Extensions/NativeAdrenoMetal.publish", 0o644),
+        (FW / "touch/novatek_ts_fw.bin",
+         "Library/Firmware/novatek/novatek_ts_fw.bin", 0o644),
+        (FW / "userland/sm8750-rotated",
+         "opt/baldur/libexec/sm8750-rotated", 0o755),
+        (FW / "userland/baldur-osk",
+         "opt/baldur/libexec/baldur-osk", 0o755),
+        *((wifi_install / "usr/local/libexec" / b, f"opt/baldur/libexec/{b}", 0o755) for b in wifi_bins),
+        *((wifi_fw_dir / f, f"Library/Firmware/WCN7860/{f}", 0o644) for f in wifi_fw_names),
+    ]
+
+    all_files = base_files + seed_files
+    lines = [
+        'project_mounts = ["System/Library/Extensions", "System/Library/LaunchDaemons", "System/Library/LaunchAgents", "Library/Firmware/novatek", "Library/Firmware/WCN7860", "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610", "opt/baldur"]',
+        "",
+    ]
+    for src, dst, mode in all_files:
+        assert src.is_file(), f"Missing {src}"
+        lines.append("[[file]]")
+        lines.append('"volume" = "Project"')
+        lines.append(f'"source" = "{src}"')
+        lines.append(f'"path" = "{dst}"')
+        lines.append(f'"mode" = {mode}')
+        lines.append("")
+
+    proj_toml = FW / "project.toml"
+    proj_toml.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Wrote {proj_toml} ({len(all_files)} files)")
+
+    # Rebuild scratch-project.img using xnu-kit/image/build_volumes.py
+    work_dir = FW / "project-work"
+    for f in ("project.img", "scratch-project.img", "Project.log", "Project-verify.log"):
+        p = work_dir / f
+        if p.exists():
+            p.unlink()
+    guest_kernel = work_dir / "tools/guest-6.14.0-29-generic/boot/vmlinuz-6.14.0-29-generic"
+    cmd = [
+        sys.executable,
+        str(XNU_KIT / "image/build_volumes.py"),
+        "Project",
+        "/tmp",
+        str(work_dir),
+        "--recipe", str(proj_toml),
+        "--release", "6.14.0-29-generic",
+        "--kernel", str(guest_kernel),
+    ]
+    print("Running:", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+    out_img = work_dir / "scratch-project.img"
+    print(f"READY: {out_img} ({out_img.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()

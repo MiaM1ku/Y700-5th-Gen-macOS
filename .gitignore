@@ -1,0 +1,30 @@
+# Build artifacts & large binary images
+build/
+inputs/
+*.img
+*.img.gz
+*.img.xz
+*.bin
+*.dmg
+*.pkg
+*.iso
+*.tar.gz
+*.zip
+*.o
+*.a
+*.dylib
+*.pyc
+__pycache__/
+.DS_Store
+
+# Proprietary vendor firmware blobs (extract from your own device via Android root)
+xnu-kit/firmware/vendor/baldur/WCN7860/
+xnu-kit/firmware/vendor/baldur/Adreno830/
+xnu-kit/firmware/vendor/baldur/novatek/
+xnu-kit/firmware/vendor/baldur/Sm8750Video/
+xnu-kit/firmware/vendor/baldur/sensors/
+xnu-kit/firmware/vendor/baldur/audio/*.bin
+!firmware/baldur/vendor/SecParti.cfg
+!xnu-kit/firmware/vendor/baldur/SecParti.cfg
+!xnu-kit/firmware/vendor/baldur/LICENSE.qcom*
+!xnu-kit/firmware/vendor/baldur/NOTICE.qcom*

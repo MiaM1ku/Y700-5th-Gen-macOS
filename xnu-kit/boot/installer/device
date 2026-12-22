@@ -1,0 +1,124 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Read-only inspection helpers for the host installation transaction.
+set -eu
+. /etc/installer-board
+
+sdam_nvmem() {
+    for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+        [ -e "$d/of_node" ] || continue
+        node=$(readlink -f "$d/of_node" 2>/dev/null) || continue
+        case "$node" in
+            */"$SDAM_OF_SUFFIX") ;;
+            *) continue ;;
+        esac
+        hdr=$(dd if="$d/nvmem" bs=1 count=1 skip="$SDAM_HEADER_OFFSET" status=none 2>/dev/null | base64 | tr -d '\n')
+        [ "$hdr" = "$SDAM_HEADER_B64" ] || continue
+        printf '%s/nvmem\n' "$d"
+        return 0
+    done
+    return 1
+}
+
+case "$1" in
+inspect)
+    printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
+    printf 'CMDLINE='; cat /proc/cmdline
+    printf 'SECTOR='; blockdev --getss "$DISK"
+    echo TABLE
+    sgdisk --print "$DISK"
+    for n in $(sgdisk --print "$DISK" | awk '$1 ~ /^[0-9]+$/ {print $1}'); do
+        sgdisk --info="$n" "$DISK"
+    done
+    echo MOUNTS
+    cat /proc/mounts
+    ;;
+boot-info)
+    for name in boot_a init_boot_a vendor_boot_a; do
+        path="/dev/disk/by-partlabel/$name"
+        printf '%s ' "$name"; blockdev --getsize64 "$path"
+        sha256sum "$path"
+    done
+    ;;
+android-archive)
+    mkdir -p /run/linux
+    n=$(sgdisk --print "$DISK" | awk '$NF == "linux_rootfs" {print $1}')
+    test -n "$n"
+    mount -t ext4 -o ro,noload "$DISK$n" /run/linux
+    cd /run/linux/var/lib/baldur/switch/android
+    sha256sum -c SHA256SUMS
+    for name in boot init_boot vendor_boot; do
+        test "$(stat -c %s "$name.img")" = "$(blockdev --getsize64 /dev/disk/by-partlabel/${name}_a)"
+    done
+    ;;
+sensors)
+    # This tablet's sensor registry and SoC identity, for its sensor pack. persist is mounted
+    # read-only without journal replay; only sensors/registry leaves it. The steps run in a worker
+    # whose output goes to a file; a step that fails or hangs (even in uninterruptible sleep) ends
+    # this operation within 60 seconds, and the installer goes on without the pack.
+    rm -rf /run/sensors; mkdir -p /run/sensors /run/persist
+    (
+        [ -e /sys/devices/soc0/soc_id ] || insmod /lib/modules/socinfo.ko
+        mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug
+        for name in soc_id revision; do printf 'SOC0 %s ' "$name"; cat "/sys/devices/soc0/$name"; done
+        for name in hardware_platform hardware_platform_subtype platform_version; do
+            printf 'SOCINFO %s ' "$name"; cat "/sys/kernel/debug/qcom_socinfo/$name"
+        done
+        blockdev --setro /dev/disk/by-partlabel/persist
+        mount -t ext4 -o ro,noload /dev/disk/by-partlabel/persist /run/persist
+        tar -C /run/persist -cf /run/sensors/persist.tar sensors/registry || { umount /run/persist; exit 1; }
+        umount /run/persist
+    ) >/run/sensors/report 2>&1 &
+    worker=$!
+    # The trapped signal interrupts wait even when the worker cannot be killed.
+    trap 'kill -9 "$worker" 2>/dev/null; cat /run/sensors/report; echo "Sensor read did not finish within 60 seconds"; exit 1' USR1
+    (sleep 60; kill -USR1 $$) &
+    timer=$!
+    status=0
+    wait "$worker" || status=$?
+    kill "$timer" 2>/dev/null || :
+    cat /run/sensors/report
+    exit "$status"
+    ;;
+version)
+    mkdir -p /run/esp
+    n=$(sgdisk --print "$DISK" | awk '$NF == "macos_esp" {print $1}')
+    test -n "$n"
+    mount -t vfat -o ro "$DISK$n" /run/esp
+    if [ -f /run/esp/EFI/DARWIN/VERSION ]; then cat /run/esp/EFI/DARWIN/VERSION; else echo unknown; fi
+    umount /run/esp
+    ;;
+clear-boot-state)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    printf '\000\000\000\000\000\000\001\376' | dd of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "AAAAAAAAAf4=" ] || { echo "SDAM2 trial sentinel readback mismatch: $chk" >&2; exit 1; }
+    rm -f /sys/fs/pstore/* 2>/dev/null || :
+    ;;
+clear-sdam-guard)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    ;;
+set-next-boot)
+    # One-shot request [target, ~target] at SDAM_OFFSET+0..+1 (boot/stage0/handoff.h).
+    case "${2:-}" in
+        android) val='\001'; inv='\376'; want='Af4=' ;;
+        macos)   val='\002'; inv='\375'; want='Av0=' ;;
+        linux)   val='\003'; inv='\374'; want='A/w=' ;;
+        *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
+    esac
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    # Write complement first so a torn write is never paired; leave +2..+7 guard and 0x70..0x71 untouched.
+    printf "$inv" | dd of="$nv" bs=1 count=1 seek="$((SDAM_OFFSET + 1))" conv=notrunc status=none
+    printf "$val" | dd of="$nv" bs=1 count=1 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=2 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "$want" ] || { echo "SDAM2 next-boot readback mismatch: $chk" >&2; exit 1; }
+    ;;
+check-default-boot)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    sdam_b64=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    printf 'SDAM_B64=%s\nCONSOLE\n' "$sdam_b64"
+    cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
+    ;;
+*) echo 'Unknown installer operation' >&2; exit 1 ;;
+esac

@@ -1,0 +1,1175 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Check a branch against CONTRIBUTING.en.md before a pull request.
+
+  tools/pr-check [--base REF] [--pr-body FILE] [--no-tests]
+  tools/pr-check --review [--base REF] [--pr-body FILE]
+  tools/pr-check --plan FILE [--base REF]
+
+The first form checks the commits in merge-base(BASE, HEAD)..HEAD (BASE: upstream/dev if it exists, else
+origin/dev). A "FAIL <gate> <where>: <what is wrong>; <what to do>" line is a rule broken in a way that always has
+one mechanical fix, and any FAIL makes the exit status 1; a "CHECK <gate> <where>: <observation>" line is a pattern
+that may or may not be a defect, does not affect the exit status, and goes to the review instead. Fix every FAIL,
+rewrite the commits and run it again until none is left; NOTE lines name host tests skipped for missing inputs
+(the "needs" of tests/host-tests.toml, whose entries run per commit in a temporary worktree).
+
+The second form prints the prompt of the adversarial self-review: the rules of CONTRIBUTING.en.md, the prompt of
+.github/review-prompt.md, the pull request description, the CHECK lines, the commits and the diff. Give its whole
+output to a model in a new session with no other context, and address every objection before you open the pull
+request. The rule files are read from BASE, so a branch cannot change the rules it is checked against.
+
+The third form checks that a pre-code plan file answers all four questions of CONTRIBUTING.en.md and prints a prompt
+to challenge the plan in a fresh session before writing code.
+"""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
+import functools
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+GATES = ('merge', 'message', 'hygiene', 'series', 'dead', 'template', 'tests', 'arch', 'source', 'history', 'pins', 'board', 'size', 'plan')
+LEVELS = ('FAIL', 'NOTE', 'CHECK')
+CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
+C_FAMILY = {'.c', '.cc', '.cpp', '.h', '.hpp'}
+HASH_COMMENT = {'.py', '.sh'}
+HOST_TEST_CODE_THRESHOLD = 40
+REVIEW_SECTIONS = ('Purpose and method', 'Design rules', 'What is not merged', 'Process')
+PLAN_SECTIONS = ('Purpose and method', 'Before writing code', 'Design rules', 'What is not merged')
+EXAMPLES = 'docs/contributing-examples.en.md'
+TEST_DIRS = {'tests', 'Test', 'test'}
+
+SUBJECT = re.compile(r'[a-z][a-z0-9_.+-]*(?:(?:/|, )[a-z][a-z0-9_.+-]*)*: \S')
+BAD_SUBJECT = re.compile(r'\bwip\b|\bfixup!|\bsquash!|address(?:ed|es|ing)? (?:the )?review|review comments|'
+                         r'fix(?:ed|es)? typo|\boops\b', re.I)
+TRAILER = re.compile(r'^[A-Za-z][A-Za-z0-9-]*: \S')
+# The patterns below are spelled so that this file's own lines do not match them.
+SLEEP_CALL = re.compile(r'\b(?:IOSleep\w*|IODelay|IOPause|usleep|nanosleep|t?msleep\w*|[unm]delay|delay|delay_for_interval'
+                        r'|sleep|sleep_for|sleep_until|assert_wait_deadline\w*|assert_wait_timeout\w*|clock_delay_until)'
+                        r'\s*[(]')
+WAIT_NAME = re.compile(r'(?i:timeout|retry|retries|delay|sleep|poll|backoff|deadline|wait)|[a-z0-9_](?:Ms|Us|Ns)$|'
+                       r'_(?:ms|us|ns|MS|US|NS)$')
+NUMBER = r"(?:0[xX][0-9a-fA-F]+|\d[\d']*(?:\.\d+)?(?:[eE][-+]?\d+)?)[uUlLfF]*\b"
+LITERAL = re.compile(r'(?<![\w.])' + NUMBER)
+ZERO = re.compile(r"(?:0[xX]0+|[0']+(?:\.0*)?(?:[eE][-+]?\d+)?)[uUlLfF]*")
+ASSIGN = re.compile(r'#\s*define\s+(\w+)\s+[(]?\s*-?(' + NUMBER + r')|\b([A-Za-z_]\w*)\s*(?::\s*[\w:.\[\]]+\s*)?'
+                    r'(?:(?<![=!<>+\-*/%&|^])=(?!=)|[{])\s*[(]?\s*-?(' + NUMBER + ')')
+CODE_COMMENT = re.compile(r'^[A-Za-z_][\w.:\[\]>-]*(?:[(]|\s*=(?!=)).*;$')
+CITE = re.compile(r'[\w./-]+\.(?:c|h|dts|dtsi)\b|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|'
+                  r'\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|'
+                  r'\b(?:linux|vendor|stock|datasheet|data sheet|spec|specification|manual|section)s?\b|§', re.I)
+DEAD = re.compile(r'^\s*#\s*if\s+0\b|\b(?:TO[D]O|FIX[M]E|X[X]X|HA[C]K)\b|-W[n]o-|#\s*pragma\s+\S+\s+diagnostic\s+ignored')
+ASSERTION = re.compile(r'assert|EXPECT|REQUIRE|CHECK[(]')
+LONG_HEX = re.compile(r'\b0[xX][0-9a-fA-F]{5,}\b')
+URL = re.compile(r'https?://[^\s"\'<>()\[\]{}`\\]+')
+COMMENT_BLOCK = re.compile(r'<!--.*?-->', re.S)
+DESIGN_ISSUE_LINE = re.compile(r'^(?:设计\s*issue\s*/\s*Design issue|设计\s*issue|Design issue)\s*[:：][ \t]*(.*)$',
+                               re.M | re.I)
+BARE_NA = re.compile(r'^(?:n/?a|none|no|无|不适用|-+)\.?$', re.I)
+ORIGIN_TRAILER = re.compile(r'^Origin:\s+\S', re.M)
+PROC_SELFNAME = re.compile(r'\bproc_selfname\s*[(]')
+SANDBOX_GRANT = re.compile(r'NativeSandboxGrant')
+UNTIMED_ASSERT_W = re.compile(r'\bassert_' + r'wait\s*[(]')
+SPDX_ID = re.compile(r'SPDX-License-Identifier:\s*(.+)')
+PATCH_META = ('+++', '---', '@@', 'diff --git', 'diff ', 'index ', 'new file mode', 'deleted file mode',
+              'old mode', 'new mode', 'similarity index', 'dissimilarity index', 'rename from ', 'rename to ',
+              'copy from ', 'copy to ', 'Binary files ', 'GIT binary patch', '\\')
+PLAN_NUMBER = re.compile(r'^(?:(?:Q|问)\s*)?([1-4])(?:[.)、．\s]|$)', re.I)
+PLAN_QUESTIONS = (
+    (1, 'Q1 (gap & value)', re.compile(r'差异是什么|值不值得|问题定义|端到端价值|\bgap\b|\bproblem statement\b|\bend-to-end\b', re.I)),
+    (2, 'Q2 (origin & layer)', re.compile(r'从哪里开始|起点|根因|行为参照|\borigin\b|\bbegin\b|\broot[- ]cause\b|\breference specification\b', re.I)),
+    (3, 'Q3 (least mechanism)', re.compile(r'最少要多少|最少机制|最小架构|接口契约|\bleast\b|\bminimal\b|\binterface contract\b', re.I)),
+    (4, 'Q4 (verification)', re.compile(r'怎么知道成了|验收|验证|放行判据|\bhow do we know\b|\bverif|\bvalidat|\bacceptance criteria\b', re.I)),
+)
+PLAN_PROMPT = """You are this project's maintainer reviewing a pre-code plan. Challenge every assumption before any code is
+written. No praise, no summary, no optional polish; name what is missing or wrong.
+
+Default remedies are evidence or deletion. Before suggesting any recovery, retry, fallback, timer or guard, state how
+the failure it addresses actually occurs in the real system.
+
+1. Gap and value (Q1). Is a real user loss shown with concrete evidence, and will the result work end-to-end?
+2. Origin and layer (Q2). Does the plan change the first point where our system diverges from the reference (real Mac
+   or hardware spec / Linux driver), or translate, emulate or work around above it? Are other symptoms from the same
+   cause covered?
+3. Least mechanism (Q3). Can an existing OS, tool or repository mechanism be reused instead? What planned flags,
+   modes, delays, retries, margins or wrappers can be deleted?
+4. Evidence and scope (Q4). Is the validation matched to how the problem arises? If any question is uncertain, the
+   change exceeds ~300 non-test lines or >2 modules, or it relaxes a security/containment boundary, stop and require a
+   design issue first.
+
+End with one verdict line, PROCEED, REVISE or OPEN DESIGN ISSUE, then the objections most important first.
+"""
+
+ROOT = Path(subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True).stdout.strip()
+            or Path(__file__).resolve().parents[1])
+findings = []
+
+
+def git(*args, check=True):
+    result = subprocess.run(['git', '-C', ROOT, *args], capture_output=True, text=True, errors='replace')
+    if check and result.returncode:
+        sys.exit(f'pr-check: git {" ".join(args)}: {result.stderr.strip()}')
+    return result.stdout if result.returncode == 0 else None
+
+
+def report(level, gate, where, text):
+    findings.append((LEVELS.index(level), GATES.index(gate), level, gate, where, text))
+
+
+def is_test(path):
+    parts = path.split('/')
+    return bool(TEST_DIRS & set(parts[:-1])) or re.match(r'test[_-]', parts[-1]) is not None
+
+
+def is_patch(path):
+    return path.endswith(('.patch', '.diff'))
+
+
+def show(rev, path):
+    text = git('show', f'{rev}:{path}', check=False)
+    return text.split('\n') if text is not None else []
+
+
+def rule_file(base, path):
+    """A rule file as BASE has it, or the working tree's copy before BASE has one."""
+    text = git('show', f'{base}:{path}', check=False)
+    if text is None and (ROOT / path).is_file():
+        text = (ROOT / path).read_text(encoding='utf-8')
+    return text
+
+
+class File:
+    def __init__(self, old, new):
+        self.old, self.new, self.status, self.binary = old, new, 'M', False
+        self.lines = []     # (kind, old line, new line, text); kind is '+', '-' or ' '
+
+
+def parse_diff(text):
+    files, current, left = [], None, None
+    for line in text.split('\n'):
+        if left and current is not None and line[:1] in (' ', '+', '-', '\\'):
+            kind = line[:1]
+            if kind == '\\':
+                continue
+            o, n = left[2], left[3]
+            current.lines.append((kind, o if kind != '+' else None, n if kind != '-' else None, line[1:]))
+            left = [left[0] - (kind != '+'), left[1] - (kind != '-'), o + (kind != '+'), n + (kind != '-')]
+            if left[0] <= 0 and left[1] <= 0:
+                left = None
+            continue
+        left = None
+        match = re.match(r'diff --git a/(.*) b/(.*)$', line)
+        if match:
+            current = File(match[1], match[2])
+            files.append(current)
+        elif current is None:
+            continue
+        elif line.startswith('new file mode'):
+            current.status = 'A'
+        elif line.startswith('deleted file mode'):
+            current.status = 'D'
+        elif line.startswith('rename from '):
+            current.old, current.status = line[12:], 'R'
+        elif line.startswith('rename to '):
+            current.new = line[10:]
+        elif line.startswith('Binary files '):
+            current.binary = True
+        elif (match := re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line)):
+            old_n = int(match[2]) if match[2] is not None else 1
+            new_n = int(match[4]) if match[4] is not None else 1
+            left = [old_n, new_n, int(match[1]), int(match[3])]
+            if old_n == 0 and new_n == 0:
+                left = None
+    return files
+
+
+def _scan_line(line, hash_comment, block):
+    """Scan a single line with incoming block-comment state -> (code, comment, uncommented, block)."""
+    code, comment, uncommented, i, n = [], [], [], 0, len(line)
+    while i < n:
+        if block:
+            j = line.find('*/', i)
+            comment.append(line[i:] if j < 0 else line[i:j])
+            i, block = (n, True) if j < 0 else (j + 2, False)
+        elif hash_comment and line[i] == '#' and (i == 0 or line[i - 1].isspace()):
+            comment.append(line[i + 1:])
+            i = n
+        elif not hash_comment and line.startswith('//', i):
+            comment.append(line[i + 2:])
+            i = n
+        elif not hash_comment and line.startswith('/*', i):
+            block, i = True, i + 2
+        elif line[i] in '"\'' and not (line[i] == "'" and i and line[i - 1].isalnum()):
+            quote, j = line[i], i + 1
+            while j < n and line[j] != quote:
+                j += 2 if line[j] == '\\' else 1
+            code.append(quote * 2)
+            uncommented.append(line[i:min(n, j + 1)])
+            i = j + 1
+        else:
+            code.append(line[i])
+            uncommented.append(line[i])
+            i += 1
+    cleaned_comment = ' '.join(c.strip().lstrip('*').strip() for c in comment).strip()
+    return ''.join(code), cleaned_comment, ''.join(uncommented), block
+
+
+def scan(lines, hash_comment):
+    """(code, comment) of each line: the code with strings and comments blanked, the comments' text."""
+    out, block = [], False
+    for line in lines:
+        code, comment, _, block = _scan_line(line, hash_comment, block)
+        out.append((code, comment))
+    return out
+
+
+def _clean_patch_path(raw_target):
+    tok = raw_target.split('\t')[0].strip()
+    return '' if tok == '/dev/null' else re.sub(r'^[ab]/', '', tok)
+
+
+def index_patch_lines(raw_lines):
+    """Per-1-based-line metadata for a .patch file: (is_inner_change, inner_path, code_body, uncommented, payload)."""
+    indexed = {}
+    inner, in_hunk, plus_block, minus_block = '', False, False, False
+    for idx, line in enumerate(raw_lines, 1):
+        if (m := re.match(r'diff --git a/(\S+) b/(\S+)', line)):
+            inner = m[2] if m[2] != '/dev/null' else m[1]
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('--- '):
+            cand = _clean_patch_path(line[4:])
+            if cand:
+                inner = cand
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('+++ '):
+            cand = _clean_patch_path(line[4:])
+            if cand:
+                inner = cand
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('@@ '):
+            in_hunk = True
+            plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line == '-- ' or line.startswith(PATCH_META):
+            if line == '-- ':
+                in_hunk = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if not in_hunk or not line or line[0] not in ('+', '-', ' '):
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        hash_c = Path(inner).suffix in HASH_COMMENT
+        payload = line[1:]
+        if line[0] == ' ':
+            _, _, _, plus_block = _scan_line(payload, hash_c, plus_block)
+            _, _, _, minus_block = _scan_line(payload, hash_c, minus_block)
+            indexed[idx] = (False, inner, '', '', payload)
+        elif line[0] == '+':
+            code, _, uncom, plus_block = _scan_line(payload, hash_c, plus_block)
+            indexed[idx] = (True, inner, code, uncom, payload)
+        else:
+            code, _, uncom, minus_block = _scan_line(payload, hash_c, minus_block)
+            indexed[idx] = (True, inner, code, uncom, payload)
+    return indexed
+
+
+def diff_effective_stats(files, old_rev, new_rev):
+    """Return (non_test_changed, effective_code_changed, test_changed) with inner-patch line counting."""
+    non_test, code_changed, test_changed = 0, 0, False
+    patch_cache = {}
+
+    def get_patch_index(rev, path):
+        if (rev, path) not in patch_cache:
+            patch_cache[rev, path] = index_patch_lines(show(rev, path))
+        return patch_cache[rev, path]
+
+    for f in files:
+        if f.binary:
+            continue
+        path = f.old if f.status == 'D' else f.new
+        if not is_patch(path):
+            if is_test(f.new) or is_test(f.old) or path == 'tests/host-tests.toml':
+                if any(k != ' ' for k, _, _, _ in f.lines):
+                    test_changed = True
+                continue
+            changed_entries = [(k, o, n, t) for k, o, n, t in f.lines if k != ' ']
+            non_test += len(changed_entries)
+            if Path(path).suffix in CODE and changed_entries:
+                old_scan = scan(show(old_rev, f.old), Path(f.old).suffix in HASH_COMMENT) if f.status != 'A' else []
+                new_scan = scan(show(new_rev, f.new), Path(f.new).suffix in HASH_COMMENT) if f.status != 'D' else []
+                for k, o, n, t in changed_entries:
+                    if k == '+' and n is not None and n <= len(new_scan):
+                        body = new_scan[n - 1][0]
+                    elif k == '-' and o is not None and o <= len(old_scan):
+                        body = old_scan[o - 1][0]
+                    else:
+                        body = scan([t], Path(path).suffix in HASH_COMMENT)[0][0]
+                    if body.strip():
+                        code_changed += 1
+            continue
+
+        old_idx = get_patch_index(old_rev, f.old) if f.status != 'A' else {}
+        new_idx = get_patch_index(new_rev, f.new) if f.status != 'D' else {}
+        plus_records, minus_records = [], []
+        for k, o, n, t in f.lines:
+            if k == '+':
+                rec = new_idx.get(n)
+                if rec and rec[0]:
+                    plus_records.append((rec[1], t, rec[2]))
+            elif k == '-':
+                rec = old_idx.get(o)
+                if rec and rec[0]:
+                    minus_records.append((rec[1], t, rec[2]))
+        # Cancel unchanged inner +/- lines that merely shifted between outer hunks in the same patch.
+        minus_keys = Counter((inner_p, raw_t) for inner_p, raw_t, _ in minus_records)
+        plus_keys = Counter((inner_p, raw_t) for inner_p, raw_t, _ in plus_records)
+        shared = minus_keys & plus_keys
+        for records in (plus_records, minus_records):
+            skip = Counter(shared)
+            for inner_p, raw_t, body in records:
+                key = (inner_p, raw_t)
+                if skip[key] > 0:
+                    skip[key] -= 1
+                    continue
+                if inner_p and is_test(inner_p):
+                    test_changed = True
+                    continue
+                if not body.strip():
+                    continue
+                non_test += 1
+                inner_suf = Path(inner_p).suffix
+                if inner_suf in CODE or (not inner_suf and path.startswith(('kernel/', 'drivers/', 'userland/', 'boot/', 'firmware/'))):
+                    code_changed += 1
+    return non_test, code_changed, test_changed
+
+
+class Source:
+    """A file at a commit as the line gates see it: for a patch file, the lines of the files it patches."""
+
+    def __init__(self, rev, path):
+        self.patch = is_patch(path)
+        raw = show(rev, path)
+        if not self.patch:
+            self.scanned = []
+            self.uncommented = []
+            block, hash_c = False, Path(path).suffix in HASH_COMMENT
+            for line in raw:
+                code, comment, uncom, block = _scan_line(line, hash_c, block)
+                self.scanned.append((code, comment))
+                self.uncommented.append(uncom)
+            self.inners = [path] * len(raw)
+            return
+        self.scanned, self.uncommented, self.inners = [], [], []
+        for idx, meta in sorted(index_patch_lines(raw).items()):
+            is_chg, inner, code, uncom, payload = meta
+            if not is_chg and payload:
+                c_body, c_comm = scan([payload], Path(inner).suffix in HASH_COMMENT)[0]
+                self.scanned.append((c_body, c_comm))
+                self.uncommented.append(payload)
+            elif is_chg:
+                _, c_comm = scan([payload], Path(inner).suffix in HASH_COMMENT)[0]
+                self.scanned.append((code, c_comm))
+                self.uncommented.append(uncom)
+            else:
+                self.scanned.append(('', ''))
+                self.uncommented.append('')
+            self.inners.append(inner)
+
+    def added(self, text):
+        """The line's own text if it adds code: for a patch file, only a line its patch adds."""
+        if not self.patch:
+            return text
+        return text[1:] if text.startswith('+') and not text.startswith('+++') else None
+
+    def inner_path(self, number):
+        return self.inners[number - 1] if 1 <= number <= len(self.inners) else ''
+
+    def cited(self, number):
+        window = ' '.join(comment for _, comment in self.scanned[max(0, number - 4):number])
+        return CITE.search(window) is not None
+
+
+def check_message(rev, short, subject, body, changed):
+    where = short
+    if BAD_SUBJECT.search(subject):
+        report('FAIL', 'message', where, f'subject "{subject}" is a work-in-progress or review-fix message; fold this commit '
+               'into the commit it fixes (git rebase -i, "fixup") so the history reads as if it was right the first time')
+    if not SUBJECT.match(subject):
+        report('FAIL', 'message', where, f'subject "{subject}" is not "area: summary"; reword it as a lower-case area, a colon, '
+               'a space and a summary, e.g. "power: request 9 V once the input limit reads back"')
+    if not subject.isascii():
+        report('FAIL', 'message', where, f'subject "{subject}" is not English; write the subject in English')
+    if len(subject) > 80:
+        report('FAIL', 'message', where, f'subject is {len(subject)} characters; shorten it to at most 80')
+    if subject.endswith('.'):
+        report('FAIL', 'message', where, 'subject ends with a period; remove the period')
+    paragraphs = [p for p in re.split(r'\n\s*\n', body.strip()) if p.strip()]
+    if paragraphs and all(TRAILER.match(l) for l in paragraphs[-1].splitlines()):
+        paragraphs.pop()
+    if changed > 20 and not paragraphs:
+        report('FAIL', 'message', where, f'changes {changed} non-test lines but has no body; reword the commit with a body '
+               'that states the problem, its root cause with the evidence, and why the change is at this layer')
+
+
+def arguments(code, start):
+    """The text of a call's arguments, from just after its opening parenthesis to the matching one."""
+    depth = 1
+    for i in range(start, len(code)):
+        depth += {'(': 1, ')': -1}.get(code[i], 0)
+        if depth == 0:
+            return code[start:i]
+    return code[start:]
+
+
+def nonzero(text):
+    return any(not ZERO.fullmatch(m[0]) for m in LITERAL.finditer(text))
+
+
+def _has_gpl_only_spdx(line):
+    match = SPDX_ID.search(line)
+    if not match:
+        return False
+    expr = re.sub(r'(?:\*/|-->)\s*$', '', match[1]).strip()
+    if not re.search(r'GPL', expr):
+        return False
+    return not (re.search(r'\bOR\b', expr) and re.search(r'\b(?:BSD|MIT)\b', expr))
+
+
+def _driver_listed_in_notice(path, inner_target, notice_text):
+    if not notice_text:
+        return False
+    candidates = [path.removesuffix('.license')]
+    if inner_target and inner_target != path:
+        candidates.append(inner_target.removesuffix('.license'))
+    for eff in candidates:
+        base = Path(eff).name
+        if re.search(r'(?<![\w/.-])' + re.escape(eff) + r'(?![\w.-])', notice_text):
+            return True
+        if base and re.search(r'(?<![\w.-])' + re.escape(base) + r'(?![\w.-])', notice_text):
+            return True
+        parts = Path(eff).parts[:-1]
+        for depth in range(3, len(parts) + 1):
+            anc = '/'.join(parts[:depth])
+            if re.search(r'(?<![\w/.-])' + re.escape(anc) + r'(?![/\w.-]|\s*\()', notice_text):
+                return True
+    return False
+
+
+def _check_gpl_spdx(path, inner_target, where, line_text, notice_text):
+    if not _has_gpl_only_spdx(line_text):
+        return
+    if path.startswith(('kernel/', 'boot/menu/', 'userland/')):
+        report('FAIL', 'arch', where,
+               f'GPL-only SPDX licence "{line_text.strip()}" in {path.split("/")[0]}/; '
+               'use APSL-2.0 (kernel/), BSD, MIT, or a dual BSD/MIT licence (OR)')
+    elif path.startswith('drivers/') and not is_test(path) and not (inner_target and is_test(inner_target)):
+        if not _driver_listed_in_notice(path, inner_target, notice_text):
+            report('FAIL', 'arch', where,
+                   f'GPL-only SPDX licence "{line_text.strip()}" in drivers/ without a matching NOTICE entry; '
+                   'list the imported GPL file or directory in NOTICE in the same commit, or use BSD/MIT')
+
+
+LEGACY_PATCH_PREFIXES = ()
+IN_TREE_LEGACY_DEF = re.compile(
+    r'\bclass\s+' + 'Piano' + r'\w+\b'
+    r'|\bnamespace\s+' + 'piano' + r'\w+\b'
+    r'|"(?:name|IOClass)"\s*:\s*"' + 'Piano'
+    r'|"CFBundleIdentifier"\s*:\s*"[^"]*' + 'Piano'
+)
+
+
+@functools.cache
+def _has_origin(rev, directory):
+    return git('cat-file', '-e', f'{rev}:{directory}/ORIGIN.toml', check=False) is not None
+
+
+def _in_origin_tree(rev, path):
+    """A tree imported from upstream, with its ORIGIN.toml at the root, keeps the upstream names."""
+    parts = Path(path).parts[:-1]
+    return any(_has_origin(rev, '/'.join(parts[:depth])) for depth in range(1, len(parts) + 1))
+
+
+@functools.cache
+def _blobs(rev):
+    return {line.split()[2] for line in git('ls-tree', '-r', rev).splitlines()}
+
+
+def _copy_kept(rev, path):
+    """A file deleted at rev whose content stays in the tree: one of two identical copies removed."""
+    blob = git('rev-parse', '--verify', '-q', f'{rev}^:{path}', check=False)
+    return blob is not None and blob.strip() in _blobs(rev)
+
+
+QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+
+
+def _in_tree(rev, path):
+    return git('rev-parse', '--verify', '-q', f'{rev}:{path}', check=False) is not None
+
+
+NAMED_SOURCE = re.compile(r'[\w.-]+\.(?:c|cc|cpp|h|hpp|m|mm)\b')
+SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm')
+RUNNER_SUFFIXES = ('', '.sh', '.py')
+GLOB = re.compile(r'[^\s"\'()\[\],=;|&<>`]*\*[^\s"\'()\[\],=;|&<>`]*')
+
+
+def _subjects(rev, path, seen):
+    """The non-test files a test builds at rev: those it includes, also through its test headers, or, for a runner
+    script, the sources it names."""
+    here = os.path.dirname(path)
+    script = not path.endswith(SOURCE_SUFFIXES)
+    found = []
+    for line in show(rev, path):
+        match = None if script else QUOTED_INCLUDE.match(line)
+        names = [os.path.basename(n) for n in NAMED_SOURCE.findall(line)] if script else [match.group(1)] if match else []
+        for name in names:
+            for directory in (here, os.path.dirname(here)):
+                candidate = os.path.normpath(os.path.join(directory, name))
+                if _in_tree(rev, candidate):
+                    if not is_test(candidate):
+                        found.append(candidate)
+                    elif candidate not in seen:
+                        seen.add(candidate)
+                        found += _subjects(rev, candidate, seen)
+                    break
+    return found
+
+
+def _globbed(path, text):
+    """Whether a glob in a runner's text takes path: by its directory when the glob names one, else by file name."""
+    for token in GLOB.findall(text):
+        head, _, tail = token.rpartition('/')
+        if '.' not in tail:
+            continue
+        if head and '$' not in head:
+            if fnmatch.fnmatchcase(path, token) or fnmatch.fnmatchcase(path, '*/' + token):
+                return True
+        elif fnmatch.fnmatchcase(os.path.basename(path), tail):
+            return True
+    return False
+
+
+def _runner(path):
+    return path == 'tests/host-tests.toml' or Path(path).suffix in RUNNER_SUFFIXES
+
+
+def _run_from(rev, path, seen=()):
+    """Whether something at rev^ that rev keeps runs test path: tests/host-tests.toml or a runner script names it (a
+    source also by its stem, which runners loop over) or, beside it, takes it by a glob, or a test beside it that is run
+    includes it."""
+    parent, name, here = f'{rev}^', os.path.basename(path), os.path.dirname(path)
+    beside = {here, os.path.dirname(here)}
+    seen = {*seen, path}
+    patterns = ['-e', name] + (['-e', Path(name).stem] if path.endswith(SOURCE_SUFFIXES) else [])
+    hits = git('grep', '-l', '-w', '-F', *patterns, parent, '--', check=False) or ''
+    for hit in hits.splitlines():
+        other = hit.split(':', 1)[1]
+        if other in seen or not _in_tree(rev, other):
+            continue
+        if _runner(other):
+            return True
+        if (is_test(other) and os.path.dirname(other) in beside
+                and any((m := QUOTED_INCLUDE.match(line)) and os.path.basename(m.group(1)) == name
+                        for line in show(parent, other))
+                and _run_from(rev, other, seen)):
+            return True
+    listed = git('ls-tree', '--name-only', parent, '--', *(d + '/' for d in beside if d), check=False) or ''
+    for other in ['tests/host-tests.toml', *listed.splitlines()]:
+        if (_runner(other) and other not in seen and _in_tree(rev, other)
+                and _globbed(path, '\n'.join(show(parent, other)))):
+            return True
+    return False
+
+
+def _guards_live_code(rev, path):
+    """A test deleted at rev that guarded code still running: something rev keeps ran it, and all it builds is still
+    there. A test nothing ran cannot fail, and one whose code goes with it has nothing left to check."""
+    return _run_from(rev, path) and all(_in_tree(rev, s) for s in _subjects(f'{rev}^', path, {path}))
+
+
+IDENTIFIER = re.compile(r'\b[A-Za-z_]\w{2,}\b')
+
+
+@functools.lru_cache(maxsize=None)
+def _named_outside_tests(rev, name):
+    found = git('grep', '-l', '-w', '-F', '-e', name, rev, '--', check=False) or ''
+    return any(not is_test(line.split(':', 1)[1]) for line in found.splitlines())
+
+
+def _names_removed_code(rev, text):
+    """Names something code named before rev and only tests name at rev."""
+    return any(_named_outside_tests(f'{rev}^', n) and not _named_outside_tests(rev, n) for n in set(IDENTIFIER.findall(text)))
+
+
+def _removed_assertions(rev, lines):
+    """Removed assertion lines, but not those of a removed block that named removed code: they checked that code."""
+    count, block = 0, []
+    for kind, _, _, text in [*lines, (' ', None, None, '')]:
+        if kind == '-':
+            block.append(text)
+            continue
+        if block and not any(_names_removed_code(rev, t) for t in block):
+            count += sum(1 for t in block if ASSERTION.search(t))
+        block = []
+    return count
+
+
+# The build and registration files an import commit updates along with its tree.
+IMPORT_SUPPORT = ('NOTICE', 'pins/', 'tools/build', 'tests/host-tests.toml', 'tests/build/')
+
+
+def is_import(rev, body, files):
+    """An Origin:-trailed commit whose every change is in a tree with an ORIGIN.toml (the patches it replaces
+    included) or in IMPORT_SUPPORT: its lines in the tree are upstream's or applied patches', so they are exempt from
+    the line and size gates. Local changes to such a tree carry no Origin: and are checked in full."""
+    paths = [f.old if f.status == 'D' else f.new for f in files]
+    return bool(ORIGIN_TRAILER.search(body)) and all(_in_origin_tree(rev, p) or p.startswith(IMPORT_SUPPORT)
+                                                     for p in paths)
+
+
+def _check_new_file_naming(rev, short, path, existing_dirs_cache):
+    if not path.startswith(('drivers/', 'userland/', 'firmware/')):
+        return
+    if _in_origin_tree(rev, path):
+        return
+    if rev not in existing_dirs_cache:
+        listed = git('ls-tree', '-d', '-r', '--name-only', f'{rev}^', 'drivers', 'userland', 'firmware', check=False) or ''
+        existing_dirs_cache[rev] = set(listed.splitlines())
+    existing_dirs = existing_dirs_cache[rev]
+    bad = None
+    p = Path(path)
+    if p.name.startswith(('Piano', 'piano-', 'piano_')):
+        bad = p.name
+    else:
+        parts = p.parts[:-1]
+        for depth in range(2, len(parts) + 1):
+            sub = '/'.join(parts[:depth])
+            if sub not in existing_dirs and parts[depth - 1].startswith(('Piano', 'piano-', 'piano_')):
+                bad = sub
+                break
+    if bad:
+        report('FAIL', 'arch', f'{short}:{path}',
+               f'newly added file uses legacy Piano*/piano-* naming ("{bad}"); '
+               'use Sm8750*/Adreno830* (sm8750_*/adreno830_*) for SoC-common code and Baldur*/baldur-* for board modules and tools')
+
+
+def check_in_tree_naming(head, whole):
+    short = head[:7]
+    for f in whole:
+        path = f.new
+        if f.status == 'D' or f.binary or is_patch(path) or is_test(path):
+            continue
+        if not path.startswith(('drivers/', 'userland/', 'firmware/')) or path.startswith(LEGACY_PATCH_PREFIXES):
+            continue
+        if _in_origin_tree(head, path):
+            continue
+        if Path(path).suffix not in (CODE | {'.json'}):
+            continue
+        removed = Counter(line.strip() for kind, _, _, line in f.lines if kind == '-')
+        for kind, _, number, line in f.lines:
+            if kind != '+':
+                continue
+            if removed[line.strip()] > 0:
+                removed[line.strip()] -= 1
+                continue
+            cleaned = re.sub(r'\busing\s+namespace\s+\w+\s*;', '', line)
+            if IN_TREE_LEGACY_DEF.search(cleaned):
+                report('FAIL', 'arch', f'{short}:{path}:{number}',
+                       'in-tree promoted module introduces legacy Piano*/piano* class, namespace, or descriptor; '
+                       'use Sm8750*/Adreno830* for SoC modules and Baldur*/Ufs* for board or firmware modules')
+
+
+def check_lines(rev, short, files, pins, imported=False):
+    sources = {}
+    existing_dirs_cache = {}
+    notice_text = None
+
+    def get_notice():
+        nonlocal notice_text
+        if notice_text is None:
+            notice_text = '\n'.join(show(rev, 'NOTICE'))
+        return notice_text
+
+    for f in files:
+        path = f.new
+        if f.binary:
+            continue
+        if f.status == 'A':
+            _check_new_file_naming(rev, short, path, existing_dirs_cache)
+        upstream = imported and _in_origin_tree(rev, f.old if f.status == 'D' else path)
+        code = Path(path).suffix in CODE or (is_patch(path) and path.startswith(('kernel/', 'drivers/')))
+        markdown = path.endswith('.md')
+        in_kernel_or_drivers = path.startswith(('kernel/', 'drivers/'))
+        in_spdx_guarded = path.startswith(('kernel/', 'drivers/', 'boot/menu/', 'userland/'))
+        if f.status == 'D':
+            if is_test(f.old) and not upstream and not _copy_kept(rev, f.old) and _guards_live_code(rev, f.old):
+                report('FAIL', 'dead', f'{short}:{f.old}', 'deletes a test file; keep the test, and change what it checks '
+                       'only together with the behaviour it checks, saying why in the commit message')
+            continue
+        if is_test(f.old) and f.status != 'A' and not upstream:
+            removed = _removed_assertions(rev, f.lines)
+            added = sum(1 for kind, _, _, text in f.lines if kind == '+' and ASSERTION.search(text))
+            if removed > added:
+                report('FAIL', 'dead', f'{short}:{path}', f'removes {removed} assertion lines and adds {added}; keep every '
+                       'assertion, or replace each one in the same commit by one that checks the new behaviour')
+        if not any(kind == '+' for kind, _, _, _ in f.lines):
+            continue
+        source = sources.setdefault(path, Source(rev, path))
+        moved_lines = Counter()
+        if f.status != 'A':
+            for kind, _, _, raw_minus in f.lines:
+                if kind == '-':
+                    prev = (raw_minus[1:] if is_patch(f.old) and raw_minus.startswith('+') and not raw_minus.startswith('+++')
+                            else (None if is_patch(f.old) else raw_minus))
+                    if prev is not None:
+                        moved_lines[prev.strip()] += 1
+        for kind, _, number, raw_text in f.lines:
+            if kind != '+':
+                continue
+            where = f'{short}:{path}:{number}'
+            if in_spdx_guarded and is_patch(path) and not raw_text.startswith(('+', '-', ' ')):
+                _check_gpl_spdx(path, '', where, raw_text, get_notice())
+            text = source.added(raw_text)
+            if text is None:
+                continue
+            is_moved = False
+            if moved_lines[text.strip()] > 0:
+                moved_lines[text.strip()] -= 1
+                is_moved = True
+            if not markdown and not upstream and DEAD.search(text):
+                report('FAIL', 'dead', where, f'"{text.strip()}" is a leftover (disabled code, a to-do marker or a silenced '
+                       'warning); remove it and fix the cause instead')
+            inner_target = source.inner_path(number) if source.patch else path
+            if in_spdx_guarded and not markdown and not is_moved:
+                _check_gpl_spdx(path, inner_target, where, text, get_notice())
+            if upstream:
+                continue
+            if (not markdown and not path.startswith(('pins/', 'LICENSES/')) and not path.endswith('.license')
+                    and not re.search(r'<!DOCTYPE|\bxmlns\b', text)):
+                for url in URL.findall(text):
+                    key = url.rstrip('.,;:').removesuffix('.git').rstrip('/')
+                    if key not in pins:
+                        report('CHECK', 'pins', where, f'URL {key} is not in any pins/*.toml')
+            if path.startswith('drivers/soc/') and not is_test(path) and LONG_HEX.search(text):
+                report('CHECK', 'board', where, f'hex literal {LONG_HEX.search(text)[0]} in SoC code (a board value would '
+                       'belong in boards/<board>/board.toml)')
+            if not code:
+                continue
+            body, comment = source.scanned[number - 1]
+            uncommented = source.uncommented[number - 1]
+            if in_kernel_or_drivers and not is_moved and (PROC_SELFNAME.search(body) or SANDBOX_GRANT.search(uncommented)):
+                report('FAIL', 'arch', where,
+                       'process-name check or sandbox bypass (proc_selfname / NativeSandboxGrant) in kernel/ or drivers/; '
+                       'authenticate callers by UID or entitlement instead')
+            if (path.startswith('drivers/') and not is_moved and not is_test(path)
+                    and (not inner_target or not is_test(inner_target))
+                    and Path(inner_target or path).suffix in C_FAMILY
+                    and UNTIMED_ASSERT_W.search(body)):
+                report('FAIL', 'arch', where,
+                       'untimed assert_wait() in driver code; '
+                       'use assert_wait_deadline() or assert_wait_timeout() with a cited hardware timeout')
+            if not body.strip() and CODE_COMMENT.match(comment.rstrip('*/ ')):
+                report('CHECK', 'dead', where, f'comment "{comment}" reads like commented-out code')
+            hits = [m[0].rstrip('( ') for m in SLEEP_CALL.finditer(body) if nonzero(arguments(body, m.end()))]
+            hits += [m[1] or m[3] for m in ASSIGN.finditer(body)
+                     if WAIT_NAME.search(m[1] or m[3]) and not ZERO.fullmatch(m[2] or m[4])]
+            if hits and not is_test(path) and (not inner_target or not is_test(inner_target)) and not source.cited(number):
+                report('CHECK', 'source', where, f'{", ".join(dict.fromkeys(hits))} with a literal value and no source '
+                       '(Linux file or function, datasheet section, commit) in a comment on this line or the 3 above')
+
+
+def check_history(commits, diffs):
+    added = defaultdict(dict)       # path -> {stripped line: commit}
+    seen = set()
+    for rev, short, subject in commits:
+        files = diffs[rev]
+        for f in files:
+            if f.status == 'R' and f.old in added:
+                added[f.new].update(added.pop(f.old))
+        for f in files:
+            plus = [t.strip() for k, _, _, t in f.lines if k == '+']
+            minus = [t.strip() for k, _, _, t in f.lines if k == '-']
+            moved = set(plus) & set(minus)
+            earlier = defaultdict(list)
+            for text in minus:
+                if len(re.sub(r'\s', '', text)) >= 8 and text not in moved and text in added[f.old]:
+                    earlier[added[f.old][text]].append(text)
+            for (first, first_subject), lines in earlier.items():
+                if (first, rev, f.new) in seen:
+                    continue
+                seen.add((first, rev, f.new))
+                report('CHECK', 'history', f'{short}:{f.new}', f'removes or rewrites {len(lines)} line(s) that {first} '
+                       f'("{first_subject}") added, e.g. "{lines[0][:80]}"')
+            for text in plus:
+                added[f.new][text] = (short, subject)
+
+
+def check_hygiene(base, head, files_added):
+    out = git('diff', '--check', f'{base}...{head}', check=False) or ''
+    for line in out.splitlines():
+        match = re.match(r'(.+?):(\d+): (.+?)\.?$', line)
+        if match:
+            report('FAIL', 'hygiene', f'{match[1]}:{match[2]}', f'{match[3]}; remove it (git diff --check)')
+    for path, binary in files_added:
+        if path.startswith('LICENSES/'):
+            continue
+        licensed = git('cat-file', '-e', f'{head}:{path}.license', check=False) is not None
+        if binary and not licensed:
+            report('FAIL', 'hygiene', path, f'binary file without a licence; add {path}.license with an '
+                   '"SPDX-License-Identifier:" line (and "SPDX-FileCopyrightText:" for third-party data)')
+        elif not binary and not licensed and not any('SPDX-License-Identifier' in l for l in show(head, path)[:5]):
+            report('FAIL', 'hygiene', path, 'no SPDX-License-Identifier in the first 5 lines; add one as a comment in the '
+                   f'file\'s syntax, or add {path}.license if the format has no comments')
+    if not (ROOT / 'tools/check-docs.py').is_file():
+        return
+    docs = subprocess.run([sys.executable, ROOT / 'tools/check-docs.py'], cwd=ROOT, capture_output=True, text=True)
+    if docs.returncode:
+        errors = [l[6:] for l in docs.stdout.splitlines() if l.startswith('ERROR ')]
+        if not errors:
+            errors = ['tools/check-docs.py: ' + ((docs.stdout + docs.stderr).strip().splitlines() or ['failed'])[-1]]
+        for error in errors:
+            where, _, what = error.partition(': ')
+            report('FAIL', 'hygiene', where, f'{what}; fix the Markdown until tools/check-docs.py passes')
+
+
+def check_patch_series(head):
+    listed = (git('ls-tree', '-r', '--name-only', head, 'kernel/patches', check=False) or '').splitlines()
+    by_version = defaultdict(set)
+    versions = set()
+    for path in listed:
+        parts = path.split('/', 3)
+        if len(parts) < 4:
+            continue
+        version, rel = parts[2], parts[3]
+        versions.add(version)
+        # platform/ patches apply to ArmDTPlatform in tools/build-support/kernel.py, not XNU's series.
+        if rel.endswith('.patch') and not rel.startswith('platform/'):
+            by_version[version].add(rel)
+    for version in sorted(versions):
+        prefix = f'kernel/patches/{version}'
+        series_path = f'{prefix}/series'
+        raw = git('show', f'{head}:{series_path}', check=False)
+        files = by_version[version]
+        if raw is None:
+            if files:
+                report('FAIL', 'series', series_path, f'missing series file for {len(files)} patch(es); add {series_path}')
+            continue
+        entries, seen = [], set()
+        for line in raw.splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith('#'):
+                continue
+            if entry in seen:
+                report('FAIL', 'series', series_path, f'duplicate entry "{entry}"; list each patch once in series')
+            else:
+                seen.add(entry)
+                entries.append(entry)
+        for entry in entries:
+            if entry not in files:
+                report('FAIL', 'series', series_path, f'lists missing patch "{entry}"; add the file or remove it from series')
+        for rel in sorted(files - seen):
+            report('FAIL', 'series', f'{prefix}/{rel}', f'not listed in {series_path}; add it to series or remove the file')
+
+
+def design_issue_value(text):
+    """Value on the design-issue line after stripping HTML comments, or None if the line is absent."""
+    cleaned = COMMENT_BLOCK.sub('', text.replace('\r\n', '\n'))
+    match = DESIGN_ISSUE_LINE.search(cleaned)
+    return ' '.join(match[1].split()) if match else None
+
+
+def check_template(base, body_path):
+    template = rule_file(base, '.github/pull_request_template.md')
+    if template is None:
+        report('NOTE', 'template', '.github/pull_request_template.md', 'skipped: the base has no template')
+        return
+    sections = re.split(r'^(## .*?)[ \t]*$', template, flags=re.M)
+    placeholder = {sections[i].strip(): ' '.join(COMMENT_BLOCK.sub('', sections[i + 1]).split())
+                   for i in range(1, len(sections) - 1, 2)}
+    body = Path(body_path).read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
+    if DESIGN_ISSUE_LINE.search(template):
+        val = design_issue_value(body)
+        empty = design_issue_value(template)
+        if val is None:
+            report('FAIL', 'template', '设计 issue / Design issue', 'line missing from the pull request description; '
+                   'copy the line from .github/pull_request_template.md and fill in a link or why it is not needed')
+        elif not val or val == empty:
+            report('FAIL', 'template', '设计 issue / Design issue', 'line is empty; give the design issue link or '
+                   'explain why a design issue is not needed')
+    parts = re.split(r'^(#{1,2} .*?)[ \t]*$', body, flags=re.M)
+    given = {parts[i].strip(): ' '.join(COMMENT_BLOCK.sub('', parts[i + 1]).split()) for i in range(1, len(parts) - 1, 2)}
+    for heading, empty in placeholder.items():
+        if heading not in given:
+            report('FAIL', 'template', heading, 'section missing from the pull request description; copy the heading '
+                   'from .github/pull_request_template.md and fill it in')
+        elif not given[heading] or given[heading] == empty:
+            report('FAIL', 'template', heading, 'section is empty (only the template\'s comment); write its content, or '
+                   '"N/A" with the reason')
+
+
+HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
+
+
+def check_test_table(head):
+    """bash -e ignores the status of a negated command (`! cmd`), so such a line asserts nothing."""
+    text = git('show', f'{head}:tests/host-tests.toml', check=False)
+    for test in tomllib.loads(text).get('test', []) if text else []:
+        end = None
+        for line in test['run'].replace('\\\n', ' ').splitlines():
+            if end:
+                end = None if line.strip() == end else end
+                continue
+            if heredoc := HEREDOC.search(line):
+                end = heredoc.group(2)
+            if re.match(r'\s*!\s', line) and '||' not in line:
+                report('FAIL', 'tests', test['name'], f'"{line.strip()[:60]}" never fails the test: bash -e ignores the '
+                       'status of a command negated with "!"; write "! cmd || exit 1"')
+
+
+def check_tests(commits, diffs):
+    jobs, skipped = [], defaultdict(list)
+    for rev, short, _ in commits:
+        text = git('show', f'{rev}:tests/host-tests.toml', check=False)
+        if text is None:
+            continue
+        changed = {p for f in diffs[rev] for p in (f.old, f.new)}
+        for test in tomllib.loads(text).get('test', []):
+            if not any(p.startswith(tuple(test['paths'])) for p in changed):
+                continue
+            missing = [v for v in test.get('needs', []) if not os.environ.get(v)]
+            if missing:
+                skipped[test['name'], ', '.join(missing)].append(short)
+            else:
+                jobs.append((rev, short, test))
+    for (name, missing), shorts in skipped.items():
+        report('NOTE', 'tests', name, f'skipped at {", ".join(shorts)}: set {missing} to run it (see tests/host-tests.toml)')
+    if not jobs:
+        return
+    temp = Path(tempfile.mkdtemp(prefix='pr-check.'))
+    trees = {}
+    try:
+        for rev, short, _ in jobs:
+            if rev not in trees:
+                trees[rev] = temp / short
+                git('worktree', 'add', '--detach', '--quiet', trees[rev], rev)
+
+        def run(job):
+            rev, short, test = job
+            out = Path(tempfile.mkdtemp(prefix='out.', dir=temp))
+            try:
+                done = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', test['run']], cwd=trees[rev],
+                                      env={**os.environ, 'OUT': str(out)}, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, errors='replace',
+                                      timeout=test.get('timeout', 1800))
+                return job, done.returncode, done.stdout
+            except subprocess.TimeoutExpired as expired:
+                return job, 'timeout', (expired.stdout or b'').decode(errors='replace') if isinstance(
+                    expired.stdout, bytes) else (expired.stdout or '')
+            finally:
+                shutil.rmtree(out, ignore_errors=True)
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+            for (rev, short, test), code, output in pool.map(run, jobs):
+                if code:
+                    tail = '\n    '.join(output.rstrip().splitlines()[-20:])
+                    report('FAIL', 'tests', f'{short}:{test["name"]}', f'exited with {code}; fix the code (not the test) '
+                           f'until it passes. Last lines:\n    {tail}')
+    finally:
+        for tree in trees.values():
+            git('worktree', 'remove', '--force', tree, check=False)
+        git('worktree', 'prune', check=False)
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def check(base, head, merge_base, body_path, tests):
+    """Run every gate on merge_base..head; return the number of commits."""
+    commits, merges = [], []
+    for line in git('rev-list', '--reverse', '--parents', f'{merge_base}..{head}').split('\n'):
+        if line:
+            rev, *parents = line.split()
+            (merges if len(parents) > 1 else commits).append(rev)
+    for rev in merges:
+        report('FAIL', 'merge', rev[:7], f'merge commit in the series; rebase onto the base instead (git rebase {base}) so '
+               'the history is linear')
+    pins = '\n'.join(git('show', f'{head}:{p}') for p in git('ls-tree', '--name-only', head, 'pins/').split()
+                     if p.endswith('.toml'))
+    info, diffs, stats, local = [], {}, {}, []
+    local_commits_present = False
+    for rev in commits:
+        short = rev[:7]
+        subject, _, body = git('log', '-1', '--format=%s%n%b', rev).partition('\n')
+        diffs[rev] = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', f'{rev}^', rev))
+        info.append((rev, short, subject))
+        if not ORIGIN_TRAILER.search(body):
+            local_commits_present = True
+        imported = is_import(rev, body, diffs[rev])
+        if not imported:
+            local.append(rev)
+        stats[rev] = diff_effective_stats(diffs[rev], f'{rev}^', rev)
+        check_message(rev, short, subject, body, stats[rev][0])
+        check_lines(rev, short, diffs[rev], pins, imported)
+    check_history(info, diffs)
+    whole = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', merge_base, head))
+    check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
+    check_in_tree_naming(head, whole)
+    check_patch_series(head)
+    check_test_table(head)
+    if body_path:
+        check_template(base, body_path)
+    design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None
+    has_design = bool(design_val) and not BARE_NA.fullmatch(design_val)
+    oversized = []
+    if len(local) == len(commits):
+        sized = whole
+        total, total_code, test_changed = diff_effective_stats(whole, merge_base, head)
+    else:
+        # Import commits do not count towards the size: sum the local commits instead.
+        sized = [f for rev in local for f in diffs[rev]]
+        total, total_code = (sum(stats[rev][i] for rev in local) for i in (0, 1))
+        test_changed = any(stats[rev][2] for rev in local)
+    if local_commits_present and total_code > HOST_TEST_CODE_THRESHOLD and not test_changed:
+        report('FAIL', 'tests', f'{merge_base[:7]}..{head[:7]}',
+               f'{total_code} effective changed non-test code lines without host test updates; '
+               'add or update a host unit test under tests/ (or in tests/host-tests.toml)')
+    if total > 300:
+        oversized.append(f'{total} changed non-test lines')
+    modules = sorted({'/'.join(f.new.split('/')[:-1][:2]) for f in sized if '/' in f.new and not is_test(f.new)})
+    if len(modules) > 2:
+        oversized.append(f'changes {len(modules)} modules ({", ".join(modules)})')
+    for reason in oversized:
+        if body_path and not has_design:
+            report('FAIL', 'size', f'{merge_base[:7]}..{head[:7]}',
+                   f'{reason} without a design issue link or reason in the pull request description; '
+                   'open a design issue first or explain why none is needed on the "设计 issue / Design issue:" line')
+        else:
+            report('CHECK', 'size', f'{merge_base[:7]}..{head[:7]}', reason)
+    if tests:
+        check_tests(info, diffs)
+    return len(commits) + len(merges)
+
+
+def lines(level=None):
+    return [f'{lv} {gate} {where}: {text}' for _, _, lv, gate, where, text in sorted(findings, key=lambda f: f[:2])
+            if level in (None, lv)]
+
+
+def rule_sections(rules, titles, examples=None):
+    parts = re.split(r'^(## .*?)[ \t]*$', rules, flags=re.M)
+    sections = {parts[i][3:].strip(): parts[i] + parts[i + 1] for i in range(1, len(parts) - 1, 2)}
+    out = []
+    for title in titles:
+        if title not in sections:
+            sys.exit(f'pr-check: CONTRIBUTING.en.md has no "## {title}" section')
+        out.append(re.split(r'^# ', sections[title], flags=re.M)[0].rstrip() + '\n')
+    if examples:
+        out.append('## Examples\n\n' + examples.split('\n## ', 1)[-1].split('\n', 1)[-1].strip() + '\n')
+    return out
+
+
+def plan_rule_file(base, path):
+    """A rule file from BASE, or for a plan written outside a checkout, the copy beside this script."""
+    if base:
+        return rule_file(base, path)
+    return next((p.read_text(encoding='utf-8') for p in (ROOT / path, Path(__file__).resolve().parents[1] / path)
+                 if p.is_file()), None)
+
+
+def check_plan(plan_path, base=None):
+    path = Path(plan_path)
+    if not path.is_file():
+        sys.exit(f'pr-check: plan file not found: {plan_path}')
+    raw = path.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
+    parts = re.split(r'^(#{1,3} .*?)[ \t]*$', raw, flags=re.M)
+    answered = {}
+    for i in range(1, len(parts) - 1, 2):
+        title = re.sub(r'^#{1,3}\s+', '', parts[i]).strip()
+        content = ' '.join(COMMENT_BLOCK.sub('', parts[i + 1]).split())
+        match = PLAN_NUMBER.match(title)
+        qnum = int(match[1]) if match else next((n for n, _, pat in PLAN_QUESTIONS if pat.search(title)), None)
+        if qnum is not None:
+            answered[qnum] = f'{answered[qnum]} {content}'.strip() if qnum in answered else content
+    for qnum, label, _ in PLAN_QUESTIONS:
+        if qnum not in answered:
+            report('FAIL', 'plan', label, f'section missing from {plan_path}; answer all four questions from '
+                   'CONTRIBUTING.en.md')
+        elif not answered[qnum] or BARE_NA.fullmatch(answered[qnum]):
+            report('FAIL', 'plan', label, f'section is empty in {plan_path}; write a concrete answer before reviewing '
+                   'the plan')
+    failed = lines('FAIL')
+    if failed:
+        for line in failed:
+            print(line)
+        print(f'pr-check: {len(failed)} FAIL in plan {plan_path}; answer all four questions and run '
+              'tools/pr-check --plan again')
+        sys.exit(1)
+    rules = plan_rule_file(base, 'CONTRIBUTING.en.md') or sys.exit('pr-check: CONTRIBUTING.en.md not found')
+    out = rule_sections(rules, PLAN_SECTIONS, plan_rule_file(base, EXAMPLES))
+    out.append(PLAN_PROMPT.rstrip() + '\n')
+    out.append('## Plan\n\n' + raw.strip() + '\n')
+    sys.stdout.write('\n'.join(out))
+
+
+def review(base, head, merge_base, body_path):
+    rules = rule_file(base, 'CONTRIBUTING.en.md') or sys.exit('pr-check: CONTRIBUTING.en.md not found')
+    prompt = rule_file(base, '.github/review-prompt.md') or sys.exit('pr-check: .github/review-prompt.md not found')
+    text = re.search(r'^```text\n(.*?)^```', prompt, re.S | re.M) or sys.exit('pr-check: no ```text block in '
+                                                                            '.github/review-prompt.md')
+    out = rule_sections(rules, REVIEW_SECTIONS, rule_file(base, EXAMPLES))
+    out.append(text[1].rstrip() + '\n')
+    body = Path(body_path).read_text(encoding='utf-8', errors='replace').strip() if body_path else '(not given)'
+    out.append('## Pull request description\n\n' + body + '\n')
+    check(base, head, merge_base, None, tests=False)
+    out.append('## Mechanical observations (judge each one; many are not defects)\n\n'
+               + ('\n'.join(lines('CHECK')) or '(none)') + '\n')
+    out.append('## Commits\n\n' + git('log', '--reverse', '--format=%h %s%n%n%b', f'{merge_base}..{head}').rstrip() + '\n')
+    out.append('## Diff\n\n' + git('diff', f'{merge_base}...{head}'))
+    sys.stdout.write('\n'.join(out))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--base', help='branch the pull request targets (default: upstream/dev, else origin/dev)')
+    parser.add_argument('--pr-body', help='file with the pull request description')
+    parser.add_argument('--no-tests', action='store_true', help='skip the host tests')
+    parser.add_argument('--review', action='store_true', help='print the self-review prompt instead of checking')
+    parser.add_argument('--plan', help='check a four-question plan file and print a plan-review prompt')
+    args = parser.parse_args()
+    if args.plan:
+        return check_plan(args.plan, args.base)
+    base = args.base or next((r for r in ('upstream/dev', 'origin/dev')
+                              if git('rev-parse', '--verify', '-q', r + '^{commit}', check=False)), None)
+    if base is None:
+        sys.exit('pr-check: neither upstream/dev nor origin/dev exists; pass --base or '
+                 'git remote add upstream <URL of this project> && git fetch upstream')
+    head = git('rev-parse', 'HEAD').strip()
+    merge_base = git('merge-base', base, head).strip()
+    if args.review:
+        return review(base, head, merge_base, args.pr_body)
+    count = check(base, head, merge_base, args.pr_body, not args.no_tests)
+    for line in lines():
+        print(line)
+    failed, checks = len(lines('FAIL')), len(lines('CHECK'))
+    if failed:
+        print(f'pr-check: {failed} FAIL in {count} commits; fix every FAIL, rewrite the commits and run tools/pr-check '
+              'again (CHECK lines do not fail; the review judges them)')
+        sys.exit(1)
+    print(f'pr-check: no FAIL in {count} commits, {checks} CHECK; next, run tools/pr-check --review and give its whole '
+          'output to a model in a new session')
+
+
+if __name__ == '__main__':
+    main()

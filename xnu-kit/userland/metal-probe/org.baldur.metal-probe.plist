@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0"><dict>
+    <key>Label</key><string>org.baldur.metal-probe</string>
+    <key>ProgramArguments</key><array>
+        <string>/Library/PrivilegedHelperTools/baldur-metal-probe</string>
+        <string>system</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StandardErrorPath</key><string>/dev/console</string>
+</dict></plist>

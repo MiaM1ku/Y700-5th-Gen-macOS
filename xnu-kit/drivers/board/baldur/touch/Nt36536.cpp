@@ -1,0 +1,1512 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// HID integration derived from BaldurTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
+// Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (native touch screen and injection).
+// Register sequence references drivers/input/touchscreen/nt36536 (linux-sm8750
+// 658c139dd9f3f51acd019545febb65f7a7956be2) and the XN242 cascade SRAM layout in
+// linux0922/UniXNU-baldur@5d1f305549cb2c5376f583e08a628546efca064b.
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+// Shared IRQ dispatcher: lenzhang/UniXNU-xiaomipad8pro@3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+// IRQ and recovery facts: linux-sm8750@91cf63eb6f80c6dec942f7bdc95cb6b031677387,
+// arch/arm64/boot/dts/qcom/sm8750-baldur.dts and drivers/input/touchscreen/nt36536.
+#include "../../../common/tlmm/Sm8750TlmmIrq.h"
+#include "../../../common/privilege/CallerPrivilege.h"
+#include <Sm8750DisplayFollow.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <sys/vnode.h>
+#include <sys/proc.h>
+#include <libkern/crypto/sha2.h>
+#include "BaldurBoard.h"
+#include "BaldurTouchWake.h"
+#include "TouchRotation.h"
+#include "TouchScreenHid.h"
+#include "TouchNative.h"
+#include "TouchInject.h"
+#include "StylusHid.h"
+
+using namespace baldur;
+using namespace baldurtouch;
+
+extern "C" void sm8750_cpu_input_boost(void);
+extern "C" void sm8750_gpu_input_boost(void);
+
+static_assert(baldur::width == baldurtouchboard::panel_width && baldur::height == baldurtouchboard::panel_height,
+              "NT36536 sensor axes must match board.toml panel active size");
+
+namespace {
+struct Pin {
+    IOMemoryMap *map;
+    volatile uint32_t *regs;
+    uint32_t control, output, intr;
+    bool open(unsigned n, bool readOnly = false) {
+        auto *mem = IODeviceMemory::withRange(tlmm + n * stride, stride);
+        map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache | (readOnly ? kIOMapReadOnly : 0)) : nullptr;
+        OSSafeReleaseNULL(mem);
+        if (!map) return false;
+        regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        control = regs[0]; output = regs[1] & 2; intr = regs[2];
+        return true;
+    }
+    void configure(unsigned drive, bool out) {
+        regs[0] = (control & ~0x3ffu) | (drive << 6) | (unsigned(out) << 9) |
+                  ((control & (1u << 11)) ? (1u << 12) : 0u);
+    }
+    void set(bool high) {
+        regs[1] = high ? 2 : 0;
+        __builtin_arm_dsb(0xf);
+    }
+    void setRaw(bool high) { regs[1] = high ? 2 : 0; }
+    bool hasDirection(bool out) const {
+        const uint32_t ctl = regs[0];
+        return !(ctl & (0xfu << 2)) && bool(ctl & (1u << 9)) == out &&
+               (!(ctl & (1u << 11)) || (ctl & (1u << 12)));
+    }
+    void log(unsigned n, const char *name) const {
+        if (!map) {
+            IOLog("BaldurTouch: %s GPIO%u unmapped\n", name, n);
+            return;
+        }
+        const uint32_t ctl = regs[0], io = regs[1];
+        IOLog("BaldurTouch: %s GPIO%u ctl=%08x (was %08x) mux=%u oe=%u io=%08x in=%u out=%u\n",
+              name, n, ctl, control, (ctl >> 2) & 0xf, (ctl >> 9) & 1, io, io & 1, (io >> 1) & 1);
+    }
+};
+
+uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+
+uint32_t bootArgU32(const char *name, uint32_t fallback) {
+    uint32_t value = fallback;
+    return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
+}
+
+bool panelDisplayUuid(char *out, size_t size) {
+    bool found = false;
+    OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+    if (!match) return false;
+    if (OSIterator *it = IOService::getMatchingServices(match)) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *svc = OSDynamicCast(IOService, o);
+            if (!svc) continue;
+            const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
+            if (u && screenUuidValid(u->getCStringNoCopy())) {
+                strlcpy(out, u->getCStringNoCopy(), size);
+                found = true;
+                break;
+            }
+        }
+        it->release();
+    }
+    match->release();
+    return found;
+}
+
+IOBufferMemoryDescriptor *loadImage() {
+    auto ctx = vfs_context_kernel();
+    vnode_t file = nullptr;
+    if (vnode_lookup(firmwarePath, 0, &file, ctx)) return nullptr;
+    auto *buf = IOBufferMemoryDescriptor::withCapacity(imageSize, kIODirectionNone);
+    bool ok = false;
+    if (buf && vnode_isreg(file)) {
+        int residual = imageSize;
+        auto *data = static_cast<char *>(buf->getBytesNoCopy());
+        int err = vn_rdwr(UIO_READ, file, data, imageSize, 0, UIO_SYSSPACE, 0,
+                          vfs_context_ucred(ctx), &residual, kernproc);
+        if (!err && !residual) {
+            SHA256_CTX sha;
+            uint8_t hash[32];
+            SHA256_Init(&sha);
+            SHA256_Update(&sha, data, imageSize);
+            SHA256_Final(hash, &sha);
+            ok = memcmp(hash, digest, sizeof(hash)) == 0;
+        }
+    }
+    vnode_put(file);
+    if (!ok) OSSafeReleaseNULL(buf);
+    return buf;
+}
+}
+
+constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
+
+class BaldurStylusHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(BaldurStylusHID)
+public:
+    IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
+        const auto &desc=baldurtouch::stylus::kPenDescriptor;
+        *d=IOBufferMemoryDescriptor::withBytes(desc.bytes,desc.length,kIODirectionNone);
+        return *d?kIOReturnSuccess:kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override{return OSString::withCString("SPI");}
+    OSString *newProductString() const override{return OSString::withCString("NT36536 Active Pen");}
+    OSNumber *newVendorIDNumber() const override{return OSNumber::withNumber(kStylusVendorId,32);}
+    OSNumber *newProductIDNumber() const override{return OSNumber::withNumber(kStylusProductId,32);}
+    OSNumber *newPrimaryUsagePageNumber() const override{return OSNumber::withNumber(0x0d,32);}
+    OSNumber *newPrimaryUsageNumber() const override{return OSNumber::withNumber(2,32);}
+};
+OSDefineMetaClassAndStructors(BaldurStylusHID,IOHIDDevice)
+
+// Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
+class BaldurTouchScreenHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(BaldurTouchScreenHID)
+public:
+    IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
+        *d = IOBufferMemoryDescriptor::withBytes(kScreenDescriptor.bytes,
+                     kScreenDescriptor.length, kIODirectionNone);
+        return *d ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+    OSString *newProductString() const override { return OSString::withCString("NT36536 Touch Screen"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("BaldurTouchScreen"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kScreenVendorId, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kScreenProductId, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kScreenLocationId, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kPageDigitizer, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kUsageTouchScreen, 32); }
+};
+OSDefineMetaClassAndStructors(BaldurTouchScreenHID, IOHIDDevice)
+
+// Zero-TCC virtual 6KRO USB HID keyboard for baldur-osk floating virtual keyboard.
+// Split into TWO HID devices (matching OPPO Pad Mini's zero-TCC architecture):
+//   1. BaldurVirtualKbdHID (0x0627:0x0001, UsagePage 0x01 / Usage 0x06):
+//      Pure standard 6KRO Boot Keyboard (Report ID 1). Never opened by userspace.
+//      VID 0x0627 PID 0x0001 avoids macOS Keyboard Setup Assistant popups.
+//   2. BaldurVkbdCtrlHID (0x1af4:0x4b42, UsagePage 0xFF00 / Usage 0x01):
+//      Vendor-defined control HID with Feature Report ID 7: [7, mods, k0..k5].
+//      Because UsagePage 0xFF00 is NOT a Keyboard, macOS allows non-root LaunchAgents
+//      to call IOHIDDeviceOpen + IOHIDDeviceSetReport with ZERO Input Monitoring TCC!
+static constexpr uint8_t kBaldurVkbdDesc[] = {
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x06,       // Usage (Keyboard)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x01,       //   Report ID (1) - Standard 6KRO Input
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0xE0,       //   Usage Minimum (Left Control)
+    0x29, 0xE7,       //   Usage Maximum (Right GUI)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
+    0x75, 0x01,       //   Report Size (1)
+    0x95, 0x08,       //   Report Count (8)
+    0x81, 0x02,       //   Input (Data, Variable, Absolute)
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x08,       //   Report Size (8)
+    0x81, 0x01,       //   Input (Constant)
+    0x95, 0x05,       //   Report Count (5)
+    0x75, 0x01,       //   Report Size (1)
+    0x05, 0x08,       //   Usage Page (LEDs)
+    0x19, 0x01,       //   Usage Minimum (Num Lock)
+    0x29, 0x05,       //   Usage Maximum (Kana)
+    0x91, 0x02,       //   Output (Data, Variable, Absolute) - LEDs
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x03,       //   Report Size (3)
+    0x91, 0x01,       //   Output (Constant) - LED padding
+    0x95, 0x06,       //   Report Count (6)
+    0x75, 0x08,       //   Report Size (8)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00,       //   Usage Minimum (0)
+    0x2A, 0xFF, 0x00, //   Usage Maximum (255)
+    0x81, 0x00,       //   Input (Data, Array)
+    0xC0              // End Collection
+};
+
+static constexpr uint8_t kBaldurVkbdCtrlDesc[] = {
+    0x06, 0x00, 0xFF, // Usage Page (Vendor Defined 0xFF00)
+    0x09, 0x01,       // Usage (1)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x07,       //   Report ID (7) - Zero-TCC Keyboard Inject
+    0x09, 0x02,       //   Usage (2)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x07,       //   Report Count (7) - mods + 6 keys
+    0xB1, 0x02,       //   Feature (Data, Variable, Absolute)
+    0xC0              // End Collection
+};
+
+class BaldurVirtualKbdHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(BaldurVirtualKbdHID)
+    IOLock *emitLock = nullptr;
+    uint32_t sentCount = 0;
+public:
+    using IOHIDDevice::getReport;
+    using IOHIDDevice::setReport;
+
+    bool start(IOService *provider) override {
+        emitLock = IOLockAlloc();
+        if (!emitLock) return false;
+        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+        setProperty("CountryCode", static_cast<unsigned long long>(0), 32);
+        return IOHIDDevice::start(provider);
+    }
+    void stop(IOService *provider) override {
+        IOHIDDevice::stop(provider);
+        if (emitLock) { IOLockFree(emitLock); emitLock = nullptr; }
+    }
+    IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
+        *d = IOBufferMemoryDescriptor::withBytes(kBaldurVkbdDesc, sizeof(kBaldurVkbdDesc), kIODirectionNone);
+        return *d ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
+        (void)options;
+        return (report && reportType == kIOHIDReportTypeOutput) ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    IOReturn emitKeyState(uint8_t mods, const uint8_t keys[6]) {
+        if (!emitLock) return kIOReturnNotReady;
+        uint8_t buf[9] = { 1u, mods, 0u, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5] };
+        IOBufferMemoryDescriptor *rep = IOBufferMemoryDescriptor::withBytes(buf, sizeof(buf), kIODirectionNone);
+        if (!rep) return kIOReturnNoMemory;
+        IOLockLock(emitLock);
+        IOReturn rc = handleReport(rep, kIOHIDReportTypeInput, 0);
+        uint32_t n = ++sentCount;
+        IOLockUnlock(emitLock);
+        rep->release();
+        if (n <= 12 || rc != kIOReturnSuccess) {
+            IOLog("BaldurVkbd: emit #%u mods=0x%02x k0=0x%02x rc=0x%x\n", n, mods, keys[0], rc);
+        }
+        return rc;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("USB"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+    OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Keyboard"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("BaldurVkbd0"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x0627u, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0001u, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x454b4200u, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01u, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x06u, 32); }
+};
+OSDefineMetaClassAndStructors(BaldurVirtualKbdHID, IOHIDDevice)
+
+class BaldurVkbdCtrlHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(BaldurVkbdCtrlHID)
+    BaldurVirtualKbdHID *targetKbd = nullptr;
+    uint32_t rxCount = 0;
+public:
+    using IOHIDDevice::getReport;
+    using IOHIDDevice::setReport;
+
+    void setTargetKeyboard(BaldurVirtualKbdHID *kbd) { targetKbd = kbd; }
+    bool start(IOService *provider) override {
+        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+        return IOHIDDevice::start(provider);
+    }
+    IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
+        *d = IOBufferMemoryDescriptor::withBytes(kBaldurVkbdCtrlDesc, sizeof(kBaldurVkbdCtrlDesc), kIODirectionNone);
+        return *d ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
+        if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && targetKbd) {
+            uint8_t raw[8]{};
+            IOByteCount len = report->getLength();
+            if (len > sizeof(raw)) len = sizeof(raw);
+            report->readBytes(0, raw, len);
+            const uint8_t *payload = (len >= 8 && raw[0] == 7u) ? (raw + 1) : raw;
+            const size_t avail = (len >= 8 && raw[0] == 7u) ? (len - 1) : len;
+            uint8_t mods = avail >= 1 ? payload[0] : 0u;
+            uint8_t keys[6]{};
+            for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
+            uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
+            if (n <= 12) {
+                IOLog("BaldurVkbdCtrl: setReport #%u len=%u mods=0x%02x k0=0x%02x\n", n, unsigned(len), mods, keys[0]);
+            }
+            return targetKbd->emitKeyState(mods, keys);
+        }
+        IOLog("BaldurVkbdCtrl: ignored setReport type=%u opt=0x%x\n", unsigned(reportType), unsigned(options));
+        return kIOReturnUnsupported;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+    OSString *newProductString() const override { return OSString::withCString("Baldur Keyboard Control"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("BaldurVkbdCtrl0"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x1af4u, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x4b42u, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x454b4201u, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0xFF00u, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x01u, 32); }
+};
+OSDefineMetaClassAndStructors(BaldurVkbdCtrlHID, IOHIDDevice)
+
+class BaldurTouchHID : public IOService {
+    OSDeclareDefaultStructors(BaldurTouchHID)
+    Pin bus[4]{}, interrupt{};
+    sm8750tlmm::Pin irqPin{};
+    IOBufferMemoryDescriptor *firmware = nullptr;
+    IONotifier *sleepNotifier = nullptr;
+    void *pendingSleepRef = nullptr;
+    volatile uint32_t stopping = 0, running = 0;
+    volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
+    bool configured = false, wide = false, recoveryPending = false;
+    uint8_t bootFwVer = 0;
+    baldurtouch::TouchWakeMachine wakeState{};
+    uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
+    bool publishedAsleep = false;
+    static void irqThread(void *context, wait_result_t);
+    static void displayPowerChanged(void *, int state);
+    static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
+    IOWorkLoop *pollLoop = nullptr;
+    IOTimerEventSource *pollTimer = nullptr;
+    bool pollAdded = false;
+    bool shouldSleep() const {
+        return __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0 ||
+               __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
+    }
+    bool irqHwArmed() const { return interrupt.regs && (interrupt.regs[2] & sm8750irq::tlmm::kCfgEnable) != 0; }
+    void ackPendingSleep();
+    bool checkFirmwareAlive();
+    bool reloadCascadeFirmware();
+    uint32_t serviceStep();
+    void waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t waitMs);
+    static void pollTick(OSObject *owner, IOTimerEventSource *timer);
+    uint64_t edges = 0;
+    uint32_t badChecksums = 0;
+    PatRotation rotation{};
+    bool contactsDown = false;
+    BaldurStylusHID *pen=nullptr;
+    BaldurVirtualKbdHID *vkbd=nullptr;
+    BaldurVkbdCtrlHID *vkbdCtrl=nullptr;
+    baldurtouch::stylus::NtPen penCodec{};
+    uint32_t penWanted=0;
+    uint8_t penApplied=0;
+    bool penKnown=false;
+    uint8_t penReport[10]={1};
+    uint32_t penAngle=0;
+    IOBufferMemoryDescriptor *screenReportBuf = nullptr, *penReportBuf = nullptr;
+    uint64_t halfCycleTicks = 2;
+    uint64_t spiReadCount = 0, spiReadTotalUs = 0;
+    uint32_t spiReadMaxUs = 0;
+    uint64_t penFrames = 0;
+    uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
+
+    // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
+    // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
+    bool injectEnabled = false;
+    static constexpr uint32_t injectPeriodMs = 8;
+    BaldurTouchScreenHID *screen = nullptr;
+    IONotifier *eventPublished = nullptr;
+    IOLock *screenLock = nullptr;
+    NativeRouter nativeRouter{};
+    volatile uint32_t nativeSent = 0, nativeErrors = 0, nativeDropped = 0;
+    const char *volatile nativeDriver = "none";
+    volatile int32_t nativeDispInt = -1, nativeBuiltIn = -1, nativeCollection = -1, nativeUuidOnService = -1;
+    volatile uint32_t nativePage = 0, nativeUsage = 0;
+    char nativeUuid[40]{};
+    uint64_t nativeDeferredStartMs = 0, nativeDeferredTryMs = 0;
+
+    // Dev-only touch frame injection (allocated dynamically when baldur-touch-inject=1).
+    IOLock *injectLock = nullptr;
+    InjectScript *injectNext = nullptr, *injectPlay = nullptr;
+    volatile uint32_t injectPending = 0;
+    uint32_t injectPlayed = 0, injectRefused = 0;
+    char injectStatus[160] = "none";
+
+    bool applyPenScan(){return applyPenScan(uint8_t(__atomic_load_n(&penWanted,__ATOMIC_ACQUIRE)));}
+    bool applyPenScan(uint8_t wanted){
+        if(!penKnown)__atomic_store_n(&penApplied,baldurtouch::stylus::kPenTypeOff,__ATOMIC_RELAXED);
+        const uint8_t current=__atomic_load_n(&penApplied,__ATOMIC_RELAXED);
+        if(current && current!=wanted)releasePen();
+        // Stock nvt_enable_pen_mode sends the target 0x7f sub-command directly in one transaction.
+        const bool ok=baldurtouch::stylus::scanModeCommand(wanted,
+            [&](uint16_t command){word(0x130950,command,2);},
+            [&](){uint8_t value;read(0x130950,&value,1);return value;},
+            [](unsigned ms){IOSleep(ms);});
+        penKnown=true;
+        const uint8_t applied=ok?wanted:current;
+        if(ok)__atomic_store_n(&penApplied,applied,__ATOMIC_RELAXED);
+        setProperty("BaldurPenType",uint64_t(applied),32);
+        setProperty("BaldurPenScanError",!ok);
+        if(!applied)releasePen();
+        return ok;
+    }
+    bool releasePen(){
+        if(!penReport[1] && !penReport[6] && !penReport[7] && !penReport[8] && !penReport[9])return false;
+        penReport[1]=0;penReport[6]=penReport[7]=penReport[8]=penReport[9]=0;
+        sendPen();
+        return true;
+    }
+    void sendPen(){
+        if(!pen)return;
+        if(penReport[1]){sm8750_cpu_input_boost();sm8750_gpu_input_boost();}
+        if(penReportBuf){
+            memcpy(penReportBuf->getBytesNoCopy(),penReport,sizeof(penReport));
+            pen->handleReport(penReportBuf);
+            return;
+        }
+        auto *data=IOBufferMemoryDescriptor::withBytes(penReport,sizeof(penReport),kIODirectionNone);
+        if(data){pen->handleReport(data);data->release();}
+    }
+    static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
+    bool publishNative();
+    void nativeDeferred(uint64_t now);
+    void deliverNative(const NativeOut &o);
+    void publishNativeProps();
+    void processContacts(const InjectPoint *pts, unsigned count);
+    void cancelAllTouches();
+    void playInject();
+    void kickWorker() {
+        if (irqPin.ok) sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
+        else if (pollAdded && pollTimer && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+            pollTimer->setTimeoutMS(1);
+    }
+    IOReturn requestRotation(uint64_t degrees);
+    // Mode 0: bound both clock phases independently via inline cntvct_el0 (+1 tick guarantees >= halfCycleNs).
+    static constexpr unsigned halfCycleNs = (500000000u + spiMaxHz - 1) / spiMaxHz;
+    static inline uint64_t readCntvct() {
+        uint64_t v;
+        __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(v));
+        return v;
+    }
+    void waitHalfCycle() const {
+        __builtin_arm_dsb(0xf);
+        const uint64_t start = readCntvct();
+        while (readCntvct() - start < halfCycleTicks) {}
+    }
+    void begin() { bus[cs-miso].set(false); IODelay(2); }
+    void end() { waitHalfCycle(); bus[cs-miso].set(true); IODelay(2); }
+
+    // Physical input samples during the trim address byte, including idle CS.
+    // Each bit corresponds to MISO, MOSI, CLK or CS in ascending pin order.
+    unsigned seenHigh = 0, seenLow = 0, mismatched = 0;
+    void sampleBus(unsigned expectedOutputs) {
+        unsigned levels = 0;
+        for (unsigned n = 0; n < 4; ++n) levels |= (bus[n].regs[1] & 1u) << n;
+        seenHigh |= levels;
+        seenLow |= ~levels & 0xf;
+        mismatched |= (levels ^ expectedOutputs) & 0xe;
+    }
+    template<bool trace = false> uint8_t byte(uint8_t tx) {
+        uint8_t rx = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            bus[mosi-miso].setRaw((tx & 0x80) != 0);
+            waitHalfCycle();
+            if (trace) sampleBus((tx & 0x80) ? 2 : 0);
+            bus[clk-miso].setRaw(true);
+            waitHalfCycle();
+            if (trace) sampleBus((tx & 0x80) ? 6 : 4);
+            rx = (rx << 1) | (bus[0].regs[1] & 1);
+            bus[clk-miso].setRaw(false);
+            tx <<= 1;
+        }
+        return rx;
+    }
+    void selectPage(uint32_t address) {
+        begin(); byte(0xff); byte(address >> 15); byte(address >> 7); end();
+    }
+    void write(uint32_t addr, const uint8_t *data, unsigned size) {
+        selectPage(addr);
+        begin(); byte(0x80 | (addr & 0x7f));
+        for (unsigned n = 0; n < size; ++n) byte(data[n]);
+        end();
+    }
+    void word(uint32_t addr, uint32_t value, unsigned size = 1) {
+        uint8_t data[4];
+        for (unsigned i = 0; i < size; ++i) data[i] = value >> (8*i);
+        write(addr, data, size);
+    }
+    void read(uint32_t addr, uint8_t *data, unsigned size) {
+        selectPage(addr);
+        begin(); byte(addr & 0x7f); byte(0);
+        for (unsigned n = 0; n < size; ++n) data[n] = byte(0);
+        end();
+    }
+    static bool readFailed(const char *stage, const uint8_t *data, size_t length) {
+        char hex[3*38 + 1]{};
+        size_t used = 0;
+        for (size_t n = 0; n < length && used + 3 < sizeof(hex); ++n)
+            used += snprintf(hex + used, sizeof(hex) - used, "%02x ", data[n]);
+        IOLog("BaldurTouch: %s failed, raw RX %s\n", stage, hex);
+        return false;
+    }
+    void dumpPins() const {
+        constexpr const char *names[] = {"MISO","MOSI","CLK","CS"};
+        for (unsigned n = 0; n < 4; ++n) bus[n].log(miso + n, names[n]);
+        interrupt.log(irq, "IRQ");
+        Pin reset{};
+        reset.open(panelReset, true);
+        reset.log(panelReset, "panel RESET_N");
+        OSSafeReleaseNULL(reset.map);
+    }
+    bool download(const uint8_t *image);
+    bool report();
+    void releaseBus();
+
+public:
+    void nativeStatus(char *out, size_t size);
+    void injectStatusLine(char *out, size_t size);
+    int injectWrite(const char *text, unsigned len);
+    IOReturn setProperties(OSObject *properties) override;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2,
+                                  void *p3, void *p4) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(BaldurTouchHID, IOService)
+
+namespace {
+BaldurTouchHID *volatile gTouch = nullptr;
+sm8750display::Follow gDisplay;
+struct sysctl_oid gOidTouchNative{}, gOidTouchInject{};
+bool gRegisteredNative = false, gRegisteredInject = false;
+
+int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    BaldurTouchHID *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+    if (!t) return ENOENT;
+    char line[768];
+    t->nativeStatus(line, sizeof(line));
+    return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    BaldurTouchHID *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+    if (!t) return ENOENT;
+    char line[320];
+    t->injectStatusLine(line, sizeof(line));
+    int e = SYSCTL_OUT(req, line, strlen(line) + 1);
+    if (e || !req->newptr) return e;
+    const size_t len = req->newlen;
+    if (!len || len >= kInjectMaxText) return EINVAL;
+    char *text = static_cast<char *>(IOMallocZeroData(kInjectMaxText));
+    if (!text) return ENOMEM;
+    e = SYSCTL_IN(req, text, len);
+    if (!e) e = t->injectWrite(text, unsigned(len));
+    IOFreeData(text, kInjectMaxText);
+    return e;
+}
+
+void registerOid(struct sysctl_oid &oid, const char *name, int kind,
+                 int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *), const char *descr) {
+    oid = {};
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = kind;
+    oid.oid_name = name;
+    oid.oid_handler = handler;
+    oid.oid_fmt = "A";
+    oid.oid_descr = descr;
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
+void registerTouchSysctls(BaldurTouchHID *t, bool inject) {
+    __atomic_store_n(&gTouch, t, __ATOMIC_RELEASE);
+    if (!gRegisteredNative) {
+        registerOid(gOidTouchNative, "baldur_touch_native",
+                    int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchNative,
+                    "BaldurTouch native touch screen status");
+        gRegisteredNative = true;
+    }
+    if (inject && !gRegisteredInject) {
+        registerOid(gOidTouchInject, "baldur_touch_inject",
+                    int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
+                    "DEV ONLY (baldur-touch-inject=1): root writes a keyframe touch script");
+        gRegisteredInject = true;
+    }
+}
+
+void unregisterTouchSysctls() {
+    __atomic_store_n(&gTouch, nullptr, __ATOMIC_RELEASE);
+    if (gRegisteredInject) { sysctl_unregister_oid(&gOidTouchInject); gRegisteredInject = false; }
+    if (gRegisteredNative) { sysctl_unregister_oid(&gOidTouchNative); gRegisteredNative = false; }
+}
+}  // namespace
+
+void BaldurTouchHID::publishNativeProps() {
+    char uuid[40]{};
+    bool published = false;
+    if (screenLock) {
+        IOLockLock(screenLock);
+        strlcpy(uuid, nativeUuid, sizeof(uuid));
+        published = screen != nullptr;
+        IOLockUnlock(screenLock);
+    }
+    setProperty("BaldurTouchNativePublished", published);
+    setProperty("BaldurTouchNativeDriver", nativeDriver);
+    setProperty("BaldurTouchNativeDisplayUUID", uuid[0] ? uuid : "none");
+    setProperty("BaldurTouchNativeUUIDOnService", uint64_t(nativeUuidOnService >= 0 ? nativeUuidOnService : 0), 32);
+    setProperty("BaldurTouchNativeDisplayIntegrated", nativeDispInt == 1);
+    setProperty("BaldurTouchNativeBuiltIn", nativeBuiltIn == 1);
+    setProperty("BaldurTouchNativeCollectionDispatch", nativeCollection == 1);
+    setProperty("BaldurTouchNativeReports", uint64_t(nativeRouter.reports), 64);
+    setProperty("BaldurTouchNativeSent", uint64_t(__atomic_load_n(&nativeSent, __ATOMIC_RELAXED)), 64);
+    setProperty("BaldurTouchNativeErrors", uint64_t(__atomic_load_n(&nativeErrors, __ATOMIC_RELAXED)), 64);
+    setProperty("BaldurTouchNativeDowns", uint64_t(nativeRouter.downs), 64);
+    setProperty("BaldurTouchNativeUps", uint64_t(nativeRouter.ups), 64);
+    setProperty("BaldurTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
+    setProperty("BaldurTouchNativePalms", uint64_t(nativeRouter.palms), 64);
+    setProperty("BaldurTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
+    setProperty("BaldurTouchInjectEnabled", injectEnabled);
+    if (injectEnabled) {
+        setProperty("BaldurTouchInjectPlayed", uint64_t(injectPlayed), 64);
+        setProperty("BaldurTouchInjectRefused", uint64_t(injectRefused), 64);
+        setProperty("BaldurTouchInjectStatus", injectStatus);
+    }
+}
+
+bool BaldurTouchHID::eventServicePublished(void *target, void *, IOService *service, IONotifier *) {
+    auto *self = static_cast<BaldurTouchHID *>(target);
+    for (IOService *provider = service->getProvider(); provider; provider = provider->getProvider()) {
+        if (OSDynamicCast(BaldurTouchScreenHID, provider)) {
+            auto flag = [service](const char *key) {
+                const OSObject *o = service->getProperty(key);
+                return o == kOSBooleanTrue ? 1 : o == kOSBooleanFalse ? 0 : -1;
+            };
+            self->nativeDriver = service->getMetaClass()->getClassName();
+            self->nativeDispInt = flag("DisplayIntegrated");
+            self->nativeBuiltIn = flag("Built-In");
+            const OSDictionary *dig = OSDynamicCast(OSDictionary, service->getProperty("Digitizer"));
+            const OSObject *cd = dig ? dig->getObject("collectionDispatch") : nullptr;
+            self->nativeCollection = cd == kOSBooleanTrue ? 1 : cd == kOSBooleanFalse ? 0 : -1;
+            const OSNumber *pg = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsagePage"));
+            const OSNumber *us = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsage"));
+            self->nativePage = pg ? pg->unsigned32BitValue() : 0;
+            self->nativeUsage = us ? us->unsigned32BitValue() : 0;
+            // Attach displayUUID to the event service in first-publish, before WindowServer/BackBoard reads it.
+            const char *loggedUuid = "none";
+            if (OSString *uuid = OSDynamicCast(OSString, provider->getProperty("displayUUID"))) {
+                service->setProperty("displayUUID", uuid);
+                if (OSDynamicCast(OSString, service->getProperty("displayUUID"))) {
+                    self->nativeUuidOnService = 1;
+                    loggedUuid = uuid->getCStringNoCopy();
+                } else {
+                    self->nativeUuidOnService = 0;
+                }
+            } else {
+                self->nativeUuidOnService = 0;
+            }
+            self->publishNativeProps();
+            IOLog("BaldurTouch: native event service %s: DisplayIntegrated=%d Built-In=%d collectionDispatch=%d "
+                  "usage=%#x/%#x displayUUID=%s\n",
+                  self->nativeDriver, self->nativeDispInt, self->nativeBuiltIn, self->nativeCollection,
+                  self->nativePage, self->nativeUsage, loggedUuid);
+            break;
+        }
+    }
+    return true;
+}
+
+bool BaldurTouchHID::publishNative() {
+    char uuid[40]{};
+    IOLockLock(screenLock);
+    strlcpy(uuid, nativeUuid, sizeof(uuid));
+    IOLockUnlock(screenLock);
+
+    auto *s = new BaldurTouchScreenHID;
+    if (!s || !s->init()) {
+        OSSafeReleaseNULL(s);
+        IOLog("BaldurTouch: native screen init failed\n");
+        return false;
+    }
+    s->setProperty("Built-In", true);
+    s->setProperty("DisplayIntegrated", true);
+    s->setProperty("DigitizerCollectionDispatch", true);
+    if (uuid[0]) s->setProperty("displayUUID", uuid);
+    if (!s->attach(this)) {
+        OSSafeReleaseNULL(s);
+        IOLog("BaldurTouch: native screen attach failed\n");
+        return false;
+    }
+    if (!s->start(this)) {
+        s->detach(this);
+        OSSafeReleaseNULL(s);
+        IOLog("BaldurTouch: native screen start failed\n");
+        return false;
+    }
+    s->registerService();
+    nativeReset(nativeRouter);
+    IOLockLock(screenLock);
+    screen = s;
+    IOLockUnlock(screenLock);
+    publishNativeProps();
+    IOLog("BaldurTouch: native touch screen published (%u-byte descriptor, displayUUID=%s)\n",
+          kScreenDescriptor.length, uuid[0] ? uuid : "none");
+    return true;
+}
+
+void BaldurTouchHID::nativeDeferred(uint64_t now) {
+    if (now - nativeDeferredTryMs < 500) return;
+    nativeDeferredTryMs = now;
+    char uuid[40]{};
+    if (panelDisplayUuid(uuid, sizeof(uuid))) {
+        IOLockLock(screenLock);
+        strlcpy(nativeUuid, uuid, sizeof(uuid));
+        IOLockUnlock(screenLock);
+        IOLog("BaldurTouch: native displayUUID found after %llu ms\n",
+              (unsigned long long)(now - nativeDeferredStartMs));
+    } else if (now - nativeDeferredStartMs < 60000) {
+        return;
+    } else {
+        IOLog("BaldurTouch: no NativeGopDisplay IOMFBUUID after 60 s; publishing native touch screen without displayUUID\n");
+    }
+    nativeDeferredStartMs = 0;
+    publishNative();
+}
+
+void BaldurTouchHID::nativeStatus(char *out, size_t size) {
+    char uuid[40]{};
+    bool published = false;
+    if (screenLock) {
+        IOLockLock(screenLock);
+        strlcpy(uuid, nativeUuid, sizeof(uuid));
+        published = screen != nullptr;
+        IOLockUnlock(screenLock);
+    }
+    snprintf(out, size,
+             "published=%u driver=%s dispint=%d builtin=%d collection=%d usage=%#x/%#x "
+             "uuid=%s uuidservice=%d deferred=%u reports=%u sent=%u errors=%u dropped=%u "
+             "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
+             "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
+             "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
+             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u",
+             published ? 1u : 0u, nativeDriver, nativeDispInt, nativeBuiltIn, nativeCollection,
+             nativePage, nativeUsage, uuid[0] ? uuid : "none", nativeUuidOnService,
+             nativeDeferredStartMs ? 1u : 0u, nativeRouter.reports,
+             __atomic_load_n(&nativeSent, __ATOMIC_RELAXED), __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED),
+             __atomic_load_n(&nativeDropped, __ATOMIC_RELAXED), nativeRouter.downs, nativeRouter.ups,
+             nativeRouter.cancels, nativeRouter.palms, nativeRouter.full, nativeRouter.maxFingers,
+             unsigned(wakeState.phase), wakeState.wakes, wakeState.reloads,
+             wakeState.aliveSkips, wakeState.drainedFrames,
+             irqPin.live() ? 1u : 0u, irqHwArmed() ? 1u : 0u,
+             (irqPin.ok && irqPin.latched()) ? 1u : 0u,
+             interrupt.regs ? (interrupt.regs[1] & 1u) : 0u,
+             interrupt.regs ? interrupt.regs[2] : 0u,
+             (unsigned long long)edges, badChecksums,
+             unsigned(__atomic_load_n(&penApplied, __ATOMIC_RELAXED)),
+             (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
+             __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
+             __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
+             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED));
+}
+
+void BaldurTouchHID::injectStatusLine(char *out, size_t size) {
+    snprintf(out, size, "inject=%u period_ms=%u played=%u refused=%u last=\"%s\"",
+             injectEnabled ? 1u : 0u, injectPeriodMs, injectPlayed, injectRefused, injectStatus);
+}
+
+int BaldurTouchHID::injectWrite(const char *text, unsigned len) {
+    if (!injectEnabled || !injectLock || !injectNext || !irqPin.ok) return ENOTSUP;
+    IOLockLock(injectLock);
+    const unsigned err = injectParse(text, len, baldurtouchboard::panel_width, baldurtouchboard::panel_height, *injectNext);
+    if (!err) __atomic_store_n(&injectPending, 1u, __ATOMIC_RELEASE);
+    const unsigned segments = injectNext->count, ms = injectNext->totalMs;
+    IOLockUnlock(injectLock);
+    if (err) {
+        snprintf(injectStatus, sizeof(injectStatus), "parse error at char %u", err);
+        return EINVAL;
+    }
+    IOLog("BaldurTouch: inject queued %u segments (%u ms)\n", segments, ms);
+    kickWorker();
+    return 0;
+}
+
+void BaldurTouchHID::deliverNative(const NativeOut &o) {
+    for (unsigned i = 0; i < o.count; ++i) {
+        IOBufferMemoryDescriptor *owned = nullptr;
+        IOBufferMemoryDescriptor *report = screenReportBuf;
+        if (report) {
+            memcpy(report->getBytesNoCopy(), o.report[i], kScreenReportBytes);
+        } else {
+            report = owned = IOBufferMemoryDescriptor::withBytes(o.report[i], kScreenReportBytes, kIODirectionNone);
+        }
+        BaldurTouchScreenHID *target = nullptr;
+        if (screenLock) {
+            IOLockLock(screenLock);
+            target = screen;
+            if (target) target->retain();
+            IOLockUnlock(screenLock);
+        }
+        const IOReturn rc = !report ? kIOReturnNoMemory : target ? target->handleReport(report) : kIOReturnOffline;
+        if (target) target->release();
+        OSSafeReleaseNULL(owned);
+        if (rc == kIOReturnOffline) {
+            __atomic_add_fetch(&nativeDropped, 1u, __ATOMIC_RELAXED);
+            continue;
+        }
+        __atomic_add_fetch(&nativeSent, 1u, __ATOMIC_RELAXED);
+        if (rc != kIOReturnSuccess && __atomic_add_fetch(&nativeErrors, 1u, __ATOMIC_RELAXED) <= 5)
+            IOLog("BaldurTouch: native handleReport %#x\n", rc);
+    }
+    if (o.noteCount) publishNativeProps();
+}
+
+void BaldurTouchHID::cancelAllTouches() {
+    contactsDown = false;
+    if (!screen) return;
+    NativeOut no;
+    nativeCancel(nativeRouter, no);
+    deliverNative(no);
+}
+
+void BaldurTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+    if (__atomic_load_n(&baldurMuted, __ATOMIC_ACQUIRE)) return;
+    unsigned mask = 0;
+    NativeContact nc[10];
+    unsigned outCount = 0;
+    for (unsigned i = 0; i < count && outCount < 10; ++i) {
+        const unsigned id = pts[i].id;
+        if (!id || id > 10 || (mask & (1u << (id - 1)))) continue;
+        mask |= 1u << (id - 1);
+        nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
+    }
+    contactsDown = outCount != 0;
+    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (!screen) return;
+    NativeOut no;
+    nativeUpdate(nativeRouter, nc, outCount, width, height, no);
+    deliverNative(no);
+}
+
+void BaldurTouchHID::playInject() {
+    IOLockLock(injectLock);
+    *injectPlay = *injectNext;
+    __atomic_store_n(&injectPending, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(injectLock);
+
+    const char *why = (shouldSleep() || wakeState.asleep()) ? "display asleep"
+                    : (recoveryPending || wakeState.reloading()) ? "firmware recovery pending"
+                    : wakeState.phase != baldurtouch::WakePhase::Active ? "touch wake state not active"
+                    : (irqPin.live() && !irqHwArmed()) ? "touch GPIO162 interrupt not armed"
+                    : !screen ? "native touch screen not published"
+                    : contactsDown ? "a finger is on the panel"
+                    : !nativeIdle(nativeRouter) ? "a touch is active" : nullptr;
+    if (why) {
+        ++injectRefused;
+        snprintf(injectStatus, sizeof(injectStatus), "refused %u: %s", injectRefused, why);
+        publishNativeProps();
+        IOLog("BaldurTouch: inject %s\n", injectStatus);
+        return;
+    }
+
+    const InjectScript &sc = *injectPlay;
+    const uint32_t downsBefore = nativeRouter.downs, upsBefore = nativeRouter.ups;
+    const uint32_t cancelsBefore = nativeRouter.cancels;
+    const uint32_t sentBefore = __atomic_load_n(&nativeSent, __ATOMIC_RELAXED);
+    const uint64_t t0 = nowMs();
+    uint32_t frames = 0;
+    InjectPoint pts[kInjectMaxContacts], first[kInjectMaxContacts];
+    unsigned firstCount = 0;
+    uint64_t moveAbs = 0;
+    for (uint32_t t = 0;; t += injectPeriodMs) {
+        if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
+        if (t > sc.totalMs) t = sc.totalMs;
+        const unsigned n = injectAt(sc, t, pts);
+        if (!frames) {
+            firstCount = n;
+            memcpy(first, pts, sizeof(InjectPoint) * n);
+        } else if (!moveAbs && n && n == firstCount) {
+            for (unsigned j = 0; j < n; ++j)
+                if (pts[j].px != first[j].px || pts[j].py != first[j].py) { moveAbs = mach_absolute_time(); break; }
+        }
+        processContacts(pts, n);
+        ++frames;
+        if (t >= sc.totalMs) break;
+        // Pace synthetic keyframes to script timestamps (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
+        const uint64_t due = t0 + t + injectPeriodMs, cur = nowMs();
+        if (due > cur) IOSleep(uint32_t(due - cur));
+    }
+    // Ensure every injected finger lifts cleanly after the final segment (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
+    for (unsigned k = 0; k < 4 && (contactsDown || !nativeIdle(nativeRouter)); ++k) {
+        if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
+        IOSleep(injectPeriodMs);
+        processContacts(nullptr, 0);
+        ++frames;
+    }
+    ++injectPlayed;
+    // move_abs: mach_absolute_time() just before the first frame whose contacts moved from the script's first frame went to HID
+    // (0: nothing moved), the start of a touch-to-display latency sample (userland/bench touchlat).
+    snprintf(injectStatus, sizeof(injectStatus),
+             "played %u: %u frames in %llu ms; reports=%u downs=%u ups=%u cancels=%u move_abs=%llu",
+             injectPlayed, frames, (unsigned long long)(nowMs() - t0),
+             __atomic_load_n(&nativeSent, __ATOMIC_RELAXED) - sentBefore,
+             nativeRouter.downs - downsBefore, nativeRouter.ups - upsBefore, nativeRouter.cancels - cancelsBefore,
+             (unsigned long long)moveAbs);
+    publishNativeProps();
+    IOLog("BaldurTouch: inject %s\n", injectStatus);
+}
+
+IOReturn BaldurTouchHID::requestRotation(uint64_t degrees) {
+    if (degrees > 270 || !pat_valid(degrees)) return kIOReturnBadArgument;
+    lockForArbitration();
+    bool published = setProperty(PAT_PROPERTY, degrees, 32);
+    if (published) pat_request(&rotation, degrees);
+    unlockForArbitration();
+    return published ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn BaldurTouchHID::setProperties(OSObject *properties) {
+    auto *dict = OSDynamicCast(OSDictionary, properties);
+    if(dict && dict->getObject("BaldurPenType")){
+        auto *type=OSDynamicCast(OSNumber,dict->getObject("BaldurPenType"));
+        if(!type || dict->getCount()!=1)return kIOReturnBadArgument;
+        const uint64_t v=type->unsigned64BitValue();
+        if(v>baldurtouch::stylus::kPenTypeMax)return kIOReturnBadArgument;
+        if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
+        __atomic_store_n(&penWanted,uint32_t(v),__ATOMIC_RELEASE);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    auto *value = dict ? dict->getObject(PAT_PROPERTY) : nullptr;
+    if (!value) return IOService::setProperties(properties);
+    auto *number = OSDynamicCast(OSNumber, value);
+    if (!number || dict->getCount() != 1) return kIOReturnBadArgument;
+    if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
+    return requestRotation(number->unsigned64BitValue());
+}
+
+IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2,
+                                             void *p3, void *p4) {
+    if (name && name->isEqualTo(PAT_FUNCTION)) return requestRotation(reinterpret_cast<uintptr_t>(p1));
+    if (name && name->isEqualTo("BaldurTouchMute")) {
+        const uint32_t m = reinterpret_cast<uintptr_t>(p1) != 0 ? 1u : 0u;
+        __atomic_store_n(&baldurMuted, m, __ATOMIC_RELEASE);
+        if (m) cancelAllTouches();
+        setProperty("baldur-touch-muted", m != 0);
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
+bool BaldurTouchHID::download(const uint8_t *image) {
+    // The active GOP panel owns the rails and the shared reset GPIO (nt36536.c msleep(500)).
+    IOSleep(500);
+    const uint64_t dlStartMs = nowMs();
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep()) return false;
+    word(0x1fb43e, 0x69); IOSleep(5);
+    const uint8_t zeros[6]{}, expected[] = {0x15,0x0e,0x00,0x23,0x65,0x03};
+    uint8_t id[6];
+    write(0x1fb104, zeros, sizeof(zeros));
+    // Linux leaves the trim page selected between the dummy write and read.
+    sampleBus(8);
+    begin();
+    uint8_t addressRx = byte<true>(0x04);
+    uint8_t dummyRx = byte(0);
+    for (auto &v : id) v = byte(0);
+    end();
+    IOLog("BaldurTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
+    // Byte two is unmasked in the silicon trim table.
+    if (id[0]!=expected[0] || id[1]!=expected[1] || memcmp(id+3,expected+3,3)) {
+        IOLog("BaldurTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
+              addressRx, dummyRx, seenHigh, seenLow, mismatched);
+        return false;
+    }
+    uint8_t cascadeMode;
+    read(0x1fb12c,&cascadeMode,1);
+    if (cascadeMode&1) return readFailed("cascade", &cascadeMode, 1);
+    word(0x1fb43e, 0x69); IOSleep(5);
+    struct Part { uint32_t addr, offset, size, crc; };
+    auto le32 = [](const uint8_t *p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+    // Parse ILM, DLM, and cascade header sections directly from the Novatek bin header
+    // (mirrors Linux drivers/input/touchscreen/nt36536/nt36xxx_fw_update.c nvt_bin_header_parser).
+    const uint32_t hdrEnd = le32(image);
+    uint32_t sec1Off = 0xf0u;
+    for (uint32_t pos = 0x30u; pos + 0x10u <= hdrEnd && pos + 0x10u <= imageSize; pos += 0x10u) {
+        if (le32(image + pos + 4) != 0u && le32(image + pos + 8) == 0u) {
+            sec1Off = pos;
+            break;
+        }
+    }
+    const uint32_t sec2Off = (sec1Off + 0x10u) * 2u - 0x10u;
+    const Part parts[] = {
+        {le32(image + 0x04u), le32(image + 0x00u), le32(image + 0x08u) + 1u, le32(image + 0x18u)},
+        {le32(image + 0x10u), le32(image + 0x0cu), le32(image + 0x14u) + 1u, le32(image + 0x1cu)},
+        {le32(image + sec1Off), le32(image + sec1Off + 8u), le32(image + sec1Off + 4u) + 1u, 0u},
+        {le32(image + sec2Off), le32(image + sec2Off + 8u), le32(image + sec2Off + 4u) + 1u, 0u},
+    };
+    for (unsigned i=0; i<2; ++i) {
+        uint32_t reg = 0x1fcc30 + 16*i;
+        word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
+    }
+    word(0x1fc825, 0x56);
+    for (const auto &part : parts) {
+        if (!part.size || part.offset + part.size > imageSize) return readFailed("part bounds", nullptr, 0);
+        for (unsigned n=0; n<part.size; n+=1024)
+            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
+    }
+    uint8_t state = 0xff;
+    for (unsigned n=0; n<200 && state; ++n) { read(0x1fc825,&state,1); if (state) IOSleep(1); }
+    if (state) return readFailed("SRAM copy", &state, 1);
+    word(0x130960,0); word(0x130950,0xae); word(0x1fb50d,1);
+    // TB-323FU needs RESET_STATE_REK (0xa1..0xaf) after download so the IC starts reporting
+    // (tb323fu-linux 0027-input-nt36536-fixes-for-tb323fu.patch).
+    for (unsigned n=0; n<50; ++n) {
+        IOSleep(10); read(0x130960,&state,1);
+        if (state>=0xa1 && state<=0xaf) break;
+    }
+    if (state<0xa0 || state>0xaf) return readFailed("boot state", &state, 1);
+    uint8_t info[38];
+    read(0x130978,info,sizeof(info));
+    if (unsigned(info[0])+info[1]!=255) return readFailed("firmware info", info, sizeof(info));
+    bootFwVer = info[0];
+    wakeState.expectedFwVer = info[0];
+    wide = info[12] == 0xf1;
+    IOLog("BaldurTouch: firmware %02x, %u-bit coordinates (%llu ms)\n",
+          info[0], wide ? 16 : 12, (unsigned long long)(nowMs() - dlStartMs));
+    IOSleep(35);
+    word(0x130950,0x017b,2);
+    for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
+    return readFailed("pen mailbox", &state, 1);
+}
+
+bool BaldurTouchHID::report() {
+    uint8_t frame[120];
+    // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
+    const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
+    const unsigned frameBytes = penActive ? sizeof(frame) : 65u;
+    const uint64_t t0 = mach_absolute_time();
+    read(0x130900, frame, frameBytes);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    const uint32_t readUs = uint32_t(ns / 1000);
+    ++spiReadCount;
+    spiReadTotalUs += readUs;
+    if (readUs > spiReadMaxUs) spiReadMaxUs = readUs;
+    if (spiReadCount == 1 || (spiReadCount & 63u) == 0) {
+        setProperty("TouchSpiReadMeanUs", uint64_t(spiReadTotalUs / spiReadCount), 32);
+        setProperty("TouchSpiReadMaxUs", uint64_t(spiReadMaxUs), 32);
+    }
+    // Linux nt36536.c nvt_fw_recovery: six 0x77 bytes request firmware recovery.
+    if (baldurtouch::isRecoveryFrame(frame, frameBytes)) {
+        recoveryPending = true;
+        releasePen();
+        cancelAllTouches();
+        return false;
+    }
+    // Validate the 65-byte touch half before parsing fingers or pen (yzddmr6/linux-sm8750@e87020348141
+    // drivers/input/touchscreen/nt36536/nt36536.c:892-898, 1006).
+    uint8_t sum=0;
+    for (unsigned i=0; i<65; ++i) sum+=frame[i];
+    if (sum) {
+        ++badChecksums;
+        return true;
+    }
+    if(penActive){
+        const uint8_t penId = frame[65];
+        baldurtouch::stylus::PenSample sample;
+        const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
+        if (kind == baldurtouch::stylus::PenDecode::Sample) {
+            if(!penReport[1]) penAngle=__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED);
+            __atomic_add_fetch(&penFrames, 1u, __ATOMIC_RELAXED);
+            sample = baldurtouch::stylus::mapSensorPen(sample, penAngle);
+            baldurtouch::stylus::packPenReport(sample, 0, penReport, sizeof(penReport));
+            sendPen();
+        } else if (kind == baldurtouch::stylus::PenDecode::Release) {
+            if (releasePen()) __atomic_add_fetch(&penReleases, 1u, __ATOMIC_RELAXED);
+        } else if (penId == 0xf0) {
+            __atomic_add_fetch(&penIdFrames, 1u, __ATOMIC_RELAXED);
+        } else if (penId == 0x01) {
+            __atomic_add_fetch(&penBadChecksums, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    InjectPoint pts[10];
+    unsigned count = 0, mask = 0;
+    for (unsigned slot = 0; slot < 10; ++slot) {
+        const auto *p = frame + 6 * slot;
+        unsigned id = p[0] >> 3, status = p[0] & 7;
+        if (!id || id > 10 || (status != 1 && status != 2) || (mask & (1u << (id - 1)))) continue;
+        int x = wide ? ((p[1] << 8) | p[2]) / 10 : (p[1] << 4) | (p[3] >> 4);
+        int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
+        if (x >= width || y >= height) continue;
+        mask |= 1u << (id - 1);
+        pts[count++] = InjectPoint{uint8_t(id), false, x, y};
+    }
+    static uint32_t loggedTouches = 0;
+    if (count && loggedTouches < 8) {
+        ++loggedTouches;
+        IOLog("BaldurTouch: touch #%u count=%u id=%u (%d,%d) edges=%llu badcsum=%u\n",
+              loggedTouches, count, pts[0].id, pts[0].px, pts[0].py,
+              (unsigned long long)edges, badChecksums);
+    }
+    processContacts(pts, count);
+    return true;
+}
+
+void BaldurTouchHID::displayPowerChanged(void *, int state) {
+    const uint32_t dark = state == sm8750display::kOff ? 1u : 0u;
+    BaldurTouchHID *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+    if (!t || __atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL) != dark)
+        t->kickWorker();
+}
+
+IOReturn BaldurTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
+    auto *self = static_cast<BaldurTouchHID *>(target);
+    auto *note = static_cast<IOPowerStateChangeNotification *>(argument);
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+    switch (type) {
+    case kIOMessageSystemWillSleep:
+        __atomic_store_n(&self->systemAsleep, 1u, __ATOMIC_RELEASE);
+        if ((self->irqPin.ok || self->pollAdded) && self->screenLock && note && note->powerRef) {
+            IOLockLock(self->screenLock);
+            void *stale = self->pendingSleepRef;
+            self->pendingSleepRef = note->powerRef;
+            IOLockUnlock(self->screenLock);
+            if (stale) acknowledgeSleepWakeNotification(stale);
+            // BaldurPump.cpp kSleepAckUs: allow up to 5 s for the worker to park SPI before s2idle.
+            note->returnValue = 5000000;
+        }
+        self->kickWorker();
+        break;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
+        self->kickWorker();
+        break;
+    default:
+        break;
+    }
+    return kIOReturnSuccess;
+}
+
+void BaldurTouchHID::ackPendingSleep() {
+    if (!screenLock) return;
+    IOLockLock(screenLock);
+    void *ref = pendingSleepRef;
+    pendingSleepRef = nullptr;
+    IOLockUnlock(screenLock);
+    if (ref) acknowledgeSleepWakeNotification(ref);
+}
+
+bool BaldurTouchHID::checkFirmwareAlive() {
+    uint8_t resetState = 0;
+    read(0x130960, &resetState, 1);
+    uint8_t fwPair[2]{};
+    read(0x130978, fwPair, sizeof(fwPair));
+    return baldurtouch::bootSignatureOk(resetState, fwPair[0], fwPair[1], nullptr, bootFwVer);
+}
+
+bool BaldurTouchHID::reloadCascadeFirmware() {
+    IOBufferMemoryDescriptor *owned = nullptr;
+    IOBufferMemoryDescriptor *img = firmware;
+    if (!img) img = owned = loadImage();
+    const bool ok = img && download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
+    OSSafeReleaseNULL(owned);
+    if (ok && irqPin.ok) irqPin.clear();
+    recoveryPending = !ok;
+    setProperty("TouchRecoveryFailed", !ok);
+    IOLog("BaldurTouch: cascade firmware reload %s\n", ok ? "succeeded" : "failed");
+    return ok;
+}
+
+// Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
+uint32_t BaldurTouchHID::serviceStep() {
+    struct Ops {
+        BaldurTouchHID *self;
+        void onSleep() {
+            if (self->irqPin.ok) self->irqPin.mask();
+            self->releasePen();
+            self->cancelAllTouches();
+            self->ackPendingSleep();
+        }
+        void syncPenAndUuid() {
+            if (self->nativeDeferredStartMs) self->nativeDeferred(nowMs());
+            uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
+            const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
+            if (!self->penKnown || want != applied) {
+                if (!self->applyPenScan(uint8_t(want))) {
+                    const uint32_t current = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
+                    __atomic_compare_exchange_n(&self->penWanted, &want, current, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                }
+            }
+        }
+        bool checkFirmwareAlive() { return self->checkFirmwareAlive(); }
+        bool reloadFirmware() { return self->reloadCascadeFirmware(); }
+        bool irqLatched() { return self->irqPin.latched(); }
+        void maskAndClearIrq() {
+            self->irqPin.mask();
+            self->irqPin.clear();
+        }
+        void armIrq() {
+            if (self->irqPin.live()) self->irqPin.arm();
+        }
+        bool readFrame() {
+            ++self->edges;
+            return self->report();
+        }
+    } ops{this};
+
+    if (recoveryPending) wakeState.requestRecovery();
+    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
+    recoveryPending = wakeState.forceReload;
+    const bool asleepNow = wakeState.asleep();
+    if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
+        wakeState.reloads != publishedReloads || wakeState.aliveSkips != publishedSkips) {
+        publishedAsleep = asleepNow;
+        publishedWakes = wakeState.wakes;
+        publishedReloads = wakeState.reloads;
+        publishedSkips = wakeState.aliveSkips;
+        setProperty("TouchDisplayAsleep", asleepNow);
+        setProperty("TouchWakeCount", uint64_t(wakeState.wakes), 32);
+        setProperty("TouchWakeReloads", uint64_t(wakeState.reloads), 32);
+        setProperty("TouchWakeAliveSkips", uint64_t(wakeState.aliveSkips), 32);
+        setProperty("TouchIrqLive", irqPin.live());
+        setProperty("TouchIrqArmed", irqHwArmed());
+    }
+    return waitMs;
+}
+
+void BaldurTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
+    auto *dev = static_cast<BaldurTouchHID *>(owner);
+    if (__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE)) return;
+    const uint32_t waitMs = dev->serviceStep();
+    if (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE) && !dev->shouldSleep()) {
+        const uint32_t nextMs = dev->wakeState.forceReload ? waitMs : baldurtouch::kDrainYieldMs;
+        timer->setTimeoutMS(nextMs ? nextMs : baldurtouch::kDrainYieldMs);
+    }
+}
+
+void BaldurTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t waitMs) {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+        sm8750irq::generation(event) != seen ||
+        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
+        return;
+    const uint32_t clampedMs = waitMs ? waitMs : 1u;
+    // Sm8750Irq.h waitFor: 1/8 leeway on intervals >= 20 ms for kernel timer coalescing.
+    const uint32_t leewayMs = clampedMs >= baldurtouch::kFallbackPollMs ? clampedMs / 8u : 0u;
+    uint64_t waitAbs = 0, leewayAbs = 0;
+    nanoseconds_to_absolutetime(uint64_t(clampedMs) * 1000000ULL, &waitAbs);
+    nanoseconds_to_absolutetime(uint64_t(leewayMs) * 1000000ULL, &leewayAbs);
+    assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(const_cast<uint32_t *>(event)), THREAD_UNINT,
+                                     leewayMs ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY
+                                              : TIMEOUT_URGENCY_SYS_NORMAL,
+                                     mach_absolute_time() + waitAbs, leewayAbs);
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+        sm8750irq::generation(event) != seen ||
+        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+// The shared primary handler masks GPIO162; this thread owns all SPI transfers.
+void BaldurTouchHID::irqThread(void *context, wait_result_t) {
+    auto *dev = static_cast<BaldurTouchHID *>(context);
+    auto *event = &dev->irqPin.s->gen[dev->irqPin.slot];
+    while (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE)) {
+        const uint32_t seen = sm8750irq::generation(event);
+        const uint32_t waitMs = dev->serviceStep();
+        if (dev->injectEnabled && __atomic_load_n(&dev->injectPending, __ATOMIC_ACQUIRE)) {
+            dev->playInject();
+            continue;
+        }
+        dev->waitWorker(event, seen, waitMs);
+    }
+    dev->irqPin.mask();
+    dev->ackPendingSleep();
+    __atomic_store_n(&dev->running, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+void BaldurTouchHID::releaseBus() {
+    unregisterTouchSysctls();
+    __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+    if (sleepNotifier) {
+        sleepNotifier->remove();
+        sleepNotifier = nullptr;
+    }
+    if (pollAdded) {
+        pollTimer->cancelTimeout();
+        pollLoop->removeEventSource(pollTimer);
+        pollAdded = false;
+    }
+    OSSafeReleaseNULL(pollTimer);
+    OSSafeReleaseNULL(pollLoop);
+    if (irqPin.ok) {
+        sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
+        while (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) IOSleep(1);
+        irqPin.mask();
+        // The shared dispatcher retains its slot storage for the life of the kernel.
+        __atomic_store_n(&irqPin.s->gpio1[irqPin.slot], 0u, __ATOMIC_RELEASE);
+        irqPin.ok = false;
+    }
+    ackPendingSleep();
+    OSSafeReleaseNULL(firmware);
+    if (eventPublished) { eventPublished->remove(); eventPublished = nullptr; }
+    if (screen) {
+        cancelAllTouches();
+        IOLockLock(screenLock);
+        BaldurTouchScreenHID *old = screen;
+        screen = nullptr;
+        IOLockUnlock(screenLock);
+        if (old) { old->terminate(kIOServiceSynchronous); old->release(); }
+    }
+    OSSafeReleaseNULL(screenReportBuf);
+    OSSafeReleaseNULL(penReportBuf);
+    if (screenLock) { IOLockFree(screenLock); screenLock = nullptr; }
+    if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
+    if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
+    if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
+    if(vkbd){vkbd->terminate(kIOServiceSynchronous);vkbd->release();vkbd=nullptr;}
+    if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
+    if (configured) {
+        interrupt.regs[2]=interrupt.intr;
+        interrupt.regs[0]=interrupt.control;
+        for (auto &pin : bus) { pin.regs[2]=pin.intr; pin.regs[1]=pin.output; pin.regs[0]=pin.control; }
+        configured=false;
+    }
+    OSSafeReleaseNULL(interrupt.map);
+    for (auto &pin : bus) OSSafeReleaseNULL(pin.map);
+}
+
+bool BaldurTouchHID::start(IOService *provider) {
+    if (bootArgU32("baldur-skip-legacy", 0) && !bootArgU32("baldur-touch", 0)) return false;
+    injectEnabled = bootArgU32("baldur-touch-inject", 0) != 0;
+    uint64_t cntfrq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+    halfCycleTicks = cntfrq ? (cntfrq * halfCycleNs + 999999999ULL) / 1000000000ULL + 1 : 2;
+    screenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
+    if (screenReportBuf) screenReportBuf->setLength(kScreenReportBytes);
+    penReportBuf = IOBufferMemoryDescriptor::withCapacity(sizeof(penReport), kIODirectionNone);
+    if (penReportBuf) penReportBuf->setLength(sizeof(penReport));
+
+    firmware = loadImage();
+    if (!firmware) { IOLog("BaldurTouch: missing or invalid %s\n",firmwarePath); return false; }
+    bool ready=interrupt.open(irq);
+    for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
+    if (ready) {
+        configured=true;
+        // Claim the GPIO mux as inputs, preload CS inactive first, then enable outputs.
+        for (unsigned i=0; i<4; ++i) {
+            bus[i].configure(i%2?1:2,false);
+            // GPIO48..51 carry SPI, never an interrupt in this driver.
+            bus[i].regs[2] = bus[i].intr & ~0x81u;
+        }
+        __builtin_arm_dsb(0xf);
+        bus[cs-miso].set(true); bus[clk-miso].set(false); bus[mosi-miso].set(false);
+        bus[cs-miso].configure(1,true);
+        bus[clk-miso].configure(2,true);
+        bus[mosi-miso].configure(1,true);
+        interrupt.configure(0,false);
+        __builtin_arm_dsb(0xf);
+        ready = interrupt.hasDirection(false);
+        for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
+        if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
+        else IOLog("BaldurTouch: GPIO mux/direction readback failed\n");
+    }
+    if (!ready) { dumpPins(); releaseBus(); IOLog("BaldurTouch: controller startup failed\n"); return false; }
+    interrupt.regs[2]=(interrupt.intr & ~0x1fu) | 0x16;
+    interrupt.regs[3]=0;
+    nativeReset(nativeRouter);
+    setProperty(PAT_PROPERTY, 0ULL, 32);
+    setProperty("Built-In",true);
+    if (!IOService::start(provider)) { releaseBus(); return false; }
+    pen=new BaldurStylusHID;
+    if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
+    if(!pen->attach(this)){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
+    if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
+    pen->registerService();
+
+    vkbd = new BaldurVirtualKbdHID;
+    if (vkbd && vkbd->init() && vkbd->attach(this)) {
+        if (vkbd->start(this)) {
+            vkbd->registerService();
+            vkbdCtrl = new BaldurVkbdCtrlHID;
+            if (vkbdCtrl && vkbdCtrl->init() && vkbdCtrl->attach(this)) {
+                vkbdCtrl->setTargetKeyboard(vkbd);
+                if (vkbdCtrl->start(this)) {
+                    vkbdCtrl->registerService();
+                    IOLog("BaldurTouch: virtual keyboard (0x0627:0x0001) + Vendor 0xFF00 ctrl (0x1af4:0x4b42) published\n");
+                } else {
+                    vkbdCtrl->detach(this);
+                    OSSafeReleaseNULL(vkbdCtrl);
+                }
+            } else {
+                OSSafeReleaseNULL(vkbdCtrl);
+            }
+        } else {
+            vkbd->detach(this);
+            OSSafeReleaseNULL(vkbd);
+        }
+    } else {
+        OSSafeReleaseNULL(vkbd);
+    }
+
+    screenLock = IOLockAlloc();
+    if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
+    if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
+        eventPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching,
+                                                            eventServicePublished, this, nullptr);
+        matching->release();
+    }
+    if (panelDisplayUuid(nativeUuid, sizeof(nativeUuid))) {
+        publishNative();
+    } else {
+        nativeDeferredStartMs = nowMs();
+        nativeDeferredTryMs = nativeDeferredStartMs;
+        publishNativeProps();
+        IOLog("BaldurTouch: waiting for NativeGopDisplay IOMFBUUID before publishing native touch screen\n");
+    }
+
+    if (injectEnabled) {
+        injectLock = IOLockAlloc();
+        injectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
+        injectPlay = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
+        if (!injectLock || !injectNext || !injectPlay) {
+            injectEnabled = false;
+            IOLog("BaldurTouch: dev injection allocation failed\n");
+        }
+    }
+
+    char why[160]{};
+    const bool irqOk = irqPin.open("BaldurTouch", irq, reinterpret_cast<uintptr_t>(interrupt.regs),
+                                   sm8750irq::tlmm::Trigger::rising, why, sizeof why, false);
+    IOLog("BaldurTouch: IRQ GPIO%u open=%u live=%u cfg=%#x lvl=%u (%s)\n",
+          irq, irqOk ? 1u : 0u, irqPin.live() ? 1u : 0u,
+          interrupt.regs ? interrupt.regs[2] : 0u,
+          interrupt.regs ? (interrupt.regs[1] & 1u) : 0u,
+          irqOk ? "rising" : why);
+    registerTouchSysctls(this, irqOk && injectEnabled);
+    gDisplay.start(&BaldurTouchHID::displayPowerChanged, nullptr);
+    __atomic_store_n(&displayDark, gDisplay.dark() ? 1u : 0u, __ATOMIC_RELEASE);
+    sleepNotifier = registerSleepWakeInterest(&BaldurTouchHID::sleepWakeEntry, this);
+    if (!irqOk) {
+        IOLog("BaldurTouch: IRQ setup failed: %s; falling back to 2 ms polling\n", why);
+        // open() leaves the pin masked with raw-status latching enabled.
+        pollLoop = IOWorkLoop::workLoop();
+        pollTimer = IOTimerEventSource::timerEventSource(this, pollTick);
+        pollAdded = pollLoop && pollTimer && pollLoop->addEventSource(pollTimer) == kIOReturnSuccess;
+        if (!pollAdded) {
+            IOLog("BaldurTouch: polling worker setup failed\n");
+            releaseBus(); IOService::stop(provider); return false;
+        }
+        pollTimer->setTimeoutMS(baldurtouch::kDrainYieldMs);
+        registerService();
+        return true;
+    }
+    thread_t worker = nullptr;
+    running = 1;
+    if (kernel_thread_start(irqThread, this, &worker) != KERN_SUCCESS) {
+        running = 0;
+        releaseBus(); IOService::stop(provider); return false;
+    }
+    thread_deallocate(worker);
+    registerService();
+    return true;
+}
+void BaldurTouchHID::stop(IOService *provider) {
+    releaseBus();
+    IOService::stop(provider);
+}

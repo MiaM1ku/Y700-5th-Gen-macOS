@@ -1,0 +1,772 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Mac17,11 identity for the mac17j collection; board hardware comes from baldur.dts.
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+# The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+# The volume group of the System and Data volumes, as iBoot gives it: kern.bootuuid, which launchd's dyld (libignition) reads
+# to find the group's boot directory in Preboot. Also image/build_volumes.py UUID['Data'] and the kernel's
+# XNU_OWNER_DATA_VOLUME_UUID (droidvm/0008); tests/build/test_build_cache.py keeps the three equal.
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "025049414e01"
+
+# Development boot policy for the native macOS system image (see SECURITY.md). lp-sip0 = 2 leaves
+# SIP's filesystem protection off. lp-sip1 = 1 leaves the root volume unauthenticated: no Apple-signed
+# boot manifest can seal it.
+[adt.chosen.asmb.u64]
+lp-sip0 = 2
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+# No effaceable storage or SEP: apfs.kext then wraps container keybags with its built-in dummy key on an unencrypted
+# volume instead of failing APFSVolumeSetUnlockRecord (ENXIO) on the hardware path.
+no-effaceable-storage = 1
+
+[adt.product.u32]
+# MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}; without it,
+# legacy v0 requires /chosen/mac-address-bluetooth0 (absent under --no-bt-address) and returns NULL.
+udid-version = 2
+
+[adt.product.string]
+product-name = "OnePlus Pad 2 Pro"
+product-soc-name = "Snapdragon 8 Elite"
+fdr-product-type = "Mac17,11"
+# MobileGestalt_copy_productTypeDescForAnalytics_obj (apsd client-cert provisioning) and OSAnalytics modelCode read /product/sub-product-type.
+sub-product-type = "Mac17,11"
+
+[usb.repeater]
+# Linux sm8750-baldur.dts: amplitude, disconnect threshold, squelch, pre-emphasis.
+# RES_FSDIF (0x52) has no board override and retains its inherited value.
+tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
+
+[usb.host]
+# SBU switch on i2c3, supplied by L15B. Orientation comes from PMIC GLINK.
+sbu_mux = "qcom,wcd9395-usbss"
+sbu_i2c_bus = 3
+sbu_i2c_address = 0x0e
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (Sm8750UsbHost HostTrace.h).
+# 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
+trace_sdam_offset = 0x72
+# pmk8550 SDAM5 and SDAM6 (0x7400, 0x7500): the PMIC's PON log FIFO, read only (OnePlus sun-pmic-overlay.dtsi and
+# drivers/soc/qcom/pmic-pon-log.c; Gen3 PON has no reason registers, qpnp-power-on.c).
+pon_log_ppids = [0x074, 0x075]
+
+[display.panel]
+model = "CSOT XN242"
+# Linux panel-novatek-nt36536.c, csot_xn242_desc.
+size_mm = [274, 193]
+# Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
+active = [3392, 2400]
+# Linux panel-novatek-nt36536.c, csot_xn242_dsc_cfg: DSC 1.2, bits per component, compressed bits per pixel, the slice
+# (width, height) and slices a DSI link, block prediction. The panel's decoder takes these from its own on-commands (the vendor
+# 0x91 block), never from a DCS PPS.
+dsc = { version = [1, 2], bpc = 8, bpp = 8, slice = [848, 20], slices_per_link = 2, block_prediction = true }
+# csot_xn242_on: the DCS writes before sleep-out, in order, in low power on both links (a two-byte write is a short packet with one
+# parameter, a longer one a long packet). The 0x91 write configures the panel's DSC decoder; no DCS PPS or compression-mode packet
+# is ever sent.
+on_commands = [
+  [0xff, 0x20], [0xfb, 0x01], [0x07, 0x46], [0xff, 0xe0], [0xfb, 0x01], [0xbb, 0x00], [0xff, 0x24], [0xfb, 0x01], [0x98, 0x80],
+  [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4], [0xff, 0xf0], [0xfb, 0x01], [0xe6, 0x02], [0xff, 0x27], [0xfb, 0x01], [0xd0, 0x31],
+  [0xd1, 0x05], [0xde, 0x40], [0xdf, 0x02], [0xff, 0x10], [0xfb, 0x01],
+  [0x3b, 0x03, 0xe8, 0x1a, 0x04, 0x04, 0x00, 0x80, 0x36, 0x36], [0xb3, 0x40], [0xff, 0x10], [0xfb, 0x01], [0x51, 0x07, 0xff],
+  [0x53, 0x2c], [0x55, 0x00], [0xff, 0x23], [0xfb, 0x01], [0x00, 0x60], [0x07, 0x20], [0x08, 0x01], [0x09, 0x5a], [0x11, 0x05],
+  [0x12, 0xa0], [0x13, 0x01], [0x15, 0xea], [0x16, 0x17], [0x0a, 0x8e], [0x0b, 0x8e], [0x0c, 0x8e], [0x0d, 0x00], [0x19, 0x00],
+  [0x1a, 0x04], [0x1b, 0x08], [0x1c, 0x0c], [0x1d, 0x10], [0x1e, 0x14], [0x1f, 0x18], [0x20, 0x1c], [0x21, 0x20], [0x22, 0x24],
+  [0x23, 0x28], [0x24, 0x2c], [0x25, 0x30], [0x26, 0x34], [0x27, 0x38], [0x28, 0x3c], [0x2a, 0x20], [0x2b, 0x20], [0x30, 0xff],
+  [0x31, 0xfd], [0x32, 0xfc], [0x33, 0xfa], [0x34, 0xf8], [0x35, 0xf6], [0x36, 0xf4], [0x37, 0xf2], [0x38, 0xf0], [0x39, 0xee],
+  [0x3a, 0xec], [0x3b, 0xea], [0x3d, 0xe9], [0x3f, 0xe8], [0x40, 0xe7], [0x41, 0xe6], [0x45, 0xff], [0x46, 0xf9], [0x47, 0xf6],
+  [0x48, 0xf2], [0x49, 0xf0], [0x4a, 0xec], [0x4b, 0xe8], [0x4c, 0xe4], [0x4d, 0xe0], [0x4e, 0xde], [0x4f, 0xd9], [0x50, 0xd6],
+  [0x51, 0xd4], [0x52, 0xc2], [0x53, 0xd0], [0x54, 0xcd], [0x58, 0xff], [0x59, 0xf6], [0x5a, 0xf0], [0x5b, 0xeb], [0x5c, 0xe8],
+  [0x5d, 0xe5], [0x5e, 0xe3], [0x5f, 0xe0], [0x60, 0xde], [0x61, 0xda], [0x62, 0xd7], [0x63, 0xd4], [0x64, 0xd2], [0x65, 0xd0],
+  [0x66, 0xcc], [0x67, 0xc8], [0x6e, 0xb3], [0x6f, 0xd0], [0x70, 0x00], [0x71, 0xb3], [0xff, 0x10], [0xfb, 0x01], [0x90, 0x03],
+  [0x91, 0x89, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00, 0x02, 0x38, 0x00, 0x0b, 0x05, 0x7a, 0x03, 0x37], [0x92, 0x10, 0xe0],
+]
+
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [50, 32, 64]
+vertical = [26, 2, 230]
+
+[[display.panel.modes]]
+hz = 90
+horizontal_per_link = [210, 80, 160]
+vertical = [26, 2, 52]
+
+# Linux sm8750-baldur.dts panel@0 and panel-novatek-nt36536.c csot_xn242_power_on/_power_off/_reset/_on/_off: vddio is L12B (RPMh
+# "ldob12", panel and touch only), the LCD bias OUTP/OUTN of the master KTZ8868 is switched by gpio111 / gpio14 (its bias follows
+# the pins; HWEN and the bias voltages stay as the backlight left them), reset gpio98 is active low and shared with the touch die.
+# Up: vddio, VSP, VSN, each followed by its on_ms; reset deasserted, asserted, deasserted for reset_ms; the on-commands; sleep-out,
+# sleep_out_ms; display-on, display_on_ms. Down: display-off, display_off_ms; sleep-in, sleep_in_ms; reset asserted, VSN off, VSP
+# off, each followed by its off_ms; vddio off.
+[display.panel.power]
+vddio = "ldob12"
+vsp_gpio = 111
+vsn_gpio = 14
+reset_gpio = 98
+on_ms = [2, 8, 10]
+reset_ms = [10, 5, 10]
+off_ms = [2, 8, 15]
+sleep_out_ms = 120
+display_on_ms = 10
+display_off_ms = 10
+sleep_in_ms = 65
+
+[display.hidpi]
+# Built-in Retina scaled modes (percent of the 3392x2400 panel, rounded to integer logical points
+# at 2x backing): native icon recommendations 250% -> 225% -> 200% (default) -> 175%, plus 150% in
+# the mode list. Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
+vendor_id = 0x610
+product_id = 0x8750
+scales_percent = [150, 175, 200, 225, 250]
+
+# Linux sm8750-baldur.dts pinctrl@f100000: gpio-reserved-ranges = <36 4>, <74 1>;
+# GPIO48..51 are HLOS Touch SPI4 (MISO, MOSI, CLK, CS), not TrustZone-reserved.
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1]]
+
+# Linux sm8750-baldur.dts at 658c139dd9f3f51acd019545febb65f7a7956be2.
+[wifi]
+wlan_en = 16
+# Stock cnss-peach qcom,sw-ctrl-gpio; observed only.
+sw_ctrl = 18
+perst = 102
+clkreq = 103
+wake = 104
+# TB-323FU (baldur, SM8850): pmh0104_j_e1_gpios gpio 5 (SID 9).
+bt_en = [9, 5]
+
+# TB-323FU (baldur, SM8850) WCN7860 PMU + PCIe0 PHY rails from baldur-wifi.dtsi & live FDT.
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l2g_1p8"
+resource = "L2G_E0"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l3g_1p2"
+resource = "L3G_E0"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s2j_0p8"
+resource = "S2J_E1"
+initial_mode = "hpm"
+min_mv = 892
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s1j_0p8"
+resource = "S1J_E1"
+initial_mode = "hpm"
+min_mv = 892
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7f_1p2"
+resource = "S7F_E0"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s8f_1p8"
+resource = "S8F_E0"
+initial_mode = "lpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l3i_0p8"
+resource = "L3I_E0"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l1d_1p2"
+resource = "L1D_E0"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+# Official C.34 modem and ODM firmware; acquisition is pinned separately.
+
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6840384
+sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+sbl_sha256 = "a195d51da0d80cc3727c0c22d84ba5286eff6e0c4f6540ed331fe733ea1bdb22"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 290816
+sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+size = 61440
+sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"
+size = 125264
+sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+size = 24278
+sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 6241
+sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+
+# Baldur SM8850 (TB-323FU) live FDT reserved-memory and ADSP endpoints.
+[adsp]
+image_base = 0xa1400000
+image_size = 0x04600000
+dtb_base = 0xa1380000
+dtb_size = 0x80000
+smem = 0x81d00000
+smem_size = 0x200000
+mutex = 0x01f43000
+ipcc = 0x01106000
+aoss = 0x0c300000
+rsc_drv = 0x18920000
+rsc_tcs_offset = 0xd00
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+# The SoCCP's carveout (baldur-live-fdt.dts soccp_region@a03d0000).
+soccp_base = 0xa03d0000
+soccp_size = 0x500000
+
+[audio]
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
+i2c_pins = [[72, 73], [80, 81]]
+# Each bus has amplifiers at 0x34, 0x35, 0x36 in ascending address order.
+amp_channels = [[3, 1, 5], [0, 2, 6]]
+tdm_pins = [121, 122, 123, 124]
+tdm_slots = 8
+slot_width = 32
+sample_rate = 48000
+# AudioReach MFC Q14 mixing table from the board speaker topology.
+speaker_mix = [
+    0x00000001, 0x00040008, 0x00020001, 0x00030006,
+    0x00050004, 0x00090008, 0x00020001, 0x00050004,
+    0x00004000, 0x00000000, 0x00000000, 0x40000000,
+    0x00000000, 0x00004000, 0x40000000, 0x00000000,
+    0x00000000, 0x00000000, 0x20000000, 0x20000000,
+    0x00002000, 0x00002000, 0x00000000, 0x00000000,
+]
+
+[power]
+battery_layout = "oplus"
+# Fixed PDO the stock charger protocol table raises to (oplus-chg-baldur-common.dtsi, PD 9 V).
+fixed_pd_mv = 9000
+## PM8550 HAL usb_icl[] maximum, qcom_battmgr.c at Linux 658c139d.
+fixed_pd_max_input_ua = 3000000
+# Input limit at 5 V for a charger known to speak SUPERVOOC (stock input-power-mw, 10 W).
+pump_source_5v_input_ua = 2000000
+# 5 V OTG boost current limit on the USB-C connector (OTG_BOOST_CURRENT_MA in qcom_battmgr.c at baldur-v0.12.2); 0 disables OTG source mode.
+otg_boost_ma = 1250
+glink_channel = "PMIC_RTR_ADSP_APPS"
+ucsi_connector = 1
+
+[power.pump]
+# Linux sm8750-baldur.dts: SC8547A charge pumps at 0x6f, the primary on i2c_hub_8 (gpio206/207,
+# i2chub0_se8) and the secondary on i2c_hub_2 (gpio68/69, i2chub0_se2); the primary's interrupt
+# is gpio163, falling edge (pps_cp_irq_default: function gpio, bias-pull-up).
+tlmm = 0x0f100000
+address = 0x6f
+primary_pins = [206, 207]
+secondary_pins = [68, 69]
+irq_gpio = 163
+# The D+/D- switch (WCD939x USB subsystem) on i2c3 (gpio44/45, qup1_se3); its address is
+# [usb.host] sbu_i2c_address.
+usbss_pins = [44, 45]
+# Both pump nodes: southchip,battery-overvoltage-microvolt and southchip,input-overcurrent-microamp.
+battery_overvoltage_uv = 4850000
+input_overcurrent_ua = 4500000
+# The primary pump's io-channel-names, in that order (battery, then USB): [thermal] connector names.
+connectors = ["battery-connector", "usb-connector"]
+
+[stylus.charger]
+# Linux sm8750-baldur.dts &i2c_hub_3 / pen-charger@41 (CPS8601), sm8750.dtsi hub_i2c3_data_clk,
+# and stock OPD2413 DTBO fragment@76/77 (project 24926): 100 kHz I2C at 0x41 on gpio70/71,
+# falling-edge IRQ on gpio172 (bias-pull-up), and four active-high TLMM control lines.
+tlmm = 0x0f100000
+address = 0x41
+i2c_pins = [70, 71]
+irq_gpio = 172
+sleep_gpio = 106
+scan_gpio = 56
+sw_en_gpio = 105
+off_state_gpio = 107
+# Protection thresholds (sm8750-baldur.dts pen-charger@41: oplus,{ocp,ovp,lvp,fod}-threshold).
+ocp_threshold = 500
+ovp_threshold = 12000
+lvp_threshold = 4000
+fod_threshold = 400
+# ADSP PMIC GLINK hboost rail (stock DTBO fragment@76 qcom,hboost_{default,attach}_volt_mv
+# and linux-sm8750 drivers/power/supply/cps8601.c CPS8601_HBOOST_{DEFAULT,ATTACH}_CODE).
+hboost_default_mv = 7000
+hboost_attach_mv = 10000
+
+[thermal]
+# Linux sm8750-baldur.dts pmk8550_vadc channel@747 and channel@74c: the connector NTCs on PMIH0108
+# (SID 7), qcom,adc5-gen4, ratiometric (100 kOhm pull-up), hw-settle-time 200 us and no
+# qcom,decimation (the Gen4 default, 340).
+connectors = [
+    { name = "usb-connector", label = "usb_con_therm_adc", reg = 0x747, gen = 4, settle_us = 200, decimation = 340 },
+    { name = "battery-connector", label = "batt_con_therm_adc", reg = 0x74c, gen = 4, settle_us = 200, decimation = 340 },
+]
+
+[display.backlight]
+# Baldur DT: i2c_hub_0 and i2c11, both with the primary and secondary lamps at 0x11.
+tlmm = 0x0f100000
+i2c_pins = [[64, 65], [12, 13]]
+address = 0x11
+led_sources = [0, 1, 2, 4, 5]
+default_level = 913
+
+[desktop]
+# Keyboard types written to /Library/Preferences/com.apple.keyboardtype.plist, keyed
+# "<ProductID>-<VendorID>-0" (40 = ANSI), so Keyboard Setup Assistant does not stop the first
+# login: the cover keyboard (OnePlus 8921:14441) and the development gadget's USB keyboard
+# (UniXNU 6900:20565, development builds only).
+keyboard_types = { "14441-8921-0" = 40, "20565-6900-0" = 40 }
+
+[keyboard]
+# Absolute axis limits and resolution from oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3.
+touchpad_x_max = 2764
+touchpad_y_max = 1630
+touchpad_counts_per_mm = 23
+uart = 0x00880000
+wrapper = 0x008c0000
+gcc = 0x00100000
+tlmm = 0x0f100000
+uart_spi = 373
+tx_pin = 2
+rx_pin = 3
+direction_pin = 83
+supply_pin = 85
+detect_pin = 96
+baud = 921600
+vote_register = 0x52010
+engine_cbcr = 0x1e004
+engine_vote_bit = 4
+engine_rcg = 0x1e014
+# QUPv3_2 wrapper, exact stream in the apps SMMU.
+smmu = 0x15000000
+smmu_size = 0x100000
+wrapper_sid = 0x423
+
+[keyboard.layout]
+# Mac key positions for the cover, applied in the driver so that the login window and every
+# installed system get them; a user's own modifier keys setting applies on top. Usages are HID
+# Keyboard page codes. The cover reports its modifiers in Windows order: Alt next to the space
+# bar, GUI (Command on a Mac) further out, and Control right of the right Alt. A Mac keyboard has
+# Command next to the space bar on both sides and Option outside it.
+modifiers = { 0xe2 = 0xe3, 0xe3 = 0xe2, 0xe6 = 0xe7, 0xe7 = 0xe6, 0xe4 = 0xe6 }
+# The cover has no dedicated Fn key; the bottom-row magnifier key sends HID Keyboard 0x72 (F23,
+# POGO_KB_HID_FN in oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3).
+fn_key = 0x72
+# Keyboard usages while fn_key is held. The top row keys that send keyboard usages become their
+# F key by position (microphone F3, touchpad F4, screenshot F5, lock F6; oneplus-pogo-keyboard.c,
+# linux-sm8750 658c139dd9f3). Delete and arrows become forward delete, Home, End, Page Up and
+# Page Down as with fn on a Mac.
+fn_keys = { 0x68 = 0x3c, 0x6b = 0x3d, 0x6c = 0x3d, 0x46 = 0x3e, 0x73 = 0x3f, 0x2a = 0x4c, 0x50 = 0x4a, 0x4f = 0x4d, 0x52 = 0x4b, 0x51 = 0x4e }
+# Consumer usages of the top row while fn_key is held, and the F key each becomes by position.
+fn_consumer = { 0x70 = 0x3a, 0x6f = 0x3b, 0x391 = 0x3c, 0x392 = 0x3d, 0x38e = 0x3f, 0xb6 = 0x40, 0xcd = 0x41, 0xb5 = 0x42, 0xe2 = 0x43, 0xea = 0x44, 0xe9 = 0x45 }
+# Consumer usages that always map to a Keyboard page key (physical Escape sends consumer Back 0x224).
+consumer_keys = { 0x224 = 0x29 }
+# Vendor-private top-row consumer usages mapped to standard macOS HID Consumer usages without Fn:
+# 0x38e -> 0x19e (AL Terminal Lock), 0x390 -> 0x29d (AC Next Keyboard Layout Select / Globe),
+# 0x393 -> 0x221 (AC Search), 0x394 -> 0x29f (AC Desktop Show All Windows / Mission Control).
+consumer_map = { 0x38e = 0x19e, 0x390 = 0x29d, 0x393 = 0x221, 0x394 = 0x29f }
+
+[audio.capture]
+channels = 2
+# SM8750 TX and RX SoundWire control links of the WCD9390 aggregate.
+tx_master = 0x07630000
+rx_master = 0x06ad0000
+tx_macro = 0x06ae0000
+rx_macro = 0x06ac0000
+va_macro = 0x07660000
+lpi = 0x07760000
+tx_clock_pin = 0
+tx_data_pins = [1, 2, 14]
+rx_clock_pin = 3
+rx_data_pins = [4, 5]
+reset_pin = 101
+tx_uid = 3
+rx_uid = 4
+manufacturer = 0x0217
+part = 0x010e
+tx_dout_ports = 1
+tx_port_mapping = [2, 2, 3, 4]
+tx_sample_interval = [0, 1, 1, 3, 3]
+tx_offset1 = [0, 0, 0, 1, 1]
+tx_offset2 = [0, 0, 0, 0, 0]
+tx_lane = [255, 1, 2, 0, 0]
+micbias_mv = 2700
+adc_gain = 13
+decimator_gain_db = 28
+# Fixed analog paths: AMIC, ADC, micbias, TX decimator (zero-based).
+paths = [[1, 1, 1, 0], [5, 4, 3, 1]]
+# Linux leaves the BOB buck-boost output at the existing system set point.
+supply_names = ["bobb1", "ldob15", "ldoi2"]
+supply_mv = [0, 1800, 1200]
+ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+
+[input]
+# Linux sm8750-baldur.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x40
+pon_vol_down_bit = 0x00
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x01
+gpio_vol_up_bit = 0x00
+
+[rtc]
+# Linux sm8750-baldur.dts: pmk8550_sdam_2 rtc-offset@bc.
+sdam_offset = 0xbc
+
+[reset]
+# How the last macOS session ended (baldur-reset-cause-sdam, osfmk/arm64/baldur_reset_cause.h): the high half of the sleep
+# forensics' wake-reason byte, [sleep] sdam_poll_offset + 6 (tools/build passes it), whose low half is the wake reason (0..9).
+# SDAM2 keeps the forensics across every reset. A byte of its own would first need a write, a restart and a read back: 0x7d,
+# zero in every reading, read 00 after a restart that followed a write of 0xa5. On the device (2026-12-10) the boot after a
+# plain restart read 0x10, after a deliberate panic 0x70, after a panic during a restart 0xf0, and Ubuntu read the byte as
+# 0xf6 after the last of those.
+cause_record = true
+# The panic string and the console before it, kept across the reset (baldur-panic-record, osfmk/arm64/baldur_panic_record.h): 0x1f800
+# bytes from this offset of pins/firmware.lock.toml's ramoops_base, Linux's ramoops dmesg zone 1 (record-size 0x20000) past
+# the 12-byte header Linux rewrites. Linux writes zone 1's data only on a second oops in one boot; the boot chain's own writes
+# stay in the console zone.
+panic_record_offset = 0x20100
+
+[sleep]
+# Linux sm8750-baldur.dts: switch-lid gpio97, pogo_kb_detect gpio96.
+hall_gpio = 97
+# GPIO_ACTIVE_LOW in the Linux board description: raw 1 is open.
+hall_active_low = true
+# Off until the open reading is confirmed on the device; then on by default.
+lid_enabled = true
+kbd_gpio = 96
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x75 USB host trace ([usb.host]).
+sdam_poll_offset = 0x68
+
+[video]
+carveout_base = 0x9c300000
+carveout_size = 0x800000
+firmware_name = "qcom/sm8750/baldur/vpu35_4v.mbn"
+# Size and SHA-256 live in pins/vendor-firmware.lock.toml under this path.
+firmware_path = "Sm8750Video/vpu35_4v.mbn"
+
+# Baldur SM8850 (TB-323FU) ABL device tree, reserved-memory and ADSP compute-cb@1 (reg=3).
+# Portrait-native 1904x3040 panel; SSC kaanapali_lsm6dsv_0 already outputs Android portrait frame (+X right, +Y up, +Z out).
+# board-header.py negates row 1 (Android +Y up -> macOS +Y down), so [[1,0,0],[0,-1,0],[0,0,1]] emits "a+x+y+z".
+[sensors]
+mount_matrix = [[1, 0, 0], [0, -1, 0], [0, 0, 1]]
+context_bank = 3
+stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
+esp_label = "macos_esp"
+esp_path = "EFI/DARWIN/baldur-sensors.pack"
+reserved = [
+    ["gunyah_hyp_region", 0x80000000, 0xe00000],
+    ["hypervisor_extended_heap_region", 0x80e00000, 0x400000],
+    ["cpucp_pdp_region", 0x81200000, 0x200000],
+    ["xbl_dtlog_region", 0x81a00000, 0x60000],
+    ["aop_image_region", 0x81c00000, 0x60000],
+    ["aop_cmd_db_region", 0x81c60000, 0x20000],
+    ["aop_tme_uefi_merged_region", 0x81c80000, 0x74000],
+    ["smem_region", 0x81d00000, 0x200000],
+    ["pdp_ns_shared_region", 0x81f00000, 0x100000],
+    ["cpucp_scandump_region", 0x82000000, 0x380000],
+    ["adsp_mhi_region", 0x82380000, 0x20000],
+    ["soccp_sdi_region", 0x823a0000, 0x40000],
+    ["pmic_minii_dump_region", 0x823e0000, 0x80000],
+    ["qup_fw_region", 0x82460000, 0x18000],
+    ["pvm_fw_region", 0x824a0000, 0x100000],
+    ["tz_stat_region", 0x82700000, 0x100000],
+    ["qdss_apps_region", 0x82800000, 0x2000000],
+    ["dsm_partition_1_region", 0x84a00000, 0x5500000],
+    ["dsm_partition_2_region", 0x89f00000, 0xa80000],
+    ["mpss_region", 0x8aa00000, 0xeb00000],
+    ["q6_mpss_dtb_region", 0x99500000, 0x80000],
+    ["ipa_fw_region", 0x99580000, 0x10000],
+    ["ipa_gsi_region", 0x99590000, 0xa000],
+    ["gpu_microcode_region", 0x9959a000, 0x2000],
+    ["camera_region", 0x99600000, 0x800000],
+    ["camera_2_region", 0x99e00000, 0x800000],
+    ["video_region", 0x9a600000, 0x800000],
+    ["cvp_region", 0x9ae00000, 0x700000],
+    ["cdsp", 0x9b500000, 0x1900000],
+    ["q6_cdsp_dtb_region", 0x9ce00000, 0x80000],
+    ["spu_secure_shared_1", 0x9fc80000, 0x40000],
+    ["spu_secure_shared_2", 0x9fcc0000, 0x40000],
+    ["spss_region", 0x9fd00000, 0x2e0000],
+    ["dcp_dtb_region", 0xa0050000, 0x80000],
+    ["dcp_region", 0xa00d0000, 0x300000],
+    ["soccp_region", 0xa03d0000, 0x500000],
+    ["soccp_dtb_region", 0xa08d0000, 0x40000],
+    ["q6_adsp_dtb_region", 0xa1380000, 0x80000],
+    ["adspslpi_region", 0xa1400000, 0x4600000],
+    ["xbl_ramdump_region", 0xd7800000, 0x1c0000],
+    ["global_sync_region", 0xd7a00000, 0x200000],
+    ["tz_merged_region", 0xd8000000, 0x800000],
+    ["trust_ui_vm_region", 0xf3800000, 0x4000000],
+    ["oem_vm_region", 0xf7c00000, 0x4c00000],
+    ["llcc_lpi_region", 0xff800000, 0x800000],
+]
+
+[adt.chosen.baldur-torch.u64]
+sid = 1
+base = 0xee00
+channel-mask = 0x0f
+max-milliamps = 1000
+spmi-core = 0x0c400000
+spmi-config = 0x0c42d000
+spmi-observer = 0x0c440000
+spmi-channels = 0x0c500000
+
+# Hardware reference: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2, sm8750-baldur.dts.
+[camera]
+rear_address = 0x36
+rear_sda = 115
+rear_scl = 116
+rear_mclk = 1
+rear_mclk_gpio = 90
+rear_reset_ppid = 0x88c
+rear_phy = 4
+rear_link_hz = 600000000
+front_address = 0x10
+front_sda = 4
+front_scl = 5
+front_mclk = 4
+front_mclk_gpio = 93
+front_reset_gpio = 7
+front_phy = 5
+front_link_hz = 368000000
+mclk_hz = 24000000
+lanes = 4
+# cmd-db name, SPMI SID, LDO number, minimum millivolts
+rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
+         ["ldob4", 1, 4, 1800], ["ldob11", 1, 11, 1200], ["ldob16", 1, 16, 2800],
+         ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
+
+[gpu]
+# GPU memory model (sm8750-gpu-mem): "paged" maps each buffer with one record and builds the
+# page tables on demand, so neither a fixed buffer pool nor a range table bounds the desktop.
+memory = "paged"
+# Paged mode's two budgets (sm8750-gpu-mem-cap-mib, sm8750-gpu-mem-ws-reserve-mib): 0 auto-scales the total cap
+# to 75% of physical RAM (leaving >= 2 GiB for XNU) across 8/12/16 GB SKUs; render_reserve_mib reserves memory for WindowServer.
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+# GPU idle power management (sm8750-gpu-idle, sm8750-gpu-idle-ddr): mode 2 enables GMU slumber and drops
+# host DDR/CX/MX votes when idle. The 3392x2400@120 Hz dual-DSI panel needs a minimum DDR floor of level 8
+# while lit to avoid DPU scanout underruns; the driver's default slumber and rail floor (0x140) apply.
+idle_mode = 2
+idle_ddr_level = 8
+
+# OPD2413 512 GB stock geometry; prepare-dualboot.py at the installer source pin.
+# Existing userdata is deliberately not moved to a new alignment.
+[installer]
+disk = "/dev/sda"
+sector_bytes = 4096
+disk_sectors = 124196864
+last_usable_lba = 124196858
+userdata_first_lba = 3617586
+alignment_bytes = 8388608
+android_gib = 16
+linux_root_gib = 60
+# Dedicated macOS NVRAM partition after macos_esp; sized to alignment_bytes (8 MiB),
+# the minimum aligned GPT allocation on this layout.
+macos_nvram_mib = 8
+# The macos partition holds the whole system disk (Apple's system and the Data volume in one container) and is at
+# least this large: the system with its cryptexes takes about 30 GiB.
+macos_gib = 64
+project_id = "24926"
+# Domestic OPD2413 (24926) and global OPD2415 / OnePlus Pad 3 (24976) share the same hardware platform.
+project_ids = ["24926", "24976"]
+usb_vendor = "0x1d6b"
+usb_product = "0x0104"
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 7
+name = "ssd"
+type = "2C86E742-745E-4FDD-BFD8-B6A7AC638772"
+
+[[installer.protected]]
+number = 2
+first = 8
+last = 16391
+name = "persist"
+type = "6C95E238-E343-4BA8-B489-8681ED22AD0B"
+
+[[installer.protected]]
+number = 3
+first = 16392
+last = 16647
+name = "misc"
+type = "82ACC91F-357C-4A68-9C8F-689E1B1A23A1"
+
+[[installer.protected]]
+number = 4
+first = 16648
+last = 16775
+name = "keystore"
+type = "DE7D4029-0F5B-41C8-AE7E-F6C023A02B33"
+
+[[installer.protected]]
+number = 5
+first = 16776
+last = 16903
+name = "frp"
+type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
+
+[[installer.protected]]
+number = 6
+first = 16904
+last = 16919
+name = "vbmeta_system_a"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+
+[[installer.protected]]
+number = 7
+first = 16920
+last = 16935
+name = "vbmeta_system_b"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 8
+first = 16936
+last = 16951
+name = "vbmeta_vendor_a"
+type = "5A33B410-CD1F-4987-A6F3-1E6282A671D1"
+
+[[installer.protected]]
+number = 9
+first = 16952
+last = 16967
+name = "vbmeta_vendor_b"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 10
+first = 16968
+last = 33351
+name = "metadata"
+type = "988A98C9-2910-4123-AAEC-1CF6B1BC28F9"
+
+[[installer.protected]]
+number = 11
+first = 33352
+last = 98887
+name = "rawdump"
+type = "66C9B323-F7FC-48B6-BF96-6F32E335A428"
+
+[[installer.protected]]
+number = 12
+first = 98888
+last = 107243
+name = "splash_odm"
+type = "0F067530-C185-41B8-AE6E-81FB2C3DD282"
+
+[[installer.protected]]
+number = 13
+first = 107244
+last = 369387
+name = "hybridswap"
+type = "19BD2752-DBDE-477E-AB4E-4E5F8246FFC1"
+
+[[installer.protected]]
+number = 14
+first = 369388
+last = 3617585
+name = "super"
+type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+[boot.stage0]
+# First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-baldur.dts),
+# mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
+mailbox_base = 0x9cb00000
+# PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071): cross-reset one-shot request (+0..+1)
+# and boot-guard attempt counters (+2..+7), 8 bytes total inside Linux nvmem range 0x40..0x7f.
+# Placed at 0x50..0x57 (all-zero on hardware); avoids 0x40..0x44 (header), 0x48 (restart_reason),
+# 0x49/0x4e (non-zero), 0x58 (wr_thermal_flag), 0x5a..0x5f & 0x67 (rewritten across boots),
+# 0x68..0x6f (sleep telemetry), 0x72..0x75 (USB host trace), 0x76..0x7b (alarm_log), 0x7c (non-zero) and 0x7d (cleared at every boot).
+sdam_ppid = 0x071
+sdam_offset = 0x50
+# 2-byte PMIC SDAM2 boot-stage marker (+0 current, +1 previous boot: 0xB1 Stage 0, 0xB2 UEFI, 0xB3 DarwinBoot, 0xB4 XNU); all-zero across boots and outside stock DT / firmware cells.
+sdam_stage_offset = 0x70
+# Linux sysfs nvmem identification (drivers/nvmem/qcom-spmi-sdam.c + arch/arm64/boot/dts/qcom/pmk8550.dtsi):
+# /sys/bus/nvmem/devices/spmi_sdam*/of_node resolves to .../pmic@0/nvram@7100, and SDAM_SIZE at 0x44 == 0x04.
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+# The unlocked board ABL places Linux at this base, then the initrd and live DTB
+# descend from the end of its boot window. Values are independent of v2 legacy load hints.
+kernel_load = 0xa8000000
+initrd_top = 0xb7fff000
+dtb_window = 0x201000
+# boot_a capacity, 96 MiB: avb.partitions.boot.partition_size in the Ubuntu kernel manifest.
+boot_bytes = 0x6000000
+# Stock Baldur ABL /chosen/bootargs tokens for off-mode charging and recovery.
+charger_bootargs = ["oplusboot.mode=charger", "androidboot.mode=charger"]
+recovery_bootargs = ["oplusboot.mode=recovery", "androidboot.mode=recovery"]
+
+[boot.menu]
+# Linux pmk8550.dtsi: nvmem-reboot-mode cell pmk8550_sdam_2 (SID 0, 0x7100) reboot-reason@48,
+# bits <1 7>; mode-bootloader = <0x02>.
+reboot_reason_ppid = 0x071
+reboot_reason_offset = 0x48
+reboot_reason_shift = 1
+reboot_mode_bootloader = 0x02

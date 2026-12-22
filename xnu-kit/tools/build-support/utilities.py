@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build, sign and stage native desktop utilities."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+PROJECT = Path(__file__).resolve().parents[2]
+BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/baldur-torch', 'usr/local/bin/baldur-pen',
+            'usr/local/bin/baldur-camera', 'Applications/BaldurCamera.app/Contents/MacOS/BaldurCamera',
+            'Applications/BaldurStatus.app/Contents/MacOS/BaldurStatus',
+            'usr/local/bin/baldur-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
+            'usr/local/libexec/baldur-osk', 'usr/local/libexec/baldur-thermald',
+            'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/MacOS/BaldurCameraExtension')
+DEV_BINARIES = ('usr/local/bin/baldur-bt-probe', 'usr/local/bin/baldur-abi-probe')
+REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/BaldurCamera.app/Contents/Info.plist',
+            'Applications/BaldurStatus.app/Contents/Info.plist',
+            'Applications/BaldurStatus.app/Contents/Resources/AppIcon.icns',
+            'Applications/BaldurStatus.app/Contents/Resources/en.lproj/Localizable.strings',
+            'Applications/BaldurStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
+            'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/Info.plist',
+            'usr/local/libexec/BaldurCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
+            'Library/LaunchDaemons/org.baldur.sm8750-usb-shell.plist',
+            'Library/LaunchDaemons/org.baldur.thermald.plist',
+            'Library/LaunchDaemons/org.baldur.camera.extension.plist',
+            'Library/LaunchAgents/org.baldur.osk.plist',
+            'Library/LaunchAgents/org.baldur.status.plist')
+
+
+def install_entries(directory, development=False):
+    executables = set(BINARIES + (DEV_BINARIES if development else ()))
+    entries = []
+    for p in sorted(directory.rglob('*')):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(directory).as_posix()
+        if not development and rel in DEV_BINARIES:
+            continue
+        entries.append((p, 0o755 if rel in executables else 0o644))
+    return entries
+
+
+def version():
+    """Content key covering every source, header, pin and tool that builds the native utilities."""
+    pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+    board = tomllib.loads((PROJECT / 'boards/baldur/board.toml').read_text())
+    layout = runpy.run_path(str(PROJECT / 'tools/installer/layout.py'))
+    meta = {
+        'builder': pin['builder'],
+        'container': pin['container'],
+        'mac_sdk': pin['mac_sdk'],
+        'signer': pin['signer'],
+        'cltools': pin['cltools'],
+        'darling': pin['darling'],
+        'boot_switch': {
+            'sdam_offset': board['boot']['stage0']['sdam_offset'],
+            'sdam_stage_offset': board['boot']['stage0']['sdam_stage_offset'],
+            'sdam_of_suffix': board['boot']['stage0']['sdam_of_suffix'],
+            'sdam_header_offset': board['boot']['stage0']['sdam_header_offset'],
+            'sdam_header_value': board['boot']['stage0']['sdam_header_value'],
+            'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
+        },
+    }
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    paths = [
+        PROJECT / 'VERSION',
+        PROJECT / 'tools/project_identity.py',
+        PROJECT / 'tools/build-support/utilities.py',
+        PROJECT / 'tools/build-support/darwin-ld',
+        PROJECT / 'tools/build-support/darling.py',
+        PROJECT / 'boot/stage0/handoff.h',
+        PROJECT / 'tools/boot-switch/boot-switch.c',
+        PROJECT / 'tools/boot-switch/build.py',
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
+        PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+        *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
+    ]
+    if sys.platform == 'darwin':
+        paths.append(PROJECT / 'tools/build-support/darling_macos.py')
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+    pc['hash_paths'](state, PROJECT, paths)
+    return state.hexdigest()
+
+
+def _container_compile():
+    work = Path('/build/utilities')
+    root = work / 'install'
+    (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+    sdk = os.environ['MACOS_SDK']
+    cc = '/usr/lib/ccache/clang'
+    ld = str(PROJECT / 'tools/build-support/darwin-ld')
+    signer = '/build/graphics-tools/rcodesign'
+    for name, folder, src_file, frameworks in [
+        ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
+        ('baldur-torch', 'torch', 'baldur-torch.c', ('CoreFoundation', 'IOKit')),
+        ('baldur-pen', 'stylus', 'baldur-pen.c', ('CoreFoundation', 'IOKit')),
+        ('baldur-bench', 'bench', 'baldur-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
+    ]:
+        source = PROJECT / 'userland' / folder
+        obj = work / (name + '.o')
+        subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                        '-D_DARWIN_C_SOURCE', '-O2', '-I', source, '-c', source / src_file, '-o', obj], check=True)
+        binary = root / 'usr/local/bin' / name
+        subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                        '-syslibroot', sdk, '-o', binary, obj,
+                        *(v for f in frameworks for v in ('-framework', f)), '-lSystem'], check=True)
+        subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
+                        'org.baldur.' + name, binary], check=True)
+    subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/thermald/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/menubar/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    abi_src = PROJECT / 'userland/abi-probe/baldur-abi-probe.c'
+    abi_obj = work / 'baldur-abi-probe.o'
+    abi_bin = root / 'usr/local/bin/baldur-abi-probe'
+    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                    '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
+                    '-c', abi_src, '-o', abi_obj], check=True)
+    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                    '-syslibroot', sdk, '-o', abi_bin, abi_obj, '-lSystem'], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
+                    'org.baldur.abi-probe', abi_bin], check=True)
+    abi_bin.chmod(0o755)
+    subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+
+
+def artifacts(output, inputs, build):
+    work = output / 'utilities'
+    work.mkdir(exist_ok=True)
+    root = work / 'install'
+    stamp = work / '.utilities-version'
+    key = version()
+    if (stamp.is_file() and stamp.read_text() == key and (work / 'install.tar').is_file()
+            and all((root / rel).is_file() for rel in REQUIRED)):
+        return root
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+    cache_root = pc['resolve'](inputs)
+    if pc['restore_tree'](cache_root, 'utilities', key,
+                          [('install', root), ('install.tar', work / 'install.tar')]) is not None:
+        if all((root / rel).is_file() for rel in REQUIRED):
+            stamp.write_text(key)
+            return root
+        pc['evict'](cache_root, 'utilities', key)
+    shutil.rmtree(root, ignore_errors=True)
+    build['ensure_rcodesign'](output, inputs)
+    build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
+    tar_tmp = work / 'install.tar.tmp'
+    with tarfile.open(tar_tmp, 'w') as tar:
+        for path, mode in install_entries(root):
+            path.chmod(mode)
+            info = tar.gettarinfo(path, arcname=path.relative_to(root).as_posix())
+            info.uid = info.gid = info.mtime = 0
+            info.uname, info.gname = 'root', 'wheel'
+            with path.open('rb') as stream:
+                tar.addfile(info, stream)
+    tar_tmp.replace(work / 'install.tar')
+    stamp.write_text(key)
+    pc['store_tree'](cache_root, 'utilities', key, [('install', root), ('install.tar', work / 'install.tar')])
+    return root
+
+
+def trust(output, base_trustcache, development=False):
+    tc = runpy.run_path(str(PROJECT / 'tools/build-support/trustcache.py'))
+    names = BINARIES + (DEV_BINARIES if development else ())
+    hashes = [tc['cdhash'](output / 'utilities/install' / name) for name in names]
+    if any(not h or len(h) != 20 for h in hashes):
+        raise ValueError('Missing utility CDHash')
+    return tc['trust_bundle'](hashes, base_trustcache, namespace='org.baldur.utilities')
+
+
+if __name__ == '__main__':
+    _container_compile()

@@ -1,0 +1,62 @@
+name: Auto Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        default: 'v0.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc gcc-aarch64-linux-gnu device-tree-compiler
+
+      - name: Validate board contract and build companion tools
+        run: |
+          python3 tools/check-board-contract.py
+          python3 firmware/baldur/validate_memory_map.py
+          mkdir -p dist
+          dtc -q -I dts -O dtb -o dist/baldur-adt.dtb boards/baldur/baldur-adt.dts
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-set-tries1 tools/baldur-set-tries1.c
+          gcc -O2 -Wall -Wextra -o dist/baldur-pack-sensors-linux-x86_64 tools/baldur-pack-sensors.c
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-pack-sensors-android-arm64 tools/baldur-pack-sensors.c
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Lenovo Y700 5th Gen (baldur) macOS 27.3 — $TAG" \
+              --notes-file CHANGELOG.md
+          fi

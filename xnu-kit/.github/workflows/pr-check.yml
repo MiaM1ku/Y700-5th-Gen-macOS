@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The hard checks of CONTRIBUTING.en.md on every pull request: tools/pr-check on the pull request's own commits
+# (not GitHub's merge commit), with its description. The checker is the base branch's copy, so a pull request cannot
+# change the checks it is held to; each commit's tests/host-tests.toml still lists its tests. Host tests that need
+# local build inputs are skipped with a NOTE.
+name: pr-check
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+jobs:
+  pr-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools libssl-dev libfdt-dev
+      - name: Fetch the base branch
+        env:
+          BASE: ${{ github.base_ref }}
+        run: git fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+      - name: Check
+        env:
+          BASE: ${{ github.base_ref }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          checker=tools/pr-check
+          if git show "origin/$BASE:tools/pr-check" > "$RUNNER_TEMP/pr-check" 2>/dev/null; then
+            checker="$RUNNER_TEMP/pr-check"
+          fi
+          python3 "$checker" --base "origin/$BASE" --pr-body "$RUNNER_TEMP/body.md"

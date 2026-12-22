@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Source of the MT2 feature tables, HID collection layout and finger identities.
+[voodooinput]
+url = "https://github.com/acidanthera/VoodooInput.git"
+commit = "d897813718c2ef9ad143b6a86240fe52dcb1693e"
+paths = [
+    "VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp",
+    "VoodooInput/VoodooInputMultitouch/VoodooInputTransducer.h",
+]
+license = "GPL-2.0-only"
+
+[linux_mt2]
+url = "https://github.com/torvalds/linux.git"
+commit = "e5f0a698b34ed76002dc5cff3804a61c80233a7a"
+path = "drivers/hid/hid-magicmouse.c"
+license = "GPL-2.0-or-later"

@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for BaldurBacklight synchronous sleep-off, dark wake, and KTZ8868 verification.
+
+#include "BacklightLogic.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace baldurbacklight;
+
+static unsigned gChecks = 0;
+static unsigned gFailures = 0;
+
+#define CHECK(cond)                                                                                   \
+  do {                                                                                                \
+    ++gChecks;                                                                                        \
+    if (!(cond)) {                                                                                    \
+      ++gFailures;                                                                                    \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                            \
+    }                                                                                                 \
+  } while (0)
+
+struct FakeKtz8868 {
+  uint8_t regs[2][0x16] = {};
+  struct WriteOp { unsigned lamp; uint8_t reg; uint8_t val; };
+  std::vector<WriteOp> writes;
+  std::vector<unsigned> delaysMs;
+  unsigned failRemainingWrites = 0;
+  unsigned failAllReadsForLamp = 2; // 0 or 1 to simulate permanent NACK
+
+  void seedOn(unsigned code, uint8_t sinks = 0x77u) {
+    for (unsigned i = 0; i < 2; ++i) {
+      regs[i][0x01] = 1u;
+      regs[i][0x02] = 0xb3u;
+      regs[i][0x03] = 0xebu;
+      regs[i][0x11] = 0x76u;
+      regs[i][0x15] = 0xf8u;
+      regs[i][0x04] = uint8_t(code & 7u);
+      regs[i][0x05] = uint8_t(code >> 3);
+      regs[i][0x08] = sinks;
+    }
+  }
+
+  bool read(unsigned i, uint8_t reg, uint8_t &val) {
+    if (i >= 2 || reg >= 0x16 || i == failAllReadsForLamp) return false;
+    val = regs[i][reg];
+    return true;
+  }
+
+  bool write(unsigned i, uint8_t reg, uint8_t val) {
+    if (i >= 2 || reg >= 0x16) return false;
+    if (failRemainingWrites > 0) {
+      --failRemainingWrites;
+      return false;
+    }
+    regs[i][reg] = val;
+    writes.push_back({i, reg, val});
+    return true;
+  }
+};
+
+static void testSleepForcesOffEvenWithLitDisplayPower()
+{
+  FakeKtz8868 hw;
+  hw.seedOn(1371u);
+  PolicyState st{};
+  st.ready = true;
+  st.displayPower = true; // Simulate pmset sleepnow arriving before displayPower turns false
+  st.systemAwake = true;
+  st.target = 1371u;
+  st.seq = 5u;
+
+  // Enter system sleep synchronously: must turn lamps completely off even though displayPower==true.
+  st.systemAwake = false;
+  ++st.seq;
+  LampState rb[2]{};
+  uint64_t appliedSeq = 0;
+  const bool ok = syncLamps(
+      hw,
+      [&](unsigned ms) { hw.delaysMs.push_back(ms); },
+      0x37u,
+      [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+        ready = st.ready;
+        code = st.wantCode();
+        on = st.wantOn();
+        seq = st.seq;
+      },
+      [&](uint64_t seq, bool, unsigned, bool, const LampState[2]) { appliedSeq = seq; },
+      rb);
+
+  CHECK(ok);
+  CHECK(appliedSeq == st.seq);
+  CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+  CHECK(!hw.delaysMs.empty() && hw.delaysMs[0] == 9u);
+
+  char line[160];
+  formatSleepLine(line, sizeof line, 1u, ok, rb);
+  CHECK(!std::strcmp(line, "BaldurBacklight: sleep #1: lamps off (code 0/0, control 0x0/0x0, sinks 0x0/0x0)"));
+}
+
+static void testDarkWakeStaysOffThenDisplayOnRestores()
+{
+  FakeKtz8868 hw;
+  hw.seedOn(1371u);
+  PolicyState st{};
+  st.ready = true;
+  st.displayPower = false;
+  st.systemAwake = false;
+  st.target = 1371u;
+  st.seq = 1u;
+
+  // Apply off for sleep first
+  LampState rb[2]{};
+  CHECK(applyLamps(hw, [&](unsigned) {}, 0u, false, 0x37u, rb));
+  CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+
+  // 1. System wakes up dark (systemAwake=true, displayPower=false) -> lamps MUST remain off.
+  st.systemAwake = true;
+  ++st.seq;
+  hw.writes.clear();
+  const bool wakeOk = syncLamps(
+      hw, [&](unsigned ms) { hw.delaysMs.push_back(ms); }, 0x37u,
+      [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+        ready = st.ready;
+        code = st.wantCode();
+        on = st.wantOn();
+        seq = st.seq;
+      },
+      [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
+      rb);
+  CHECK(wakeOk);
+  CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+  CHECK(hw.writes.empty());
+
+  // 2. User display turns on (displayPower=true) -> restores brightness to target=1371.
+  st.displayPower = true;
+  ++st.seq;
+  hw.delaysMs.clear();
+  const bool onOk = syncLamps(
+      hw, [&](unsigned ms) { hw.delaysMs.push_back(ms); }, 0x37u,
+      [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+        ready = st.ready;
+        code = st.wantCode();
+        on = st.wantOn();
+        seq = st.seq;
+      },
+      [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
+      rb);
+  CHECK(onOk);
+  CHECK(rb[0].on() && rb[1].on());
+  CHECK(rb[0].code == 1371u && rb[1].code == 1371u);
+  CHECK(!hw.delaysMs.empty() && hw.delaysMs[0] == 15u);
+}
+
+static void testRetryAndFailureReporting()
+{
+  // 1. Transient single write NACK during sleep-off retries and succeeds cleanly.
+  {
+    FakeKtz8868 hw;
+    hw.seedOn(900u);
+    hw.failRemainingWrites = 1u;
+    PolicyState st{};
+    st.ready = true;
+    st.displayPower = false;
+    st.systemAwake = false;
+    st.target = 900u;
+    st.seq = 1u;
+    LampState rb[2]{};
+    const bool ok = syncLamps(
+        hw, [&](unsigned) {}, 0x37u,
+        [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+          ready = st.ready;
+          code = st.wantCode();
+          on = st.wantOn();
+          seq = st.seq;
+        },
+        [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
+        rb);
+    CHECK(ok);
+    CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+  }
+
+  // 2. Persistent read failure -> syncLamps returns false and sleep line reports ON (not fake off).
+  {
+    FakeKtz8868 hw;
+    hw.seedOn(900u);
+    hw.failAllReadsForLamp = 1u;
+    PolicyState st{};
+    st.ready = true;
+    st.systemAwake = false;
+    st.seq = 1u;
+    LampState rb[2]{};
+    const bool ok = syncLamps(
+        hw, [&](unsigned) {}, 0x37u,
+        [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+          ready = st.ready;
+          code = st.wantCode();
+          on = st.wantOn();
+          seq = st.seq;
+        },
+        [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
+        rb);
+    CHECK(!ok);
+    char line[160];
+    formatSleepLine(line, sizeof line, 2u, ok, rb);
+    CHECK(std::strstr(line, "BaldurBacklight: sleep #2: lamps ON ") == line);
+  }
+}
+
+static void testConcurrentSequenceCoalescing()
+{
+  FakeKtz8868 hw;
+  // Starting from off so sleepMs(15) executes while lighting, mid-way through which sleep arrives.
+  PolicyState st{};
+  st.ready = true;
+  st.systemAwake = true;
+  st.displayPower = true;
+  st.target = 500u;
+  st.seq = 1u;
+  LampState rb[2]{};
+  unsigned calls = 0;
+
+  // Simulate another thread requesting sleep-off midway through the first write batch.
+  const bool ok = syncLamps(
+      hw,
+      [&](unsigned) {
+        if (++calls == 1u) {
+          st.systemAwake = false;
+          ++st.seq;
+        }
+      },
+      0x37u,
+      [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+        ready = st.ready;
+        code = st.wantCode();
+        on = st.wantOn();
+        seq = st.seq;
+      },
+      [&](uint64_t seq, bool, unsigned, bool, const LampState[2]) { st.appliedSeq = seq; },
+      rb);
+  CHECK(ok);
+  CHECK(st.appliedSeq == st.seq);
+  CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+}
+
+int main()
+{
+  testSleepForcesOffEvenWithLitDisplayPower();
+  testDarkWakeStaysOffThenDisplayOnRestores();
+  testRetryAndFailureReporting();
+  testConcurrentSequenceCoalescing();
+  if (gFailures) {
+    std::fprintf(stderr, "baldur-backlight: %u failures in %u checks\n", gFailures, gChecks);
+    return 1;
+  }
+  std::printf("baldur-backlight: ok (%u checks, 0 failures)\n", gChecks);
+  return 0;
+}

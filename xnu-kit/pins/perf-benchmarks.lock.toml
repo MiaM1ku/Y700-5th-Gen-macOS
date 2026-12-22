@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Browser benchmark suites served locally by the host over USB networking for offline macOS/Ubuntu comparisons.
+# All three release trees contain static HTML/JS assets and are checked out or archived by the host runner on demand.
+
+[speedometer_3_1]
+url = "https://github.com/WebKit/Speedometer.git"
+ref = "release/3.1"
+commit = "1386415be8fef2f6b6bbdbe1828872471c5d802a"
+license = "BSD-3-Clause"
+entry = "index.html"
+
+[motionmark_1_3_1]
+url = "https://github.com/WebKit/MotionMark.git"
+ref = "release/MotionMark1.3.1"
+commit = "be2a5fea89b6ef411b053ebeb95a6302b3dc0ecb"
+license = "BSD-3-Clause"
+entry = "MotionMark/index.html"
+
+[jetstream_2_2]
+url = "https://github.com/WebKit/JetStream.git"
+ref = "JetStream2.2"
+commit = "332d8ee1e4d5c40d9492c56f6865e64a9525ee9f"
+license = "BSD-2-Clause"
+entry = "index.html"

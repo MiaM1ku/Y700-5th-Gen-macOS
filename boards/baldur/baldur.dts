@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Lenovo Legion Tab Y700 5th Gen (TB323FU, "baldur"), Qualcomm SM8850 (kaanapali).
+// Derived from joonhoekim/tb323fu-linux (ZUI 18.0.12.104) and UniXNU-pudding SM8850 DTS.
+/dts-v1/;
+/include/ "sm8850.dtsi"
+
+/ {
+    model = "Lenovo Legion Tab Y700 5th Gen";
+    compatible = "lenovo,baldur", "qcom,kaanapali", "qcom,sm8850";
+
+    qcom,msm-id = <0x295 0x20000>;
+    qcom,board-id = <0x2000b 0>;
+
+    memory@0 {
+        device_type = "memory";
+        // Staging fills DDR banks from boards/baldur/baldur-memory-16gb.json (or live FDT).
+        // Default safe high window (5 GiB bank @ 0x8C0000000) matches ZUI 18.0.12.104 map.
+        /* XNU_RAM_REG */
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        gunyah-hyp@80000000 {
+            reg = <0x0 0x80000000 0x0 0x1200000>;
+            no-map;
+        };
+
+        ramoops@c2000000 {
+            compatible = "ramoops";
+            reg = <0x0 0xc2000000 0x0 0xc0000>;
+            no-map;
+        };
+
+        splash_region: framebuffer@fc800000 {
+            label = "cont_splash_region";
+            reg = <0x0 0xfc800000 0x0 0x2b00000>;
+            no-map;
+        };
+
+        llcc-lpi@ff800000 {
+            reg = <0x0 0xff800000 0x0 0x800000>;
+            no-map;
+        };
+    };
+};
+
+// 6 performance (3.63 GHz) + 2 prime/boost (4.61 GHz) Oryon cores
+&cpu0 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu1 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu2 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu3 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu4 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu5 { unixnu,cluster-type = "E"; status = "okay"; };
+&cpu6 { unixnu,cluster-type = "P"; status = "okay"; };
+&cpu7 { unixnu,cluster-type = "P"; status = "okay"; };

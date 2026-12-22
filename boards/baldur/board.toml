@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Lenovo Legion Tab Y700 5th Gen (TB-323FU, codename "baldur")
+# SoC: Qualcomm SM8850 (Snapdragon 8 Elite Gen 5 / "kaanapali" / "canoe")
+# Hardware facts sourced from:
+#   - joonhoekim/tb323fu-linux (ZUI 18.0.12.104 ROW, mainline 7.3 board DTS)
+#   - Stock 9008 ROM TB-323FU_9008_ZUI_18.0.12.104(GLOBAL) (rawprogram0.xml, uefi.img)
+#   - SM8850 UniXNU references: daisukiKaffuChino/UniXNU-pudding, Typeun/myron-uefi, yechenan/data-a-live
+
+[board]
+name = "baldur"
+model_code = "TB323FU"
+soc = "sm8850"
+soc_codename = "kaanapali"
+msm_id = 0x295
+board_id = 0x2000b
+stock_firmware = "ZUI 18.0.12.104 (GLOBAL)"
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "0242414c4401"
+
+[adt.chosen.asmb.u64]
+lp-sip0 = 2
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+no-effaceable-storage = 1
+
+[adt.product.u32]
+udid-version = 2
+
+[adt.product.string]
+product-name = "Lenovo Legion Y700 5th Gen"
+product-soc-name = "Snapdragon 8 Elite Gen 5"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+
+[soc.mmio]
+# SM8850 (kaanapali / canoe) verified MMIO bases (UniXNU-pudding, UniXNU-lafa, myron-uefi)
+gicd = 0x17000000
+gicr = 0x17080000
+arch_timer = 0x17810000
+arch_timer_hz = 19200000
+tlmm = 0x0f100000
+apps_smmu = 0x15000000
+apps_smmu_size = 0x200000
+ufs_hc = 0x01d84000
+ufs_smmu_sid = 0x60
+spmi_core = 0x0c400000
+aoss = 0x0c300000
+ipcc = 0x00406000
+smem = 0x81d00000
+smem_size = 0x200000
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+
+[display.panel]
+# tb323fu-linux baldur-display.dtsi & stock Panel_baldur_nt36523_csot_3k_dsc_video_panel.xml
+model = "CSOT NT36523/NT36536"
+# 8.8" 16:10 panel (1904x3040 native portrait scanout, 3040x1904 landscape)
+size_mm = [119, 190]
+active = [1904, 3040]
+
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1], [119, 2], [144, 4]]
+dual_dsi = true
+dsc = { version = [1, 2], bpc = 10, bpp = 8, slices_per_link = 2, block_prediction = true }
+
+[display.panel.power]
+# baldur-display.dtsi: vddio=L12B (1.8V), vdd=L11B (1.0V), vci=L13B (3.0V)
+# Reset is on PMIC PMH0110_F (SPMI SID 5) GPIO 10, active low (NOT TLMM).
+vddio = "ldob12"
+vdd = "ldob11"
+vci = "ldob13"
+reset_pmic_sid = 5
+reset_pmic_gpio = 10
+te_gpio = 86
+
+[display.backlight]
+# baldur-backlight.dtsi: Awinic AW99706A on QUP I2C12 @ 0x76, HWEN = PMH0110_F GPIO 9
+driver = "awinic,aw99706"
+i2c_bus = 12
+address = 0x76
+enable_pmic_sid = 5
+enable_pmic_gpio = 9
+default_level = 2047
+max_level = 4095
+iled_max_ua = 28000
+init_regs = [[0x0d, 0x00], [0x0c, 0x48], [0x06, 0x99], [0x07, 0x05], [0x0d, 0xf8]]
+
+[display.hidpi]
+vendor_id = 0x610
+product_id = 0x8850
+scales_percent = [150, 175, 200, 225, 250]
+
+[touch]
+# baldur-touch.dtsi: Novatek NT36536 TDDI on QUP4 SE0 (spi19 @ 0x1a80000, 19.2 MHz)
+driver = "novatek,nt36536"
+spi_base = 0x01a80000
+spi_max_hz = 19200000
+irq_gpio = 158
+reset_gpio = 66
+pen_support = true
+firmware_name = "novatek/novatek_ts_fw.bin"
+firmware_sha256 = "a374ce0856f9e61bd62de955e93d2585963a0636ff7390de2248386e896c114f"
+
+[wifi]
+# baldur-wifi.dtsi: WCN7860 "peach" (17cb:110e) on PCIe0; BT on UART18 (0x1994000, 3.2 Mbps)
+chip = "wcn7860"
+wlan_en = 16
+sw_ctrl = 18
+sw_ctrl_wl_cx = 19
+host_sol = 204
+dev_sol = 205
+perst = 102
+clkreq = 103
+wake = 104
+# pmh0104_j_e1_gpios pin 5
+bt_en_pmic_gpio = 5
+bt_uart_base = 0x01994000
+bt_max_baud = 3200000
+
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l2g_1p8"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l3g_1p2"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s2j_0p8"
+min_mv = 892
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s1j_0p8"
+min_mv = 892
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7f_1p2"
+min_mv = 1200
+max_mv = 1350
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s8f_1p8"
+min_mv = 1800
+max_mv = 1950
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l3i_0p8"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l1d_1p2"
+min_mv = 1200
+max_mv = 1256
+
+[adsp]
+# memory-map-zui-18.0.12.104.txt
+image_base = 0xa1400000
+image_size = 0x04600000
+dtb_base = 0xa1380000
+dtb_size = 0x80000
+soccp_base = 0xa03d0000
+soccp_size = 0x500000
+soccp_dtb_base = 0xa08d0000
+soccp_dtb_size = 0x40000
+smem = 0x81d00000
+smem_size = 0x200000
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+
+[audio]
+# baldur-audio.dtsi: 2x Awinic aw882xx (chip ID 0x2308) on i2c4 @ 0x34 & 0x37; WCD9395 on SoundWire
+amp_driver = "awinic,aw882xx"
+amp_i2c_bus = 4
+amp_addresses = [0x34, 0x37]
+amp_reset_gpios = [114, 71]
+mi2s_pins = [122, 125, 123, 124]
+slot_width = 32
+sample_rate = 48000
+codec = "wcd9395"
+
+[usb.host]
+# baldur-power.dtsi & baldur-usb.dtsi: bottom port USB 3.2 + DP (connector 0), side port USB 2.0 (connector 1)
+sbu_mux = "fcs,fsa4480"
+sbu_i2c_bus = 5
+sbu_i2c_address = 0x43
+hs_port_select_gpio = 30
+glink_channel = "PMIC_RTR_SOCCP_APPS"
+ucsi_connector = 0
+
+[input]
+# baldur-keys.dtsi: Volume Up = TLMM GPIO 101 (active low), Volume Down = PMK8850 RESIN, Power = PMK8850 KPDPWR
+vol_up_tlmm_gpio = 101
+hall_tlmm_gpio = 65
+hall_active_low = true
+pon_pmic = "pmk8850"
+pon_ppid = 0x013
+
+[gpu]
+# Adreno 840 (gen80200) - UniXNU-pudding & baldur-gpu.dtsi
+model = "Adreno 840"
+chip_id = 0x44050a01
+memory = "paged"
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+gmu_fw = "qcom/gen80200_gmu.bin"
+sqe_fw = "qcom/gen80200_sqe.fw"
+aqe_fw = "qcom/gen80200_aqe.fw"
+zap_fw = "qcom/kaanapali/Lenovo/baldur/gen80200_zap.mbn"
+
+[video]
+# baldur-video.dtsi & memory-map-zui-18.0.12.104.txt
+carveout_base = 0x9a600000
+carveout_size = 0x800000
+firmware_name = "qcom/kaanapali/lenovo/baldur/vpu40_2v.mbn"
+firmware_sha256 = "62a5aab31c26eaeb92cb90ad451197507781d4e16db37c039dec08267cbd7b24"
+
+[ramoops]
+# kaanapali-lenovo-baldur.dts & memory-map-zui-18.0.12.104.txt
+base = 0xc2000000
+size = 0xc0000
+record_size = 0x10000
+console_size = 0x40000
+pmsg_size = 0x40000
+ecc_size = 16
+
+[boot.stage0]
+# Stock uefi.img PT_LOAD = 0xc6800000 (size 0x2a8000); Mu-Silicium UEFI_FD = 0xa7100000 (size 0x300000)
+# First 4 KiB page of cvp_region (0x9ae00000, 7 MiB) for same-boot Stage 0 -> UEFI handoff
+mailbox_base = 0x9ae00000
+kernel_load = 0xa8000000
+# Stock boot.img (header v4): 38.10 MiB Android GKI kernel inside 96 MiB boot_a -> ~57.9 MiB free
+# for Stage 0 + SM8850 UEFI FD (~3 MiB) in android-macos dual-boot layout.
+boot_bytes = 0x6000000
+stock_android_kernel_bytes = 39954944
+stock_boot_header_version = 4
+# Locked-BL (LTBox efisp gbl_root_baldur) boots unsigned images from boot_a ONLY.
+locked_bl_efisp_compatible = true
+charger_bootargs = ["androidboot.mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+
+[installer]
+# Universal dynamic partitioner defaults for TB-323FU (256 GB / 512 GB, Stock ZUI & ColorOS 17).
+# tools/partition-baldur.py reads live GPT dynamically and protects every partition before userdata.
+# Measured profiles:
+#   - ColorOS 17 (OPD2513_17.0.2.300): 13 protected partitions, userdata_first_lba = 5661480, last_usable = 123871226
+#   - Stock Lenovo ZUI 18.0.12.104:    15 protected partitions, userdata_first_lba = 5921576 (includes lenovocust/lenovoraw)
+default_layout = "android-macos"
+disk = "/dev/sda"
+sector_bytes = 4096
+disk_sectors = 123871232
+last_usable_lba = 123871226
+userdata_first_lba = 5661480
+alignment_bytes = 8388608
+# android_gib = 0 means "give all remaining space to Android after macos_esp + macos_nvram + macos"
+android_gib = 0
+linux_root_gib = 0
+macos_esp_mib = 1024
+macos_nvram_mib = 8
+macos_gib = 128
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 261
+name = "oemowninfo"
+
+[[installer.protected]]
+number = 2
+first = 262
+last = 263
+name = "ssd"
+
+[[installer.protected]]
+number = 3
+first = 264
+last = 8455
+name = "persist"
+
+[[installer.protected]]
+number = 4
+first = 8456
+last = 8711
+name = "misc"
+
+[[installer.protected]]
+number = 5
+first = 8712
+last = 8839
+name = "keystore"
+
+[[installer.protected]]
+number = 6
+first = 8840
+last = 8967
+name = "frp"
+
+[[installer.protected]]
+number = 7
+first = 8968
+last = 5251847
+name = "super"
+
+[[installer.protected]]
+number = 8
+first = 5251848
+last = 5251863
+name = "vbmeta_system_a"
+
+[[installer.protected]]
+number = 9
+first = 5251864
+last = 5251879
+name = "vbmeta_system_b"
+
+[[installer.protected]]
+number = 10
+first = 5251880
+last = 5268263
+name = "metadata"
+
+[[installer.protected]]
+number = 11
+first = 5268264
+last = 5399335
+name = "rawdump"
+
+[[installer.protected]]
+number = 12
+first = 5399336
+last = 5530407
+name = "dataext_a"
+
+[[installer.protected]]
+number = 13
+first = 5530408
+last = 5661479
+name = "dataext_b"

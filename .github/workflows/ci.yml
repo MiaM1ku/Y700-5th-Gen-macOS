@@ -1,0 +1,66 @@
+name: CI Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host check dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc gcc-aarch64-linux-gnu device-tree-compiler
+
+      - name: Validate Baldur board contract and memory map
+        run: |
+          python3 tools/check-board-contract.py
+          python3 firmware/baldur/validate_memory_map.py
+
+      - name: Compile device tree (baldur-adt.dts)
+        run: |
+          dtc -q -I dts -O dtb -o /tmp/baldur-adt.dtb boards/baldur/baldur-adt.dts
+          ls -lh /tmp/baldur-adt.dtb
+
+      - name: Syntax-check Python build & pack scripts
+        run: |
+          python3 -m py_compile \
+            tools/pack-baldur-esp.py \
+            tools/build-baldur-project.py \
+            tools/check-board-contract.py \
+            tools/baldur-memory-from-txt.py \
+            tools/partition-baldur.py
+
+      - name: Build host & Android companion utilities
+        run: |
+          gcc -O2 -Wall -Wextra -o /tmp/baldur-pack-sensors tools/baldur-pack-sensors.c
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o /tmp/baldur-set-tries1 tools/baldur-set-tries1.c
+          file /tmp/baldur-set-tries1 /tmp/baldur-pack-sensors
+
+      - name: Guard against legacy erhai identifiers in baldur code
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          url_re = re.compile(r"https?://\S+")
+          hits = []
+          for folder in ("boards", "tools", "docs", "firmware"):
+              for p in (root / folder).rglob("*"):
+                  if not p.is_file() or p.suffix in (".dtb", ".bin", ".img", ".pyc"):
+                      continue
+                  txt = url_re.sub("", p.read_text(encoding="utf-8", errors="ignore"))
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if "erhai" in line.lower() and "origin:" not in line.lower() and "unixnu-erhai" not in line.lower():
+                          hits.append(f"{p}:{i}: {line.strip()[:120]}")
+          if hits:
+              print("Unexpected legacy 'erhai' references found:")
+              print("\n".join(hits[:30]))
+              sys.exit(1)
+          print("Zero unexpected legacy 'erhai' references.")
+          PY

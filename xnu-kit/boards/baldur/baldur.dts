@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Derived from lenzhang/UniXNU-xiaomipad8pro, dts/baldur.dts at
+// 2438556c77c90c22c7b76e57eb8b40c44b35f1af. Board addresses from
+// linux-sm8750 baldur-v0.12.2 and the bootloader's HLOS memory map.
+/dts-v1/;
+/include/ "sm8750.dtsi"
+/ {
+    model = "OnePlus Pad 2 Pro";
+    compatible = "oneplus,baldur", "qcom,sm8750";
+    memory@0 {
+        device_type = "memory";
+        // Staging fills in the DDR banks from the target bootloader map.
+        /* XNU_RAM_REG */
+    };
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        ramoops@afff00000 { compatible = "ramoops"; reg = <0xa 0xfff00000 0 0x100000>; no-map; };
+        framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
+        gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
+        /* Stock no-map regions the mainline device tree lacks; ABL lists them as RAM. */
+        lost-reg-mem@9b09c000 { reg = <0 0x9b09c000 0 0x4000>; no-map; };
+        lost-reg-mem2@9eb80000 { reg = <0 0x9eb80000 0 0x80000>; no-map; };
+    };
+};
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "E"; };
+&cpu5 { unixnu,cluster-type = "E"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };

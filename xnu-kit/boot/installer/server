@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Commands originate from the local host installer. Each response is framed;
+# failures stop that transaction, and never trigger a write retry.
+export PATH=/bin LC_ALL=C
+# The session deadline in init counts from the last of these marks: the uptime when a command starts and
+# when it ends.
+mark() { { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active; } 2>/dev/null; }
+while IFS=' ' read -r token command; do
+    case "$token" in
+        I[0-9]*)
+            mark
+            printf '\nBEGIN %s\n' "$token"
+            /bin/sh -c "$command"
+            result=$?
+            mark
+            printf '\nEND %s %s\n' "$token" "$result"
+            ;;
+    esac
+done

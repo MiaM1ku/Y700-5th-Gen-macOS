@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Mon, 21 Dec 2026 19:45:00 +0800
+Subject: [PATCH] baldur: wipe Android ramoops RS-ECC parity tail and start fresh pstore ring
+
+On Lenovo TB-323FU (SM8850), Android configures ramoops with ecc-size=16,
+which stores a 16-byte Reed-Solomon parity over the 12-byte persistent_ram_buffer
+header (signature, start, size). When XNU updates start and size (<=8 bytes)
+without updating par_header, Android's RS-ECC corrects XNU's start/size right
+back to Android's previous boot values, hiding XNU's console output.
+
+When pstore-console-zone=<full_zone_bytes> (> pstore-console-size) is set:
+- Guard against duplicate console_pstore_init() calls.
+- Map the full zone and poison [bytes..zone_bytes) so stale Android RS-ECC
+  parity (par_buffer and par_header) cannot revert XNU's header or log data.
+- Start a clean ring (start=0, size=0) so the entire usable capacity holds
+  pure macOS logs.
+---
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -663,24 +663,42 @@
+ void
+ console_pstore_init(void)
+ {
++	if (console_pstore != NULL) {
++		return;
++	}
+ 	uint64_t base = 0, bytes = 0x40000;
+ 	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base)) || base == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("pstore-console-size", &bytes, sizeof(bytes));
+-	if ((base & 3) || bytes < 0x10000 || bytes > 0x1000000 || base > UINT64_MAX - bytes) {
++	uint64_t zone_bytes = bytes;
++	(void)PE_parse_boot_argn("pstore-console-zone", &zone_bytes, sizeof(zone_bytes));
++	if (zone_bytes < bytes || zone_bytes > 0x1000000) {
++		zone_bytes = bytes;
++	}
++	if ((base & 3) || bytes < 0x10000 || bytes > 0x1000000 || base > UINT64_MAX - zone_bytes) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+ 	vm_offset_t offset = base & PAGE_MASK;
+-	vm_offset_t va = ml_io_map(base - offset, round_page(bytes + offset));
++	vm_offset_t va = ml_io_map(base - offset, round_page(zone_bytes + offset));
+ 	if (va == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+ 	volatile struct pstore_buffer *buf = (volatile struct pstore_buffer *)(va + offset);
+ 	console_pstore_cap = (uint32_t)bytes - sizeof(*buf);
++	if (zone_bytes > bytes) {
++		volatile uint8_t *ecc = (volatile uint8_t *)(va + offset + bytes);
++		for (uint64_t i = 0; i < zone_bytes - bytes; i++) {
++			ecc[i] = 0x5au;
++		}
++		buf->size = 0;
++		buf->start = 0;
++		buf->signature = PSTORE_SIG;
++		__builtin_arm_dsb(0xf);
++	}
+ 	if (buf->signature != PSTORE_SIG || buf->size > console_pstore_cap || buf->start > buf->size) {
+ 		buf->size = 0;
+ 		buf->start = 0;

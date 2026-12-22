@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Mon, 21 Dec 2026 17:30:00 +0800
+Subject: [PATCH] baldur: pre-allocate initproc fd 0..2 to /dev/null before
+ launchd exec
+
+macOS 27.3 dyld CacheFinder opens DYLD_SHARED_CACHE_DIR before invoking
+_ignite(). When PID 1 enters launchd with fd 0..2 unallocated, open()
+returns fd 0, and _ignite() unconditionally dup2s /dev/null onto fd 0..2
+and closes 0..2 on exit for pid == 1, clobbering CacheFinder.cacheDirFD
+and causing fstatat64(0, "dyld_shared_cache_arm64e") -> EBADF.
+
+Pre-open fd 0..2 to /dev/null before load_init_program_at_path() (matching
+exec_handle_sugid), so CacheFinder gets fd 3 while _ignite() cleanly closes
+fd 0..2.
+---
+ bsd/kern/kern_exec.c | 49 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 99148b8..b1d2e3f 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8729,6 +8729,54 @@ static char init_programs[][64] = {
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
+  */
++#if DEVELOPMENT || DEBUG
++static void
++baldur_init_stdio_fds(proc_t p)
++{
++	vfs_context_t ctx = vfs_context_current();
++	int opened = 0;
++
++	for (int fd_i = 0; fd_i < 3; fd_i++) {
++		proc_fdlock(p);
++		int occupied = (fp_get_noref_locked(p, fd_i) != NULL);
++		proc_fdunlock(p);
++		if (occupied) {
++			continue;
++		}
++		struct fileproc *fp = NULL;
++		int indx = -1;
++		int flag = (fd_i == 0) ? FREAD : FWRITE;
++		if (falloc_exec(p, ctx, &fp, &indx) != 0) {
++			break;
++		}
++		struct nameidata *ndp = kalloc_type(struct nameidata,
++		    Z_WAITOK | Z_ZERO | Z_NOFAIL);
++		NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW, UIO_SYSSPACE,
++		    CAST_USER_ADDR_T("/dev/null"), ctx);
++		if (vn_open(ndp, flag, 0) != 0) {
++			fp_free(p, indx, fp);
++			kfree_type(struct nameidata, ndp);
++			break;
++		}
++		struct fileglob *fg = fp->fp_glob;
++		fg->fg_flag = flag;
++		fg->fg_ops = &vnops;
++		fp_set_data(fp, ndp->ni_vp);
++		vnode_put(ndp->ni_vp);
++
++		proc_fdlock(p);
++		procfdtbl_releasefd(p, indx, NULL);
++		fp_drop(p, indx, fp, 1);
++		proc_fdunlock(p);
++
++		kfree_type(struct nameidata, ndp);
++		opened++;
++	}
++	printf("baldur: pre-opened initproc stdio fds (0..2 -> /dev/null): %d\n",
++	    opened);
++}
++#endif
++
+ void
+ load_init_program(proc_t p)
+ {
+@@ -8766,6 +8814,7 @@ load_init_program(proc_t p)
+ 	boot_progress_stage("temporary watchdog launch policy ready");
+ #endif
+ #endif
++	baldur_init_stdio_fds(p);
+ 	/* Use the opportunity to initialize exec's debug log stream */
+ 	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
+ #endif /* DEVELOPMENT || DEBUG */
+-- 
+2.39.5

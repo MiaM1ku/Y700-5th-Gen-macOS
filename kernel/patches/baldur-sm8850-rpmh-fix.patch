@@ -1,0 +1,93 @@
+From e3d0c88e1629b4deaf64237d2c839c01d7b73d49 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Mon, 21 Dec 2026 13:12:41 +0800
+Subject: [PATCH] baldur (SM8850): fix RPMh addresses, gate rpmh init, and dump
+ platform error regs/bt
+
+---
+ osfmk/arm64/sleh.c        | 21 +++++++++++++++++++--
+ osfmk/arm64/sm8750_pm.c   |  2 +-
+ osfmk/arm64/sm8750_rpmh.h |  4 ++--
+ 3 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e6d92fd..48b04bd 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -553,8 +553,24 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++	arm_saved_state64_t *ss64 = saved_state64(state);
++	printf("BALDUR PLATFORM ERROR: esr=0x%016llx far=0x%016lx pc=0x%016llx lr=0x%016llx\n",
++	    esr, far, ss64->pc, ss64->lr);
++	printf("BALDUR REGS: x0=0x%016llx x1=0x%016llx x2=0x%016llx x3=0x%016llx\n",
++	    ss64->x[0], ss64->x[1], ss64->x[2], ss64->x[3]);
++	printf("BALDUR SP/FP: sp=0x%016llx fp=0x%016llx cpsr=0x%08x ref=0x%016llx\n",
++	    ss64->sp, ss64->fp, ss64->cpsr, (uint64_t)(uintptr_t)&arm64_implementation_specific_error);
++	uint64_t fp = ss64->fp;
++	for (int i = 0; i < 10 && fp >= 0xfffffe0000000000ULL && (fp & 7) == 0; i++) {
++		uint64_t next_fp = *(const uint64_t *)fp;
++		uint64_t ret_lr = *(const uint64_t *)(fp + 8);
++		printf("BALDUR BT[%d]: fp=0x%016llx lr=0x%016llx\n", i, fp, ret_lr);
++		if (next_fp <= fp) {
++			break;
++		}
++		fp = next_fp;
++	}
++	panic_with_thread_kernel_state("Unhandled implementation specific error", state);
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+@@ -625,6 +641,7 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
+ 	} else if (cdp->platform_error_handler != NULL) {
+ 		cdp->platform_error_handler(cdp->cpu_id, far);
+ 	} else {
++		printf("BALDUR PLAT_ERR_SRC=%d\n", (int)source);
+ 		arm64_implementation_specific_error(state, esr, far);
+ 	}
+ }
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 528d2d7..b03d2f6 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -3135,11 +3135,11 @@ sm8750_sleep_format(char *buf, size_t len)
+ static void
+ sm8750_sleep_init(void)
+ {
+-	sm8750_rpmh_ensure_init();
+ 	uint32_t on = 0;
+ 	if (!PE_parse_boot_argn("sm8750-sleep", &on, sizeof(on)) || on != 1) {
+ 		return;
+ 	}
++	sm8750_rpmh_ensure_init();
+ 	if (ml_psci_conduit != SM8750_CONDUIT_SMC) {
+ 		printf("sm8750-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
+ 		return;
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index 02c9f78..d37e2e9 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -66,7 +66,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+ #endif
+ 
+ /* sm8750.dtsi apps_rsc@16500000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+-#define SM8750_RPMH_DRV2_PA          0x16520000ULL
++#define SM8750_RPMH_DRV2_PA          0x18920000ULL
+ #define SM8750_RPMH_DRV2_SIZE        0x10000u
+ #define SM8750_RPMH_TCS_OFFSET       0xD00u /* sm8750.dtsi: qcom,tcs-offset = <0xd00> */
+ #define SM8750_CMD_DB_PA             0x81C60000ULL
+@@ -1512,7 +1512,7 @@ sm8750_rpmh_amc_send_chunk(const struct sm8750_rpmh_io *io, bool stuck[SM8750_RP
+ #define SM8750_DISPCC_NON_GDSC_AHB_OFF   0x4004u /* 0x0af0c004 */
+ #define SM8750_DISPCC_RSCC_AHB_OFF       0x400Cu /* 0x0af0c00c */
+ 
+-#define SM8750_DISP_RSC_PA               0x0AF20000ULL
++#define SM8750_DISP_RSC_PA               0x09545000ULL
+ #define SM8750_DISP_RSC_SIZE             0x1000u
+ #define SM8750_DISP_RSC_TCS_OFFSET       0x520u
+ #define SM8750_DISP_RSC_TCS_STRIDE       0x150u
+-- 
+2.39.5
+

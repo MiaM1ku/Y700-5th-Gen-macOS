@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Binary members are relative to firmware/vendor/baldur/.
+release = "OPD2413_11.C.34_1340_202607031844"
+archive_sha256 = "71bd5d0cf23b2a46e7b134a3a362c3703322aaaaf3a9951938c827d8b3a67bde"
+stock_license = "LicenseRef-OnePlus-C34-Stock"
+stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalone license text was identified for these stock members."
+
+[[file]]
+path = "WCN7860/amss20.bin"
+image = "modem.img"
+member = "/image/peach/amss20.bin"
+size = 6840384
+sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "WCN7860/phy_ucode20.elf"
+image = "modem.img"
+member = "/image/peach/phy_ucode20.elf"
+size = 290816
+sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "WCN7860/aux_ucode20.elf"
+image = "modem.img"
+member = "/image/peach/aux_ucode20.elf"
+size = 61440
+sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "WCN7860/bdwlan.elf"
+image = "odm.img"
+member = "/etc/wifi/peach/bdwlan.elf"
+size = 125264
+sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "WCN7860/regdb.bin"
+image = "odm.img"
+member = "/etc/wifi/peach/regdb.bin"
+size = 24278
+sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+# The touch application firmware is a property of the touch node in every dtbo overlay; BaldurTouch downloads it at start.
+[[file]]
+path = "novatek/nt36536-xn242.bin"
+image = "dtbo.img"
+member = "nt36536@0/firmware-data-0"
+size = 258048
+sha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "WCN7860/qdss_trace_config_v2.cfg"
+image = "modem.img"
+member = "/image/peach/qdss_trace_config_v2.cfg"
+size = 6241
+sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_gmu.bin"
+image = "vendor.img"
+member = "/firmware/gen80000_gmu.bin"
+size = 88896
+sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+license = "LicenseRef-LICENSE.qcom"
+
+[[file]]
+path = "Adreno830/gen80000_sqe.fw"
+image = "vendor.img"
+member = "/firmware/gen80000_sqe.fw"
+size = 111892
+sha256 = "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_aqe.fw"
+image = "vendor.img"
+member = "/firmware/gen80000_aqe.fw"
+size = 25340
+sha256 = "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_zap.mbn"
+image = "vendor.img"
+member = "/firmware/gen80000_zap.mbn"
+size = 12088
+sha256 = "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "Sm8750Video/vpu35_4v.mbn"
+image = "vendor.img"
+member = "/firmware/vpu35_4v.mbn"
+size = 2417352
+sha256 = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
+license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "SecParti.cfg"
+image = "uefi.img"
+member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+size = 4984
+sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+license = "LicenseRef-OnePlus-C34-Stock"

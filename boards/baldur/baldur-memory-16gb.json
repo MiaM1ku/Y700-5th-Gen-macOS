@@ -1,0 +1,451 @@
+{
+  "source": "live-fdt.dtb (TB-323FU 16+512)",
+  "banks": [
+    [
+      2147483648,
+      4294967296
+    ],
+    [
+      36507222016,
+      42949672960
+    ],
+    [
+      42949672960,
+      51539607552
+    ]
+  ],
+  "granted": [
+    [
+      2174091264,
+      2174746624
+    ],
+    [
+      2175139840,
+      2176843776
+    ],
+    [
+      2177843200,
+      2177892352
+    ],
+    [
+      2185723904,
+      2185887744
+    ],
+    [
+      2187329536,
+      2188378112
+    ],
+    [
+      2189426688,
+      2225078272
+    ],
+    [
+      2325217280,
+      2325741568
+    ],
+    [
+      2572795904,
+      2573205504
+    ],
+    [
+      2632450048,
+      2680684544
+    ],
+    [
+      2684223488,
+      2684682240
+    ],
+    [
+      2693857280,
+      2704801792
+    ],
+    [
+      2778726400,
+      3254779904
+    ],
+    [
+      3255566336,
+      3615490048
+    ],
+    [
+      3617325056,
+      3617587200
+    ],
+    [
+      3619684352,
+      3623878656
+    ],
+    [
+      3755606016,
+      4286578688
+    ],
+    [
+      36507222016,
+      37303078912
+    ],
+    [
+      37312528384,
+      37451988992
+    ],
+    [
+      37580963840,
+      51539607552
+    ]
+  ],
+  "reserved": [
+    [
+      2189426688,
+      2222981120
+    ],
+    [
+      4085252096,
+      4152360960
+    ],
+    [
+      4156555264,
+      4281335808
+    ],
+    [
+      36507222016,
+      36607885312
+    ]
+  ],
+  "named_reserved": [
+    {
+      "name": "adsp_mhi_region@82380000",
+      "start": 2184708096,
+      "end": 2184839168,
+      "size": 131072,
+      "flags": "no-map"
+    },
+    {
+      "name": "adspslpi_region@a1400000",
+      "start": 2705326080,
+      "end": 2778726400,
+      "size": 73400320,
+      "flags": "no-map"
+    },
+    {
+      "name": "aop_cmd_db_region@81c60000",
+      "start": 2177236992,
+      "end": 2177368064,
+      "size": 131072,
+      "flags": "no-map"
+    },
+    {
+      "name": "aop_image_region@81c00000",
+      "start": 2176843776,
+      "end": 2177236992,
+      "size": 393216,
+      "flags": "no-map"
+    },
+    {
+      "name": "aop_tme_uefi_merged_region@81c80000",
+      "start": 2177368064,
+      "end": 2177843200,
+      "size": 475136,
+      "flags": "no-map"
+    },
+    {
+      "name": "camera_2_region@99e00000",
+      "start": 2581594112,
+      "end": 2589982720,
+      "size": 8388608,
+      "flags": "no-map"
+    },
+    {
+      "name": "camera_region@99600000",
+      "start": 2573205504,
+      "end": 2581594112,
+      "size": 8388608,
+      "flags": "no-map"
+    },
+    {
+      "name": "cdsp_region@9b500000",
+      "start": 2605711360,
+      "end": 2631925760,
+      "size": 26214400,
+      "flags": "no-map"
+    },
+    {
+      "name": "cpucp_pdp_region@81200000",
+      "start": 2166358016,
+      "end": 2168455168,
+      "size": 2097152,
+      "flags": "no-map"
+    },
+    {
+      "name": "cpucp_scandump_region@82000000",
+      "start": 2181038080,
+      "end": 2184708096,
+      "size": 3670016,
+      "flags": "no-map"
+    },
+    {
+      "name": "cvp_region@9ae00000",
+      "start": 2598371328,
+      "end": 2605711360,
+      "size": 7340032,
+      "flags": "no-map"
+    },
+    {
+      "name": "dcp_dtb_region@a0050000",
+      "start": 2684682240,
+      "end": 2685206528,
+      "size": 524288,
+      "flags": "no-map"
+    },
+    {
+      "name": "dcp_region@a00d0000",
+      "start": 2685206528,
+      "end": 2688352256,
+      "size": 3145728,
+      "flags": "no-map"
+    },
+    {
+      "name": "dsm_partition_1_region@84a00000",
+      "start": 2225078272,
+      "end": 2314207232,
+      "size": 89128960,
+      "flags": "no-map"
+    },
+    {
+      "name": "dsm_partition_2_region@89f00000",
+      "start": 2314207232,
+      "end": 2325217280,
+      "size": 11010048,
+      "flags": "no-map"
+    },
+    {
+      "name": "global_sync_region@d7a00000",
+      "start": 3617587200,
+      "end": 3619684352,
+      "size": 2097152,
+      "flags": "no-map"
+    },
+    {
+      "name": "gpu_microcode_region@9959a000",
+      "start": 2572787712,
+      "end": 2572795904,
+      "size": 8192,
+      "flags": "no-map"
+    },
+    {
+      "name": "gunyah_hyp_region@80000000",
+      "start": 2147483648,
+      "end": 2162163712,
+      "size": 14680064,
+      "flags": "no-map"
+    },
+    {
+      "name": "hypervisor_extended_heap_region@80e00000",
+      "start": 2162163712,
+      "end": 2166358016,
+      "size": 4194304,
+      "flags": "no-map"
+    },
+    {
+      "name": "ipa_fw_region@99580000",
+      "start": 2572681216,
+      "end": 2572746752,
+      "size": 65536,
+      "flags": "no-map"
+    },
+    {
+      "name": "ipa_gsi_region@99590000",
+      "start": 2572746752,
+      "end": 2572787712,
+      "size": 40960,
+      "flags": "no-map"
+    },
+    {
+      "name": "lcp_dare_region",
+      "start": 36507222016,
+      "end": 36607885312,
+      "size": 100663296,
+      "flags": "reusable"
+    },
+    {
+      "name": "llcc_lpi_region@ff800000",
+      "start": 4286578688,
+      "end": 4294967296,
+      "size": 8388608,
+      "flags": "no-map"
+    },
+    {
+      "name": "mpss_region@8aa00000",
+      "start": 2325741568,
+      "end": 2572156928,
+      "size": 246415360,
+      "flags": "no-map"
+    },
+    {
+      "name": "oem_vm_region@f7c00000",
+      "start": 4156555264,
+      "end": 4236247040,
+      "size": 79691776,
+      "flags": "reusable"
+    },
+    {
+      "name": "pdp_ns_shared_region@81f00000",
+      "start": 2179989504,
+      "end": 2181038080,
+      "size": 1048576,
+      "flags": "no-map"
+    },
+    {
+      "name": "pmic_minii_dump_region@823e0000",
+      "start": 2185101312,
+      "end": 2185625600,
+      "size": 524288,
+      "flags": "no-map"
+    },
+    {
+      "name": "pvm_fw_region@824a0000",
+      "start": 2185887744,
+      "end": 2186936320,
+      "size": 1048576,
+      "flags": "no-map"
+    },
+    {
+      "name": "q6_adsp_dtb_region@a1380000",
+      "start": 2704801792,
+      "end": 2705326080,
+      "size": 524288,
+      "flags": "no-map"
+    },
+    {
+      "name": "q6_cdsp_dtb_region@9ce00000",
+      "start": 2631925760,
+      "end": 2632450048,
+      "size": 524288,
+      "flags": "no-map"
+    },
+    {
+      "name": "q6_mpss_dtb_region@99500000",
+      "start": 2572156928,
+      "end": 2572681216,
+      "size": 524288,
+      "flags": "no-map"
+    },
+    {
+      "name": "qdss_apps_region@82800000",
+      "start": 2189426688,
+      "end": 2222981120,
+      "size": 33554432,
+      "flags": "reusable"
+    },
+    {
+      "name": "qup_fw_region@82460000",
+      "start": 2185625600,
+      "end": 2185723904,
+      "size": 98304,
+      "flags": "no-map"
+    },
+    {
+      "name": "ramoops-region@0xc2000000",
+      "start": 3254779904,
+      "end": 3255566336,
+      "size": 786432,
+      "flags": "no-map"
+    },
+    {
+      "name": "smem_region@81d00000",
+      "start": 2177892352,
+      "end": 2179989504,
+      "size": 2097152,
+      "flags": "no-map"
+    },
+    {
+      "name": "soccp_dtb_region@a08d0000",
+      "start": 2693595136,
+      "end": 2693857280,
+      "size": 262144,
+      "flags": "no-map"
+    },
+    {
+      "name": "soccp_region@a03d0000",
+      "start": 2688352256,
+      "end": 2693595136,
+      "size": 5242880,
+      "flags": "no-map"
+    },
+    {
+      "name": "soccp_sdi_region@823a0000",
+      "start": 2184839168,
+      "end": 2185101312,
+      "size": 262144,
+      "flags": "no-map"
+    },
+    {
+      "name": "splash_region",
+      "start": 4236247040,
+      "end": 4281335808,
+      "size": 45088768,
+      "flags": ""
+    },
+    {
+      "name": "spss_region_region@9fd00000",
+      "start": 2681208832,
+      "end": 2684223488,
+      "size": 3014656,
+      "flags": "no-map"
+    },
+    {
+      "name": "spu_secure_shared_memory_region@9fc80000",
+      "start": 2680684544,
+      "end": 2680946688,
+      "size": 262144,
+      "flags": "no-map"
+    },
+    {
+      "name": "spu_secure_shared_memory_region@9fcc0000",
+      "start": 2680946688,
+      "end": 2681208832,
+      "size": 262144,
+      "flags": "no-map"
+    },
+    {
+      "name": "trust_ui_vm_region@f3800000",
+      "start": 4085252096,
+      "end": 4152360960,
+      "size": 67108864,
+      "flags": "reusable"
+    },
+    {
+      "name": "tz_merged_region@d8000000",
+      "start": 3623878656,
+      "end": 3632267264,
+      "size": 8388608,
+      "flags": "no-map"
+    },
+    {
+      "name": "tz_stat_region@82700000",
+      "start": 2188378112,
+      "end": 2189426688,
+      "size": 1048576,
+      "flags": "no-map"
+    },
+    {
+      "name": "video_region@9a600000",
+      "start": 2589982720,
+      "end": 2598371328,
+      "size": 8388608,
+      "flags": "no-map"
+    },
+    {
+      "name": "xbl_dtlog_region@81a00000",
+      "start": 2174746624,
+      "end": 2175139840,
+      "size": 393216,
+      "flags": "no-map"
+    },
+    {
+      "name": "xbl_ramdump_region@d7800000",
+      "start": 3615490048,
+      "end": 3617325056,
+      "size": 1835008,
+      "flags": "no-map"
+    }
+  ]
+}

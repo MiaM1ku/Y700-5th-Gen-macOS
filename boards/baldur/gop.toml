@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeGopDisplay geometry for Lenovo Legion Y700 5th Gen (TB-323FU, baldur).
+# Verified from tb323fu-linux/kernel/dts/kaanapali-lenovo-baldur.dts:
+#   splash_region @ 0xfc800000 (size 0x2b00000), 1904x3040 a8r8g8b8, stride 7616.
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 1904
+framebuffer-height = 3040
+framebuffer-stride = 7616
+panel-width-mm = 119
+panel-height-mm = 190
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000

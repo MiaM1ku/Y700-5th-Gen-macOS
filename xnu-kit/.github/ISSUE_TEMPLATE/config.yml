@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 / Security vulnerability
+    url: https://github.com/yzddmr6/onepluspad-2pro-macos/security/advisories/new
+    about: 私密报告漏洞 / Report a vulnerability privately

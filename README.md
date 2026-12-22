@@ -1,0 +1,125 @@
+# Lenovo Legion Tab Y700 5th Gen (`TB-323FU` / `baldur`) · 原生 macOS 27.3
+
+<div align="center">
+
+**在高通骁龙 8 Elite Gen 5（SM8850 / `kaanapali`）上裸金属运行原生 ARM64e macOS 27.3（`26C5035r` / `Mac17,11`）**
+
+8.8 英寸 · 3040×1904 @ **165Hz** · **Adreno 840v2** · **UFS 4.1 持久化 APFS** · **免解 BL (`efisp`) 无损 Android ↔ macOS 双系统**
+
+[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [AI 安全规范](AGENTS.md)
+
+</div>
+
+---
+
+> **不是远程桌面、VNC 或模拟器。**
+> 本项目直接在高通 **SM8850（骁龙 8 Elite Gen 5 · 8 核 Oryon）+ UFS 4.1** 上原生启动苹果 **macOS 27.3（`26C5035r` / `Mac17,11`）XNU 内核（EL1）**，完整复用本机 165Hz 显示屏、Novatek NT36536 多点直触、AW99706A 硬件背光、ADSP 6 轴 IMU 四向自动旋屏、WCN7860 Wi-Fi 7、PMIC-GLINK 真实电池遥测与 iPadOS 风格 Liquid Glass 悬浮/停靠双形态虚拟键盘（`baldur-osk`），并保留原厂 Android（ZUI / ColorOS）通过 A/B 槽位安全一键回退。
+
+---
+
+## 硬件与功能兼容性矩阵
+
+以下状态均基于 **Lenovo Legion Tab Y700 5th Gen (`TB-323FU`, 16+512GB, 代号 `baldur`, SM8850P)** 真机实测（macOS 27.3 `26C5035r`）：
+
+| 子系统 / 功能 | 硬件芯片 / 总线 | 当前状态 | 实机表现与说明 |
+| --- | --- | :---: | --- |
+| **CPU / SMP 多核** | Qualcomm SM8850 (8 核 Oryon) | ✅ 可用 | 8 核全开；Cinebench 2026 实测 **单核 229 pts / 多核 1055 pts** |
+| **内存 (RAM)** | 16 GiB LPDDR5X | ⚠️ 部分可用 | 当前 XNU 可管理窗口为 **8.0 GiB**（高地址干净 DDR 区域 `0x8c0000000` 起，系统可用约 7.5–8 GiB） |
+| **内置存储 (UFS 4.1)** | Qualcomm UFSHC (`0x1d84000`, SMMU SID `0x60`) | ✅ 可用 | 原生 `NativeUfs` 读写 LUN0 `macos` APFS 持久化系统盘与 `macos_nvram` 诊断分区 |
+| **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **165Hz 原生刷新率**工作正常，支持菜单栏 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
+| **硬件背光控制** | Awinic AW99706A (`I2C12 / GPIO 208-209 @ 0x76`) | ✅ 已接入 | `BaldurBacklight` 原生接入 macOS 控制中心亮度滑块，息屏物理关断背光（`CFGD=0x00`） |
+| **GPU 图形加速** | Adreno 840v2 (`chipid 0x44050a01`) | ⚠️ 部分可用 | `BaldurGpu` + `NativeAdrenoMetal` / Turnip 框架已挂载，桌面流畅 165Hz；复杂 Metal 3D 负载仍在持续完善 |
+| **多点触控屏** | Novatek NT36536 (`SPI19 @ 0x1a80000`) | ✅ 可用 | 原生 10 点直触响应正常，四向旋屏坐标自动对齐；息屏自动屏蔽误触 |
+| **虚拟键盘 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | 类 iPadOS Liquid Glass **悬浮迷你 / 底部全宽停靠**双形态，含 `^C/^D/^L/^R/Home/End` 终端栏、Key Flicks 划键、输入框自动弹出与登录界面显示 |
+| **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
+| **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换、开机自动回连已保存 Wi-Fi（`sm8750-wifi-join`） |
+| **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ⚠️ 修复验证中 | 已完成 FAT12 `bluetooth_a` 固件加载、共享 WCN 电源轨加入及 SPMI v8 8192 APID 映射修复，待实机回归确认配对 |
+| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` eUSB2 + 双口复用 `GPIO30` | ⚠️ 修复验证中 | 已接入 `AppleUSBXHCI`（A2）、关闭 Park Mode、修复 SPMI v8 `eusb2-repeater` 19.2MHz 主机模式及底/侧双 C 口自动轮询，待实机验证键鼠枚举 |
+| **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
+| **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD；**短按电源键**物理息屏/秒亮屏（无锁屏卡死）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
+| **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
+| **扬声器 / 麦克风** | 2 × AW882xx + WCD9395 + ADSP | ❌ 暂不支持 | 尚未完成 SM8850 音频拓扑与功放驱动适配（可通过 USB/蓝牙音频过渡） |
+| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ❌ 暂不支持 | 待移植 SM8850 Iris VPU 4.0 固件加载与解码器 |
+| **摄像头 / 闪光灯** | CAMSS (S5KJN5 / GC08A8) | ❌ 暂不支持 | 未适配 |
+| **microSD 读卡器** | SDHCI | ❌ 暂不支持 | macOS 侧暂无 SDHCI 驱动（建议用于 Android/共享备份） |
+| **深度休眠 (S2idle)** | PSCI / RPMh | ❌ 暂不支持 | 当前短按电源键采用硬件背光关断 + 触控屏蔽（瞬时唤醒、不断网、不触发锁屏卡死） |
+
+---
+
+## 快速上手：刷机与日常更新
+
+> **安全红线**：本机型在锁 BL 状态下使用 [LTBox](https://github.com/miner7222/LTBox) 管理的 `efisp` 引导。**严禁修改 `recovery`、`dtbo`、`vbmeta`、`vendor_boot`、`super`**，也不要手动刷写非本机型的 `efisp`。详见 [docs/EFISP-LOCKED-BL.md](docs/EFISP-LOCKED-BL.md) 与 [docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)。
+
+### 1. 首次装机（0 → 1）
+
+详见完整图文步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)，核心步骤：
+
+1. **9008 全量备份**：备份除 `userdata` 外的全部关键分区（尤其是 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`）。
+2. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，禁用系统 OTA。
+3. **划分 UFS LUN0 分区**：保持 `userdata` 之前的 15 个原厂分区一字节不动，切分出 `macos_esp` (1 GiB)、`macos_nvram` (4–8 MiB)、`macos` (≥ 64 GiB APFS)。
+4. **写入 `boot_b`（SM8850 UEFI）与 `macos` 系统盘**，再刷入最新版 `baldur-macos-esp.img.gz`。
+
+### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）
+
+在已 Root 的 Android 系统中连接 USB（无需进 9008，无需解锁 BL）：
+
+```bat
+adb push baldur-macos-esp.img.gz /data/local/tmp/ && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+```
+
+- 设备会自动重启进入 **槽位 B → UniXNU → macOS 27.3**；
+- 在 macOS 中菜单栏点击 **「重启到安卓」** 或长按电源键重启，即可因 `tries=1` 消耗完毕而**自动无损回退至槽位 A（Android）**。
+
+### 3. 提取 macOS 诊断日志（回退 Android 后执行）
+
+```bat
+adb shell "su -c 'dd if=/dev/block/by-name/macos_nvram of=/data/local/tmp/macos_nvram.img bs=1M && chmod 644 /data/local/tmp/macos_nvram.img'" && adb pull /data/local/tmp/macos_nvram.img macos_nvram.img
+```
+
+---
+
+## 从源码编译
+
+完整环境搭建、Apple 输入文件准备与逐组件构建流程请见 **[docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md)**。核心构建命令一览：
+
+```bash
+# 1. 编译 SM8850 XNU 内核集合 + 原生驱动 + Wi-Fi / 旋屏用户态守护进程
+./xnu-kit/tools/build collection --persistent-data --output build/xnu-sm8850 --inputs ../inputs
+./xnu-kit/tools/build wifi       --persistent-data --output build/xnu-sm8850 --inputs ../inputs
+./xnu-kit/tools/build rotate     --persistent-data --output build/xnu-sm8850 --inputs ../inputs
+
+# 2. 编译虚拟键盘 baldur-osk 与 TrustCache，生成 Project APFS 叠加镜像与 1 GiB ESP
+python3 tools/check-board-contract.py
+python3 tools/build-baldur-project.py
+python3 tools/pack-baldur-esp.py
+gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
+```
+
+---
+
+## 仓库目录结构
+
+```text
+.
+├── .github/workflows/        # CI 校验与自动 Release 发布流水线
+├── boards/baldur/            # TB-323FU (baldur) 板级契约、ADT DTS、16GB 内存表、GOP 配置
+├── firmware/baldur/          # SM8850 Mu-Silicium UEFI (baldurPkg) 与内存映射校验器
+├── xnu-kit/                  # XNU 12377.121.6 补丁集、SM8850/Baldur 全部内核驱动与用户态服务
+│   ├── drivers/board/baldur/ # BaldurBacklight (AW99706A)、BaldurButtons、BaldurTouch (NT36536)
+│   ├── drivers/soc/          # BaldurGpu (Adreno 840)、Sm8750Wifi/BT/UsbHost/Sensors/Power/Ufs
+│   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列
+│   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
+├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本
+├── docs/                     # 刷机、双系统、免解 BL、源码编译文档
+├── PORTING_STATUS.md         # 逐子系统技术架构与移植状态
+├── CHANGELOG.md              # 版本变更记录
+└── AGENTS.md                 # AI 助手操作红线规范
+```
+
+---
+
+## 致谢与许可证
+
+- 感谢上游开源社区项目：[onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)、[tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)、[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release)、[UniXNU](https://github.com/lenzhang/UniXNU-xiaomipad8pro) 以及 [LTBox](https://github.com/miner7222/LTBox)。
+- 本仓库代码遵循 **BSD-2-Clause-Patent** 等对应开源许可证（详见 `xnu-kit/LICENSES/` 与 `xnu-kit/NOTICE`）。本仓库**不包含任何苹果专有 macOS 系统镜像、SDK 或厂商闭源固件二进制**，用户须自行合法获取并从本机提取。
+- **免责声明**：刷机与双系统分区存在数据丢失或变砖风险，操作前请务必完成 9008 全量备份并严格遵循红线规范，一切风险由操作者自行承担。

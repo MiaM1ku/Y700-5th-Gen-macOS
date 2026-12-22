@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#define GCC_BASE                      0x00100000ULL
+#define UFS_HC_BASE                   0x01d84000ULL
+#define UFS_HC_SIZE                   0x3000ULL
+#define GCC_UFS_PHY_GDSCR             0x77004
+#define GCC_UFS_MEM_PHY_GDSCR         0x9e000
+#define GCC_UFS_PHY_AXI_ENABLE        0x77018
+#define GCC_UFS_PHY_AHB_ENABLE        0x77028
+#define GCC_UFS_PHY_TX_SYMBOL0_ENABLE 0x7702c
+#define GCC_UFS_PHY_RX_SYMBOL0_ENABLE 0x77030
+#define GCC_UFS_PHY_UNIPRO_CORE_ENABLE 0x7706c
+#define GCC_UFS_PHY_ICE_CORE_ENABLE   0x7707c
+#define GCC_UFS_PHY_PHY_AUX_ENABLE    0x770bc
+#define GCC_UFS_PHY_RX_SYMBOL1_ENABLE 0x770d8
+#define GCC_AGGRE_UFS_PHY_AXI_ENABLE  0x770f0
+#define GCC_UFS_BRANCH_ENABLE_BIT     0x1U
+#define UFS_SMMU_BASE 0x15000000ULL
+#define UFS_SMMU_SIZE 0x100000U

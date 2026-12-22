@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build the bounded RAM installer from the released Linux kernel and pinned Ubuntu binaries, sealed to fill boot_a."""
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tomllib
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def newc(root, target):
+    """Serialize a reproducible initramfs without host-root device nodes."""
+    with target.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0, filename='') as archive:
+        def record(name, mode, data, ino):
+            nb = name.encode() + b'\0'
+            fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0]
+            header = b'070701' + b''.join(f'{n:08x}'.encode() for n in fields)
+            archive.write(header + nb + bytes(-(len(header) + len(nb)) % 4))
+            archive.write(data + bytes(-len(data) % 4))
+        for ino, path in enumerate(sorted(root.rglob('*')), 1):
+            mode = path.lstat().st_mode
+            data = os.readlink(path).encode() if path.is_symlink() else (path.read_bytes() if path.is_file() else b'')
+            record(str(path.relative_to(root)), mode, data, ino)
+        record('TRAILER!!!', 0, b'', 0)
+
+
+def runnable(root):
+    """Refuse an image whose programs the kernel could not start: every file in
+    bin/ executable, its loader present and executable, its libraries present."""
+    libs = root / 'lib/aarch64-linux-gnu'
+    for path in sorted((root / 'bin').iterdir()):
+        target = path.resolve()
+        if not target.stat().st_mode & 0o111:
+            raise ValueError(f'{path.name} is not executable')
+        if target.read_bytes()[:4] != b'\x7fELF':
+            continue
+        report = subprocess.run(['llvm-readelf', '-ldW', target], check=True,
+                                capture_output=True, text=True).stdout
+        for interp in re.findall(r'program interpreter: (\S+)\]', report):
+            loader = root / interp.lstrip('/')
+            if not loader.exists() or not loader.resolve().stat().st_mode & 0o111:
+                raise ValueError(f'{path.name}: loader {interp} missing or not executable')
+        for needed in re.findall(r'\(NEEDED\)\s+Shared library: \[([^]]+)\]', report):
+            if not (libs / needed).exists():
+                raise ValueError(f'{path.name}: library {needed} missing')
+
+
+def extract_sysroot(work):
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
+    for deb in lock['deb']:
+        extract(work / 'inputs' / deb['filename'], work / 'sysroot')
+
+
+def native(work):
+    sysroot = work / 'sysroot'
+    root = work / 'root'
+    for directory in ('bin', 'lib/aarch64-linux-gnu', 'proc', 'sys', 'dev', 'run', 'etc', 'usr/share/doc'):
+        (root / directory).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
+    shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
+    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar readlink'.split()
+    for name in applets:
+        (root / 'bin' / name).symlink_to('busybox')
+    libraries = ('ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1',
+                 'libstdc++.so.6', 'libuuid.so.1', 'libpopt.so.0')
+    for name in libraries:
+        source = next(sysroot.rglob(name)).resolve()
+        target = root / 'lib/aarch64-linux-gnu' / name
+        shutil.copyfile(source, target)
+        # The kernel execs the loader itself, so it needs execute permission.
+        target.chmod(0o755 if name.startswith('ld-linux') else 0o644)
+    (root / 'lib/ld-linux-aarch64.so.1').symlink_to('aarch64-linux-gnu/ld-linux-aarch64.so.1')
+    # Retain distribution copyright/license notices in the resulting RAM image.
+    for notice in sysroot.glob('usr/share/doc/*/copyright'):
+        destination = root / 'usr/share/doc' / notice.parent.name
+        destination.mkdir(exist_ok=True)
+        shutil.copyfile(notice, destination / 'copyright')
+    for source, target in [('init', 'init'), ('server', 'bin/installer-server'), ('device', 'bin/installer-device')]:
+        shutil.copy2(REPO / 'boot/installer' / source, root / target)
+    # The SoC identity for the sensor pack (/sys/devices/soc0 and debugfs qcom_socinfo) comes from the
+    # released kernel's socinfo module, which its RAM image does not load.
+    (root / 'lib/modules').mkdir()
+    shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
+    board = REPO / 'boards/baldur/board.toml'
+    config = tomllib.loads(board.read_text())['installer']
+    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+    stage0 = hook['load_board_config'](board)
+    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
+                    '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
+                   check=True)
+    sdam_of_suffix = stage0['sdam_of_suffix']
+    sdam_header_offset = stage0['sdam_header_offset']
+    sdam_header_b64 = base64.b64encode(bytes([stage0['sdam_header_value']])).decode('ascii')
+    sdam_offset = stage0['sdam_offset']
+    options = json.loads((work / 'options.json').read_text())
+    seconds = options['session_seconds']
+    (root / 'etc/installer-board').write_text(
+        f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
+        f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
+        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\nSESSION_SECONDS={seconds}\n')
+    runnable(root)
+    newc(root, work / 'initramfs.cpio.gz')
+    (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
+    cmdline = b'rdinit=/init baldur.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
+    # Disable deep idle in this short maintenance boot so the hypervisor does
+    # not freeze the watchdog while the entire guest is idle.
+    payload = hook['write_v2_boot']((work / 'Image').read_bytes(), (work / 'initramfs.cpio.gz').read_bytes(),
+                                    (work / 'linux.dtb').read_bytes(), cmdline, options['version'], options['addresses'])
+    # Seal to the full boot partition: the installer parks this image in boot_a, and the bootloader refuses
+    # `fastboot boot` unless boot_a carries a valid AVB footer.
+    sealed = work / 'installer.img'
+    hook['seal_boot_image'](payload, options['boot_bytes'], None, REPO / 'tools/build-support/avbtool.py', sealed)
+    output = dict(kernel_sha256=hashlib.sha256((work / 'Image').read_bytes()).hexdigest(), image_bytes=sealed.stat().st_size,
+                  payload_bytes=len(payload), payload_sha256=hashlib.sha256(payload).hexdigest(),
+                  initramfs_bytes=(work / 'initramfs.cpio.gz').stat().st_size, session_seconds=seconds,
+                  cmdline=cmdline.decode())
+    (work / 'build.json').write_text(json.dumps(output, indent=2) + '\n')
+    print(json.dumps(output, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--inputs', type=Path, required=True)
+    p.add_argument('--output', type=Path, required=True, help='New build directory')
+    p.add_argument('--session-seconds', type=int, default=900,
+                   help='return to fastboot after this long without a host command, or with one still running')
+    args = p.parse_args()
+    if args.session_seconds <= 0:
+        p.error('RAM installer needs a finite positive recovery deadline')
+    work = args.output.resolve()
+    work.mkdir(parents=True)
+    (work / 'inputs').mkdir()
+    build = runpy.run_path(str(REPO / 'tools/build'))
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    for pin in lock['deb']:
+        build['stage_file'](pin, args.inputs.resolve(), work / 'inputs' / pin['filename'])
+    linux = build['linux_release'](args.inputs.resolve(), work / 'inputs')
+    (work / 'Image').write_bytes(linux['kernel'])
+    (work / 'linux.dtb').write_bytes(linux['dtb'])
+    (work / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
+                                                       addresses=linux['addresses'],
+                                                       boot_bytes=build['boot_board']()['boot_bytes'])))
+    image = build['container_image'](args.inputs.resolve(), work)
+    cpus = build['build_jobs'](max(1, min(int(os.environ.get('BALDUR_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+    # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
+    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+              'build = runpy.run_path("/project/tools/installer-build"); ')
+    if sys.platform == 'darwin':
+        extract_sysroot(work)
+    else:
+        script += 'build["extract_sysroot"](work); '
+    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
+                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
+                    '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
+                    script + 'build["native"](work)'],
+                   check=True)
+    print(work / 'installer.img')
+
+
+if __name__ == '__main__':
+    main()

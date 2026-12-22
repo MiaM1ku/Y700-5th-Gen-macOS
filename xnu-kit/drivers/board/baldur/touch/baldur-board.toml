@@ -1,0 +1,7 @@
+# Baldur (Lenovo Legion Tab Y700 5th Gen / TB-323FU) panel & TLMM contract for BaldurTouch
+[display.panel]
+size_mm = [119, 190]
+active = [1904, 3040]
+
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1], [119, 2], [144, 4]]

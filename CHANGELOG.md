@@ -1,0 +1,26 @@
+# 更新日志 (Changelog)
+
+## v0.2.0 (2026-12-23)
+
+### 重大重构与品牌统一
+- **全仓代号统一**：将全部项目源码、驱动类名、Bundle ID、LaunchDaemon/Agent、Boot-args、XNU 补丁与构建脚本中的 `erhai` 统一重构为 Y700 5代本机代号 **`baldur`**（`TB-323FU`），建立自包含单仓架构（集成 `xnu-kit/`）。
+- **文档与自动化发布**：全面重构 `README.md`、`PORTING_STATUS.md`、`docs/FLASHING_AND_DUALBOOT.md`、`docs/BUILD_FROM_SOURCE.md`、`AGENTS.md`，新增 GitHub Actions CI 与自动 Release 发布工作流。
+
+### 硬件驱动与用户体验修复
+- **Wi-Fi 开机自动回连 (`sm8750-wifi-join`)**：修复系统钥匙串密码检索失败（`has_pw=0 / err=-3900`），改为原生 `CWKeychainFindWiFiPassword` + `SecKeychainFindGenericPassword(service="AirPort")` + `-s AirPort` 回退并提升扫描重试次数。
+- **零卡顿平滑旋屏与低 CPU 占用 (`sm8750-rotated` + `baldur-osk`)**：
+  - 移除 `baldur-osk` 中导致 96% CPU 占用与半屏卡顿的全屏 `NSVisualEffectView` 高斯模糊遮罩；
+  - 在 `sm8750-rotated` 中引入 WindowServer 原生硬件 `CGDisplayFade` 过渡，并在黑场期间原子完成方向切换与用户 HiDPI 缩放模式应用，彻底消除半屏闪烁；
+  - 将 `baldur-osk` 的 `AXUIElement` 焦点检测迁移至后台串行队列并设置 150ms 超时，CPU 占用降至 < 0.5%。
+- **Awinic AW99706A 硬件背光与电源键短按物理息屏 (`BaldurBacklight` + `BaldurButtons` + `BaldurTouch`)**：
+  - 新增 AW99706A（TLMM GPIO 208/209 @ `0x76`）软件 I2C 背光驱动，原生支持控制中心亮度滑块；
+  - 短按电源键直接物理关断/开启 AW99706A 背光并静音/恢复触控，不再误触发 macOS 锁屏；长按 (≥ 1.2s) 保留 macOS 原生关机/重启弹窗；LoginWindow 界面默认显示虚拟键盘。
+- **SPMI v8 8192 APID 映射修复（蓝牙 + USB OTG）**：
+  - 修复 `Sm8750Bluetooth`（`BT_EN` `0x98c`）与 `Sm8750UsbHost`（`pmih0108` eUSB2 Repeater `0x7fd`）中误拒 `bus0Cnt == 2048` 的阈值错误（升级至 `PMIC_ARB_MAX_PERIPHS_V8 = 8192` 并优先选择 EE 0 APID）；
+  - 将 USB-C 双口（底口/侧口 `GPIO30`）空载轮询周期由 3s 调整为 6s，提升外设枚举稳定性。
+- **电池电流符号修正 (`BaldurPower` / `PowerSource`)**：恢复放电电流负值符号，使 macOS 正常显示放电电流与剩余可用时间估算。
+
+## v0.1.0 (2026-12-22)
+
+- 首次在 Lenovo Legion Tab Y700 5th Gen (`TB-323FU` / `baldur` / SM8850) 真机裸金属点亮原生 macOS 27.3 (`26C5035r`) 桌面。
+- 实现 165Hz 显示 + 全局 HiDPI 缩放、NT36536 多点直触、WCN7860 Wi-Fi、ADSP 6 轴 IMU 四向自动旋屏、PMIC-GLINK 电池遥测、Liquid Glass 虚拟键盘 `baldur-osk`、锁 BL (`efisp`) 双槽无损切换与 `macos_nvram` 诊断回传。

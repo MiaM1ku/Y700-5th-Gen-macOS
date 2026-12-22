@@ -1,0 +1,39 @@
+LicenseRef-OnePlus-C34-Stock
+
+This identifier marks files taken unchanged from the OnePlus Pad 2 Pro
+(OPD2413) stock software update OPD2413_11.C.34_1340_202607031844. It
+records where the files come from. It is not a licence and grants no rights.
+
+Source
+  pins/stock-license-status.lock.toml records the update package's SHA-256
+  (archive_sha256). The marked files are members of these partition images
+  in that package:
+    modem.img       ADSP firmware and its device tree (/image) and
+                    WCN7860 Wi-Fi firmware (/image/peach)
+    odm.img         WCN7860 board data and regulatory database
+                    (/etc/wifi/peach) and the AW88261 amplifier
+                    configuration (/firmware/aw88261_acf.bin)
+    vendor.img      Adreno 830 GPU firmware and Iris VPU video firmware
+                    (/firmware)
+    uefi.img        SecParti.cfg (FV/A1E235DE-E825-4591-9623-C43175811826)
+    my_product.img  panel brightness configuration (/vendor/etc)
+  pins/stock-license-status.lock.toml lists every marked file with its image,
+  member path and SHA-256.
+
+Rights
+  The files remain the property of their rights holders, including OnePlus,
+  Qualcomm and their licensors, and their original terms apply. No separate
+  licence permitting their redistribution was found. Knowing the source and
+  the hashes of a file does not establish permission to redistribute it.
+
+Why the files are included
+  The files are identical for every OnePlus Pad 2 Pro. They are provided
+  with this project as model-wide inputs, so that each user does not have
+  to download the full update package and extract them. Per-device
+  calibration, identity data and credentials are not included.
+
+Removal
+  A rights holder who objects to the distribution of these files can ask
+  for their removal by opening an issue in this repository. The files will
+  be removed. They remain available as members of the update package named
+  above.
