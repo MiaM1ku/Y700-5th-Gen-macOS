@@ -777,6 +777,39 @@ static int open_port(void)
 }
 
 // Open associations (security == 0 in Sm8750WifiNet.h) have no WPA2 four-way handshake.
+static void save_last_joined(const struct profile *prof)
+{
+  if (!prof || prof->ssid_len < 1 || prof->ssid_len > 32) return;
+  for (size_t i = 0; i < prof->ssid_len; ++i)
+    if (prof->ssid[i] == '\n' || prof->ssid[i] == '\r' || prof->ssid[i] == '\0') return;
+  const char *sec = prof->security == 2 ? "wpa3-sae" : prof->security == 1 ? "wpa2-psk" : "open";
+  const char *dir = "/private/var/db/sm8750-wifi";
+  const char *tmp = "/private/var/db/sm8750-wifi/.last-joined.tmp";
+  const char *dst = "/private/var/db/sm8750-wifi/last-joined";
+  (void)mkdir(dir, 0700);
+  (void)chmod(dir, 0700);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  (void)fchmod(fd, 0600);
+  char buf[256];
+  int len = 0;
+  if (prof->security == 0 || prof->psk_len == 0) {
+    len = snprintf(buf, sizeof buf, "ssid=%.*s\nsecurity=%s\n", (int)prof->ssid_len, (const char *)prof->ssid, sec);
+  } else {
+    len = snprintf(buf, sizeof buf, "ssid=%.*s\nsecurity=%s\npsk=%.*s\n",
+                   (int)prof->ssid_len, (const char *)prof->ssid, sec, (int)prof->psk_len, prof->psk);
+  }
+  bool ok = len > 0 && (size_t)len < sizeof buf && write(fd, buf, (size_t)len) == (ssize_t)len;
+  wipe(buf, sizeof buf);
+  if (ok) (void)fsync(fd);
+  close(fd);
+  if (ok && rename(tmp, dst) == 0) {
+    say("saved verified join profile for auto-reconnect (ssid %zu B, %s)", prof->ssid_len, sec);
+  } else {
+    unlink(tmp);
+  }
+}
+
 static bool link_arms_handshake(uint32_t state, uint8_t security)
 {
   return state == SM8750_WIFI_8021X_STATE_ASSOCIATED && security != 0;
@@ -901,6 +934,9 @@ static int run(const char *profile_path, bool once)
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
         associated_at = 0;
         say("the port is open (generation %u)", l.generation);
+        if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.ssid_len > 0) {
+          save_last_joined(&menu_profile);
+        }
       } else if (l.state == SM8750_WIFI_8021X_STATE_IDLE) {
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
         wipe(h.ptk, sizeof h.ptk);

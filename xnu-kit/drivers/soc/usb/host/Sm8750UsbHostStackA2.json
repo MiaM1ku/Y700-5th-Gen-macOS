@@ -33,7 +33,9 @@
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 0,
       "IOProbeScore": 100000,
-      "HIDDefaultBehavior": ""
+      "HIDDefaultBehavior": "",
+      "Built-In": true,
+      "HIDRMDeviceState": "Allowed"
     },
     "USB HID interface, boot subclass (fallback)": {
       "CFBundleIdentifier": "com.apple.driver.usb.IOUSBHostHIDDevice",
@@ -42,7 +44,9 @@
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 1,
       "IOProbeScore": 100000,
-      "HIDDefaultBehavior": ""
+      "HIDDefaultBehavior": "",
+      "Built-In": true,
+      "HIDRMDeviceState": "Allowed"
     },
     "USB HID boot keyboard (kernel override)": {
       "CFBundleIdentifier": "com.apple.driver.usb.IOUSBHostHIDDevice",
@@ -52,7 +56,9 @@
       "bInterfaceSubClass": 1,
       "bInterfaceProtocol": 1,
       "IOProbeScore": 100000,
-      "HIDDefaultBehavior": ""
+      "HIDDefaultBehavior": "",
+      "Built-In": true,
+      "HIDRMDeviceState": "Allowed"
     },
     "USB HID boot mouse (kernel override)": {
       "CFBundleIdentifier": "com.apple.driver.usb.IOUSBHostHIDDevice",
@@ -62,7 +68,9 @@
       "bInterfaceSubClass": 1,
       "bInterfaceProtocol": 2,
       "IOProbeScore": 100000,
-      "HIDDefaultBehavior": ""
+      "HIDDefaultBehavior": "",
+      "Built-In": true,
+      "HIDRMDeviceState": "Allowed"
     },
     "USB keyboard, mouse and consumer events (fallback)": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",

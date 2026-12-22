@@ -688,16 +688,18 @@ void baldurSetupEusb2Repeater()
                        [](unsigned us) { IODelay(us); }, reg, &val, 1) == sm8750spmi::Result::ok;
           };
           bool ok = true;
-          if ((en0 & sm8750hw::kRptEnable) == 0u) ok = ok && v8Wr(sm8750hw::kRepeaterEnable, sm8750hw::kRptEnable);
-          ok = ok && v8Wr(0x54u, 0x02u);  // baldur-live-fdt.dts: qcom,param-override-seq = <0x02 0x54>
-          ok = ok && v8Wr(sm8750hw::kRptForceEn5, sm8750hw::kRptClk19p2);
-          ok = ok && v8Wr(sm8750hw::kRptForceVal5, sm8750hw::kRptClk19p2);
-          IODelay(500);
+          // On baldur (SM8850), UEFI leaves pmih010x@0x7fd enabled (st=80 en=80 fe5=00 fv5=00) and hubs
+          // attach at 480 Mbps cleanly; forcing PM8550B 19.2 MHz override regs (0xe8/0xed=0x40) broke
+          // USB2 link detection on v0.2.1. Only turn EN_CTL1 on if found disabled.
+          if ((en0 & sm8750hw::kRptEnable) == 0u) {
+            ok = v8Wr(sm8750hw::kRepeaterEnable, sm8750hw::kRptEnable);
+            IODelay(500);
+          }
           (void)v8Rd(oVa, sm8750hw::kRepeaterStatus, &st1, 1);
           (void)v8Rd(oVa, sm8750hw::kRepeaterEnable, &en1, 1);
           (void)v8Rd(oVa, sm8750hw::kRptForceEn5, &fe1, 1);
           (void)v8Rd(oVa, sm8750hw::kRptForceVal5, &fv1, 1);
-          spmiState = ok ? "host-ok" : "write-err";
+          spmiState = ok ? ((en0 & sm8750hw::kRptEnable) ? "kept-on" : "enabled") : "write-err";
         } else {
           spmiState = "chnl-verify-fail";
         }
@@ -1715,10 +1717,11 @@ void appleTick(const Xhci &x, AppleWatch &w)
   const AppleState s = appleState(x);
   if (gArgs.baldur) {
     // Auto-route between bottom (gpio30=0) and side (gpio30=1) USB-C ports when neither root port sees a connection.
+    // Give hubs 15 seconds on each port to power up and complete link training before trying the other port.
     const bool anyConnected = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
     if (anyConnected) {
       gBaldurEmptyTicks = 0;
-    } else if (++gBaldurEmptyTicks >= 6u) {
+    } else if (++gBaldurEmptyTicks >= 15u) {
       gBaldurEmptyTicks = 0;
       baldurSetUsbPort(gBaldurUsbPort ^ 1u);
     }

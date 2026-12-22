@@ -31,8 +31,8 @@
 | **虚拟键盘 & 控制中心** | 虚拟 HID `0x1af4:0x4b42` + macOS Liquid Glass 悬浮/停靠面板 | `tools/baldur-osk` | ✅ 正常 |
 | **传感器 & 自动旋屏** | ADSP FastRPC (`lsm6dsv` 6 轴 IMU + `stk3acx` 光感)，四向旋屏 + `CGDisplayFade` | `Sm8750Sensors` + `sm8750-rotated` | ✅ 正常 |
 | **Wi-Fi** | WCN7860（PCIe0，WLAN_EN GPIO16，PERST GPIO102，共享 PMU 供电轨） | `Sm8750Wifi` + `Sm8750AirLink` + `sm8750-wifi-join` | ✅ 正常 |
-| **蓝牙** | WCN7860（QUP3 SE5 UART18 `0x1994000`，BT_EN SPMI1 `0x98c`，FAT12 `bluetooth_a`） | `Sm8750Bluetooth` | ⚠️ 待回归验证 |
-| **USB-C OTG (双口)** | DWC3 `0xa600000`（SMMU 恒等映射 + Park Mode 关闭）+ `pmih0108` eUSB2 Repeater (`0x7fd`) + 端口切换 `GPIO30` | `Sm8750UsbHost` + `Sm8750XhciHost` | ⚠️ 待回归验证 |
+| **蓝牙** | WCN7860（QUP3 SE5 UART18 `0x1994000`，BT_EN SPMI1 `0x98c`，FAT12 `bluetooth_a`） | `Sm8750Bluetooth` | ⚠️ 固件已上线 (`step 412`)，待测配对 |
+| **USB-C OTG (双口)** | DWC3 `0xa600000`（SMMU 恒等映射 + Park Mode 关闭 + HIDRM 放行）+ `pmih0108` / `PTN3222` + 端口切换 `GPIO30` | `Sm8750UsbHost` + `Sm8750XhciHost` | ⚠️ 修复验证中 |
 | **电池与电源** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) + `AppleSmartBattery` | `BaldurAdsp` + `BaldurPower` | ✅ 正常 |
 | **实体按键** | PMK8850 PON (`PPID 0x013`, Power / Vol-) + TLMM GPIO101 (Vol+) | `BaldurButtons` | ✅ 正常 |
 | **音频** | 2 × AW882xx (`i2c4 0x34/0x37`) + WCD9395 + ADSP | 尚未移植 | ❌ 暂不支持 |

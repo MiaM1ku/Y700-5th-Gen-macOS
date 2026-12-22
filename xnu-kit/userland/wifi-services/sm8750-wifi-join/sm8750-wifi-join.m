@@ -585,6 +585,49 @@ static NSString *keychain_wifi_password(NSString *ssid)
   }
 }
 
+static const char last_joined_path[] = "/private/var/db/sm8750-wifi/last-joined";
+
+static BOOL load_last_joined_profile(struct sm8750_wifi_profile *out)
+{
+  memset(out, 0, sizeof *out);
+  const int fd = safe_open(last_joined_path);
+  if (fd < 0) return NO;
+  char text[4097];
+  const ssize_t got = pread(fd, text, sizeof text, 0);
+  close(fd);
+  if (got <= 0 || got == sizeof text) {
+    wipe(text, sizeof text);
+    return NO;
+  }
+  const char *problem = sm8750_wifi_profile_parse((const uint8_t *)text, (uint32_t)got, out);
+  wipe(text, sizeof text);
+  if (problem) {
+    sm8750_wifi_profile_wipe(out);
+    return NO;
+  }
+  return YES;
+}
+
+static void nudge_airportd_power(NSString *bsd)
+{
+  if (!bsd.length) return;
+  @try {
+    for (NSString *state in @[@"off", @"on"]) {
+      NSTask *task = [[NSTask alloc] init];
+      task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/networksetup"];
+      task.arguments = @[@"-setairportpower", bsd, state];
+      task.standardOutput = [NSPipe pipe];
+      task.standardError = [NSPipe pipe];
+      NSError *err = nil;
+      if ([task launchAndReturnError:&err]) [task waitUntilExit];
+      if ([state isEqualToString:@"off"]) sleep(1);
+    }
+    timeline("saved-wake nudged airportd power off/on");
+  } @catch (NSException *ex) {
+    (void)ex;
+  }
+}
+
 static int wake_saved_networks(const char *receipt_path)
 {
   char boot[64];
@@ -598,6 +641,10 @@ static int wake_saved_networks(const char *receipt_path)
     if (!bsd) return finish(0, "saved-wake-no-if");
     CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsd];
     if (!iface) return finish(0, "saved-wake-no-cw");
+    struct sm8750_wifi_profile cached = {};
+    const BOOL haveCached = load_last_joined_profile(&cached);
+    timeline("saved-wake last-joined=%d", haveCached);
+    BOOL powerNudged = NO;
     for (int attempt = 1; attempt <= 10; ++attempt) {
       if (!iface.powerOn) {
         timeline("saved-wake attempt=%d powered-off", attempt);
@@ -606,6 +653,7 @@ static int wake_saved_networks(const char *receipt_path)
       }
       if (native_join_seen(iface)) {
         timeline("saved-wake attempt=%d already-joined", attempt);
+        sm8750_wifi_profile_wipe(&cached);
         return finish(0, "saved-wake-joined");
       }
       NSError *scanErr = nil;
@@ -614,7 +662,27 @@ static int wake_saved_networks(const char *receipt_path)
       sleep(nets.count ? 2 : 3);
       if (native_join_seen(iface)) {
         timeline("saved-wake attempt=%d auto-joined-after-scan", attempt);
+        sm8750_wifi_profile_wipe(&cached);
         return finish(0, "saved-wake-auto-joined");
+      }
+      if (haveCached && nets.count) {
+        NSData *cachedSsid = [NSData dataWithBytes:cached.ssid length:cached.ssid_len];
+        CWNetwork *bestCached = nil;
+        for (CWNetwork *net in nets) {
+          if (net.ssidData && [net.ssidData isEqualToData:cachedSsid]) {
+            if (!bestCached || net.rssiValue > bestCached.rssiValue) bestCached = net;
+          }
+        }
+        if (bestCached) {
+          NSString *pw = cached.psk_len ? [[NSString alloc] initWithBytes:cached.psk length:cached.psk_len encoding:NSUTF8StringEncoding] : nil;
+          NSError *assocErr = nil;
+          BOOL ok = [iface associateToNetwork:bestCached password:pw error:&assocErr];
+          timeline("saved-wake attempt=%d cached-associate ok=%d has_pw=%d err=%ld", attempt, ok, pw.length > 0, (long)assocErr.code);
+          if (ok) {
+            sm8750_wifi_profile_wipe(&cached);
+            return finish(0, "saved-wake-cached-associated");
+          }
+        }
       }
       NSOrderedSet<CWNetworkProfile *> *profiles = iface.configuration.networkProfiles;
       timeline("saved-wake attempt=%d profiles=%lu", attempt, (unsigned long)profiles.count);
@@ -636,14 +704,29 @@ static int wake_saved_networks(const char *receipt_path)
         }
         if (best && bestSsid) {
           NSString *pw = keychain_wifi_password(bestSsid);
-          NSError *assocErr = nil;
-          BOOL ok = [iface associateToNetwork:best password:pw error:&assocErr];
-          timeline("saved-wake attempt=%d associate ok=%d has_pw=%d err=%ld", attempt, ok, pw.length > 0, (long)assocErr.code);
-          if (ok) return finish(0, "saved-wake-associated");
+          if (pw.length) {
+            NSError *assocErr = nil;
+            BOOL ok = [iface associateToNetwork:best password:pw error:&assocErr];
+            timeline("saved-wake attempt=%d associate ok=%d has_pw=1 err=%ld", attempt, ok, (long)assocErr.code);
+            if (ok) {
+              sm8750_wifi_profile_wipe(&cached);
+              return finish(0, "saved-wake-associated");
+            }
+          } else if (!powerNudged) {
+            powerNudged = YES;
+            nudge_airportd_power(bsd);
+            sleep(6);
+            if (native_join_seen(iface)) {
+              timeline("saved-wake attempt=%d auto-joined-after-nudge", attempt);
+              sm8750_wifi_profile_wipe(&cached);
+              return finish(0, "saved-wake-nudge-joined");
+            }
+          }
         }
       }
       sleep(3);
     }
+    sm8750_wifi_profile_wipe(&cached);
   }
   return finish(0, "saved-wake-done");
 }
