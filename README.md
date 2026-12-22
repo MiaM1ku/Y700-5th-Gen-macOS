@@ -6,7 +6,7 @@
 
 8.8 英寸 · 3040×1904 @ **165Hz** · **Adreno 840v2** · **UFS 4.1 持久化 APFS** · **免解 BL (`efisp`) 无损 Android ↔ macOS 双系统**
 
-[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
+[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [交流群](#交流群) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
 
 </div>
 
@@ -119,9 +119,17 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 
 ---
 
+## 交流群
+
+欢迎加入 QQ 交流群反馈问题、交流刷机与驱动开发进度：
+
+- **QQ 群【Y700 5代 MacOS】**：[点击链接加入群聊](https://qun.qq.com/universal-share/share?ac=1&authKey=KLJ%2BRPDWsynvcsmwb%2Focnj%2Ff7jcvLZRdJqVMnLwQdbTz%2FbF2cp4UDgC0xhL3jG27&busi_data=eyJncm91cENvZGUiOiIxMTI3MzcyMTIxIiwidG9rZW4iOiJnRUNObGxsdExKcFRaQ2UwQXhuS1hWQ2JJNnRSd3NzRHB5ajFaZ2x5MWc5T3JkY1FiNXhTOXN3SHdLcjVjdmdSIiwidWluIjoiMjk5MDQxNzA4MSJ9&data=JL_3AqoEYx0IWht3Rkl_dP07Sc4NEUabQbdiUzmL04TcvEDT7nqxtZErb-F9kgcAB8FPnAtoTSiJH0FOM2ZOuA&svctype=4&tempid=h5_group_info)
+
+---
+
 ## 赞助支持
 
-如果这个项目对你有帮助，欢迎请作者喝杯咖啡，支持后续持续完善 Adreno 840v2 GPU、音频、USB OTG 与蓝牙等驱动适配！
+如果这个项目对你有帮助，欢迎请作者喝杯咖啡，支持后续持续完善 Adreno 840v2 GPU、USB-C DP/HDMI 输出与音频等驱动适配！
 
 <div align="center">
   <img src="assets/sponsor-wechat.jpg" alt="MiaM1ku 的赞赏码" width="260" />
