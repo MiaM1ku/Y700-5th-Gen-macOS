@@ -1,5 +1,17 @@
 # 更新日志 (Changelog)
 
+## v0.2.3 (2026-12-23)
+
+- **WCN7860 蓝牙修复与实机验证 (`BaldurBtHciShim` + `Sm8750Bluetooth`)**：
+  - 定位 `bluetoothd` 每 25.7 秒重启且扫描为 0 的根因：Broadcom 子操作码 VSC `0xfce2(0x42)` 返回 7 字节无负载响应触发 `Invalid data size 0 (status=65535)`、`0xfe6e(0x00)` 触发 `SubOpcode Incorrect`，导致 `bluetoothd` HCI 命令队列死锁 15 秒并被看门狗重启；
+  - 在 `BaldurBtHciShim.h` 为 `0xfce2` 与 `0xfe6e` 返回 16 字节 `status=0x00` 响应并回显子操作码 `params[0]`，同时在 `Sm8750Bluetooth.cpp` 新增 `sm8750-bt-trace` / `sm8750-bt-shim-state` 内核追踪属性；
+  - 实机验证 BLE 扫描（`LE-reports=274`）、经典蓝牙扫描与外设连接可用，`bluetoothd` 稳定运行无重启。
+- **USB-C OTG 外接键鼠与 Hub 稳定性修复与实机验证 (`Sm8750UsbHost` + `XhciHost`)**：
+  - 移除 `XhciHost.h` 对 `GFLADJ` 的 `30MHz_SDBND_SEL` 覆写，保留 SM8850 UEFI 原生 `REFCLK_LPM_SEL=1`（240 MHz）SOF 时序，解决外接 USB 2.1 Hub 高速失锁掉线问题；
+  - 升级 `Sm8750UsbHostNub` 支持 3 个 xHCI 中断源（源 0 走 GIC SPI 133 电平中断并在主 ISR 内联分发次级源；源 1/2 走边沿中断 + 4 ms / 20 ms 自适应 `thread_call` 轮询 `IMAN1`/`IMAN2` 并带 `IMAN0` 漏中断兜底），解决此前鼠标仅首次单击生效随后 5 秒超时（`0x1b000000`）的问题；
+  - 实机验证 USB 2.1 Hub（480 Mbps `PORTSC=0e000e03`）下同时挂载无线鼠标与无线键盘稳定工作（零 `ownership mismatch` 报错，次级中断交付 20,360 次）。
+- **Wi-Fi 自动回连实机确认**：连续重启实机验证 `last-joined` 凭据缓存回连 WPA3-SAE 成功（`saved-wake-cached-associated`）。
+
 ## v0.2.2 (2026-12-23)
 
 - **Wi-Fi 开机自动回连根因修复 (`sm8750-wifi-supplicant` + `sm8750-wifi-join`)**：

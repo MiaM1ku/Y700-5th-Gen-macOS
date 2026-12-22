@@ -224,12 +224,9 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
       ? (kGuctl1ParkmodeDisableFsls | kGuctl1ParkmodeDisableHs | kGuctl1ParkmodeDisableSs)
       : 0u;
   wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost | parkOff);
-  if (needsClockGatingOff(r.gsnpsid, r.gversion)) {
-    const uint32_t fl = rd(kGfladj);
-    if ((fl & kGfladj30MhzMask) != kGfladj30MhzDefault || !(fl & kGfladj30MhzSdbndSel)) {
-      wr(kGfladj, (fl & ~kGfladj30MhzMask) | kGfladj30MhzSdbndSel | kGfladj30MhzDefault);
-    }
-  }
+  // Do NOT override GFLADJ with 30MHZ_SDBND_SEL on SM8850 (DWC_usb32): Qualcomm UEFI configures
+  // GFLADJ_REFCLK_LPM_SEL (bit 23, 240 MHz refclk); forcing bit 7 (30MHz_SDBND_SEL) corrupts
+  // USB 2.0 HS SOF timing and causes external hubs to drop off the bus / fall back to 12 Mbps.
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {

@@ -1125,16 +1125,120 @@ OSDefineMetaClassAndStructors(Sm8750UsbHostNub, IOService)
 namespace {
 
 constexpr const char *kStackGate = "Sm8750UsbHostStack";   // the IOResources gate of the stack's resource personalities
+constexpr int kNubSources = 3;   // source 0: SPI 133 (level); sources 1..2: xHCI interrupters 1 (I/O) & 2 (isoch)
+struct NubSecSrc {
+  IOInterruptAction action;
+  OSObject *target;
+  void *refcon;
+  IOService *nub;
+  volatile bool enabled;
+};
 struct NubIrq {
   sm8750usbhost::NubSource<IOInterruptAction, OSObject, IOService> src;
+  NubSecSrc sec[kNubSources - 1];
+  volatile uint32_t secServing;
   volatile bool polled, pollThread, lineTried;
   sm8750irq::SpiLine line;
   sm8750irq::StormGuard storm;
   sm8750irq::Waiter pollWake;
-  volatile uint64_t entries, strays, polls;
+  volatile uint64_t entries, strays, polls, secCalls, secPolls, missed0;
+  volatile uint64_t secRegs;
+  IOMemoryMap *rtMap;
+  volatile uint8_t *rtVa;
+  thread_call_t secPollCall;
+  uint64_t seenEntries, busyUntil, holdAbs;
+  volatile bool secPollActive;
   unsigned logged;   // registrations logged (the first few of a boot)
 };
 NubIrq gNubIrq;
+
+void ensureRtMap()
+{
+  NubIrq &q = gNubIrq;
+  if (q.rtVa) return;
+  if (!q.rtMap) {
+    if (IODeviceMemory *m = IODeviceMemory::withRange(kXhci, kXhciBytes)) {
+      q.rtMap = m->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+      m->release();
+    }
+  }
+  if (q.rtMap && q.rtMap->getVirtualAddress()) {
+    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(q.rtMap->getVirtualAddress());
+    const uint32_t rts = rd32(uintptr_t(base) + 0x18u) & ~0x1fu;
+    if (rts != 0u && rts + 0x80u <= kXhciBytes) q.rtVa = base + rts;
+  }
+}
+
+void nubDeliverSecondary()
+{
+  NubIrq &q = gNubIrq;
+  if (__atomic_exchange_n(&q.secServing, 1u, __ATOMIC_ACQUIRE)) return;
+  for (int i = 0; i < kNubSources - 1; ++i) {
+    const IOInterruptAction action = q.sec[i].action;
+    OSObject *const target = q.sec[i].target;
+    void *const refcon = q.sec[i].refcon;
+    IOService *const nub = q.sec[i].nub;
+    if (q.sec[i].enabled && action && nub) {
+      sm8750irq::bump(q.secCalls);
+      action(target, refcon, nub, i + 1);
+    }
+  }
+  __atomic_store_n(&q.secServing, 0u, __ATOMIC_RELEASE);
+}
+
+void armSecPollMs(uint32_t ms)
+{
+  NubIrq &q = gNubIrq;
+  if (!q.secPollCall || !__atomic_load_n(&q.secPollActive, __ATOMIC_ACQUIRE)) return;
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(q.secPollCall, deadline);
+}
+
+void nubSecPoll(thread_call_param_t, thread_call_param_t)
+{
+  NubIrq &q = gNubIrq;
+  if (!__atomic_load_n(&q.secPollActive, __ATOMIC_ACQUIRE)) return;
+  const bool hasSec = q.sec[0].action != nullptr || q.sec[1].action != nullptr;
+  if (!hasSec && !gArgs.baldur) return;
+  sm8750irq::bump(q.secPolls);
+  const uint64_t curEntries = q.entries;
+  bool busy = (curEntries != q.seenEntries);
+  q.seenEntries = curEntries;
+  bool iman0Pending = false;
+  if (q.rtVa) {
+    const uint32_t iman0 = rd32(uintptr_t(q.rtVa) + 0x20u);
+    const uint32_t iman1 = rd32(uintptr_t(q.rtVa) + 0x40u);
+    const uint32_t iman2 = rd32(uintptr_t(q.rtVa) + 0x60u);
+    if ((iman1 | iman2) & 1u) busy = true;
+    if ((iman0 & 1u) != 0u && q.src.live()) {
+      iman0Pending = true;
+      busy = true;
+    }
+  }
+  const boolean_t was = ml_set_interrupts_enabled(FALSE);
+  if (iman0Pending) {
+    if (q.src.deliver()) sm8750irq::bump(q.missed0);
+  }
+  if (hasSec) nubDeliverSecondary();
+  ml_set_interrupts_enabled(was);
+  const uint64_t now = mach_absolute_time();
+  if (busy) q.busyUntil = now + q.holdAbs;
+  armSecPollMs((now < q.busyUntil) ? 4u : 20u);
+}
+
+void startSecPoll()
+{
+  NubIrq &q = gNubIrq;
+  ensureRtMap();
+  if (!q.holdAbs) nanoseconds_to_absolutetime(250ull * 1000000ull, &q.holdAbs);
+  if (!q.secPollCall) q.secPollCall = thread_call_allocate(nubSecPoll, nullptr);
+  if (q.secPollCall) {
+    q.busyUntil = mach_absolute_time() + q.holdAbs;
+    __atomic_store_n(&q.secPollActive, true, __ATOMIC_RELEASE);
+    armSecPollMs(4u);
+  }
+}
 
 void lineMask()
 {
@@ -1159,6 +1263,17 @@ bool nubQuiesce(bool endSession)
 {
   NubIrq &q = gNubIrq;
   lineMask();
+  if (endSession) {
+    __atomic_store_n(&q.secPollActive, false, __ATOMIC_RELEASE);
+    if (q.secPollCall) thread_call_cancel_wait(q.secPollCall);
+    for (int i = 0; i < kNubSources - 1; ++i) {
+      q.sec[i].enabled = false;
+      q.sec[i].action = nullptr;
+      q.sec[i].target = nullptr;
+      q.sec[i].refcon = nullptr;
+      q.sec[i].nub = nullptr;
+    }
+  }
   return endSession ? q.src.close(nubSleep, 1000) : q.src.quiesce(nubSleep, 1000);
 }
 
@@ -1182,6 +1297,8 @@ void nubPrimary(void *)
   if (!q.src.deliver()) {
     sm8750irq::bump(q.strays);
     lineMask();
+  } else {
+    nubDeliverSecondary();
   }
 }
 void nubPoll(void *, wait_result_t)
@@ -1223,8 +1340,8 @@ const char *nubPath()
 
 IOReturn Sm8750UsbHostNub::getInterruptType(int source, int *interruptType)
 {
-  if (source != 0 || !interruptType) return kIOReturnNoInterrupt;
-  *interruptType = kIOInterruptTypeLevel;
+  if (source < 0 || source >= kNubSources || !interruptType) return kIOReturnNoInterrupt;
+  *interruptType = (source == 0) ? kIOInterruptTypeLevel : kIOInterruptTypeEdge;
   return kIOReturnSuccess;
 }
 
@@ -1233,7 +1350,25 @@ IOReturn Sm8750UsbHostNub::getInterruptType(int source, int *interruptType)
 IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
 {
   NubIrq &q = gNubIrq;
-  if (source != 0 || !handler) return kIOReturnNoInterrupt;
+  if (source < 0 || source >= kNubSources || !handler) return kIOReturnNoInterrupt;
+  if (source != 0) {
+    NubSecSrc &s = q.sec[source - 1];
+    if (s.action) return kIOReturnNoResources;
+    s.target = target;
+    s.refcon = refCon;
+    s.nub = this;
+    s.enabled = false;
+    __asm__ volatile("dmb ish" ::: "memory");
+    s.action = handler;
+    sm8750irq::bump(q.secRegs);
+    startSecPoll();
+    if (q.logged < 12) {
+      q.logged++;
+      note("nub: interrupt %d registered (edge, secondary poll 4/20 ms) by %s", source,
+           target ? target->getMetaClass()->getClassName() : "?");
+    }
+    return kIOReturnSuccess;
+  }
   if (q.src.registered()) return kIOReturnNoResources;
   if (gArgs.irq && !q.lineTried) {
     // The first registration of the boot takes the line unless Sm8750Dwc3 has it (sm8750-usb-irq=1). There is no detach: the line
@@ -1253,7 +1388,8 @@ IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInt
   q.polled = !q.line.live();
   startPollThread();
   if (!q.src.install(target, handler, refCon, this)) return kIOReturnNoResources;
-  if (q.logged < 8) {
+  if (gArgs.baldur) startSecPoll();
+  if (q.logged < 12) {
     q.logged++;
     note("nub: interrupt 0 registered (%llu, %llu unregistered) by %s: %s", (unsigned long long)q.src.registers,
          (unsigned long long)q.src.unregisters, target ? target->getMetaClass()->getClassName() : "?", nubPath());
@@ -1264,7 +1400,20 @@ IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInt
 IOReturn Sm8750UsbHostNub::unregisterInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-  if (source != 0) return kIOReturnNoInterrupt;
+  if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
+  if (source != 0) {
+    NubSecSrc &s = q.sec[source - 1];
+    s.enabled = false;
+    __asm__ volatile("dmb ish" ::: "memory");
+    s.action = nullptr;
+    s.target = nullptr;
+    s.refcon = nullptr;
+    s.nub = nullptr;
+    __asm__ volatile("dmb ish" ::: "memory");
+    for (uint32_t spin = 0; spin < 5000000u && __atomic_load_n(&q.secServing, __ATOMIC_ACQUIRE); ++spin)
+      __asm__ volatile("yield" ::: "memory");
+    return kIOReturnSuccess;
+  }
   if (q.src.foreign(this)) return kIOReturnSuccess;   // an earlier session's event source, freed late
   lineMask();
   return q.src.remove(this, nubSleep, 1000) ? kIOReturnSuccess : kIOReturnBusy;
@@ -1273,7 +1422,11 @@ IOReturn Sm8750UsbHostNub::unregisterInterrupt(int source)
 IOReturn Sm8750UsbHostNub::enableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-  if (source != 0) return kIOReturnNoInterrupt;
+  if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
+  if (source != 0) {
+    q.sec[source - 1].enabled = true;
+    return kIOReturnSuccess;
+  }
   if (!q.src.enable(this)) return q.src.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
   if (q.polled) q.pollWake.kick();
   else lineUnmask();
@@ -1283,7 +1436,11 @@ IOReturn Sm8750UsbHostNub::enableInterrupt(int source)
 IOReturn Sm8750UsbHostNub::disableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-  if (source != 0) return kIOReturnNoInterrupt;
+  if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
+  if (source != 0) {
+    q.sec[source - 1].enabled = false;
+    return kIOReturnSuccess;
+  }
   if (q.src.foreign(this)) return kIOReturnSuccess;
   q.src.disable(this);
   lineMask();
@@ -1739,12 +1896,14 @@ void appleTick(const Xhci &x, AppleWatch &w)
     if (s.power != last.power) applePmLine(when);
     if (gSelfService) {
       const uint32_t fsr = (gArgs.baldur && gSmmu.va && gBaldurIdentityTx.ready) ? smmuRd(gBaldurIdentityPlan.cb() + kCbFsr) : 0u;
-      const uint32_t gctlNow = load(sm8750hw::kDwc3 + kGctl);
-      char live[300];
-      snprintf(live, sizeof live, "host live %s | %s %s | USBCMD %08x USBSTS %08x | PORTSC %08x %08x | USB devices %u (last %04x:%04x) | irq %s (%llu) | g30=%u GCTL %08x FSR %08x",
+      const uint32_t iman1 = gNubIrq.rtVa ? rd32(uintptr_t(gNubIrq.rtVa) + 0x40u) : 0u;
+      const uint32_t iman2 = gNubIrq.rtVa ? rd32(uintptr_t(gNubIrq.rtVa) + 0x60u) : 0u;
+      char live[360];
+      snprintf(live, sizeof live, "host live %s | %s %s | USBCMD %08x USBSTS %08x | PORTSC %08x %08x | USB devices %u (last %04x:%04x) | irq %s (%llu sec=%llu/%llu reg=%llu m0=%llu iman=%x/%x/%x) | g30=%u FSR %08x",
                when, controllerClass(), gAppleXhci ? "attached" : "not attached", s.usbcmd, s.usbsts, s.portsc[0], s.portsc[1],
                s.devices, s.vidPid >> 16, s.vidPid & 0xffff, gNubIrq.src.registers ? nubPath() : "-", (unsigned long long)gNubIrq.entries,
-               gBaldurUsbPort, gctlNow, fsr);
+               (unsigned long long)gNubIrq.secCalls, (unsigned long long)gNubIrq.secPolls, (unsigned long long)gNubIrq.secRegs,
+               (unsigned long long)gNubIrq.missed0, s.iman, iman1, iman2, gBaldurUsbPort, fsr);
       gSelfService->setProperty("sm8750-usbhost-host", live);
     }
     w.lastLine = nowMs();

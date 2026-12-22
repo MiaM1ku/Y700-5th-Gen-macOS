@@ -107,6 +107,8 @@ struct BaldurBtHciShim {
   uint64_t lastLeMaskFrom = 0;
   uint64_t lastLeMaskTo = 0;
   uint64_t vscCount = 0;
+  uint16_t lastVscOp = 0;
+  uint8_t lastVscSub1 = 0, lastVscSub2 = 0, lastVscPlen = 0, lastVscStatus = 0;
   uint64_t leAclPbFixed = 0;
   uint64_t leReadySynth = 0;
 
@@ -998,6 +1000,16 @@ struct BaldurBtHciShim {
       ev[8] = 0x01u;
       evLen = 15u;
       break;
+    case 0xfce2u:  // Broadcom subopcode VSC (0x2a host-wake report, 0x42 config, etc.)
+    case 0xfe6eu:  // Broadcom BD_VSC_SCO_BUFFER_SIZE_CONTROL (subopcode in params[0])
+      // macOS 27.3 bluetoothd validates subopcode echo (ev[7] = params[0]) and payload size >= 1
+      // on these Broadcom VSCs; returning 7-byte 0x01 triggers "Invalid data size 0 (status=65535)"
+      // on 0xfce2(0x42) and stalls bluetoothd's HCI command queue until the 15 s watchdog kills it.
+      ev[2] = 0x0du;
+      ev[6] = 0x00u;
+      ev[7] = plen >= 1u ? params[0] : 0x00u;
+      evLen = 16u;
+      break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
         // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
@@ -1029,6 +1041,11 @@ struct BaldurBtHciShim {
       break;
     }
     if (!enqueueRx(ev, evLen)) return false;
+    lastVscOp = opcode;
+    lastVscSub1 = plen >= 1u ? params[0] : 0u;
+    lastVscSub2 = plen >= 2u ? params[1] : 0u;
+    lastVscPlen = plen;
+    lastVscStatus = ev[6];
     ++vscCount;
     return true;
   }
@@ -1134,6 +1151,11 @@ struct BaldurBtHciShim {
           for (size_t i = 0; i < 6u; ++i) advSetRandAddr[h][i] = txBuf[5u + i];
           advSetRandCachedMask |= uint16_t(1u << h);
           advSetRandAppliedMask &= ~uint16_t(1u << h);
+          lastVscOp = 0x2035u;
+          lastVscSub1 = h;
+          lastVscSub2 = 0u;
+          lastVscPlen = 7u;
+          lastVscStatus = 0u;
           txHave = 0;
           txNeed = 0;
           return 2;

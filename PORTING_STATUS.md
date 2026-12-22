@@ -11,8 +11,8 @@
 | Phase 0 | 9008 原厂固件解包、实时 FDT 提取、16GB DDR 内存图测绘 | ✅ 完成 | `boards/baldur/`、`firmware/baldur/vendor/SecParti.cfg` |
 | Phase 1 | SM8850 Mu-Silicium UEFI (`baldurPkg`) + UniXNU 引导链 + 锁 BL `efisp` 双槽方案 | ✅ 完成 | `boot_a` = Android，`boot_b` = macOS UEFI，`baldur-set-tries1` 自动回退 |
 | Phase 2 | XNU 27.3 SM8850 补丁适配、UFS 4.1 持久化 APFS 根盘、进入 macOS 桌面 | ✅ 完成 | 8 核 Oryon SMP 全开，Cinebench 2026 单核 229 / 多核 1055 |
-| Phase 3 | 165Hz 显示 + HiDPI、NT36536 触控、`baldur-osk` 虚拟键盘、6 轴 IMU 自动旋屏、WCN7860 Wi-Fi、PMIC-GLINK 电池、实体按键、AW99706A 背光 | ✅ 完成 | 均已在真机点亮并持续打磨体验 |
-| Phase 4 | WCN7860 蓝牙、双 C 口 USB-C OTG (xHCI + eUSB2 Repeater)、Adreno 840v2 Metal 深化、AW882xx 音频、Iris VPU 4.0 | 🔄 进行中 | 蓝牙与 USB OTG 已修复 SPMI v8 8192 APID 映射，音频与 VPU 待适配 |
+| Phase 3 | 165Hz 显示 + HiDPI、NT36536 触控、`baldur-osk` 虚拟键盘、6 轴 IMU 自动旋屏、WCN7860 Wi-Fi（含自动回连）& 蓝牙、USB-C OTG 键鼠/Hub、PMIC-GLINK 电池、实体按键、AW99706A 背光 | ✅ 完成 | 均已在真机验证通过 |
+| Phase 4 | USB-C DP / HDMI 外接视频输出、Adreno 840v2 Metal 深化、AW882xx 音频、Iris VPU 4.0 | 🔄 进行中 | 下一阶段优先适配 USB-C DP / HDMI 与音频 |
 
 ---
 
@@ -31,8 +31,9 @@
 | **虚拟键盘 & 控制中心** | 虚拟 HID `0x1af4:0x4b42` + macOS Liquid Glass 悬浮/停靠面板 | `tools/baldur-osk` | ✅ 正常 |
 | **传感器 & 自动旋屏** | ADSP FastRPC (`lsm6dsv` 6 轴 IMU + `stk3acx` 光感)，四向旋屏 + `CGDisplayFade` | `Sm8750Sensors` + `sm8750-rotated` | ✅ 正常 |
 | **Wi-Fi** | WCN7860（PCIe0，WLAN_EN GPIO16，PERST GPIO102，共享 PMU 供电轨） | `Sm8750Wifi` + `Sm8750AirLink` + `sm8750-wifi-join` | ✅ 正常 |
-| **蓝牙** | WCN7860（QUP3 SE5 UART18 `0x1994000`，BT_EN SPMI1 `0x98c`，FAT12 `bluetooth_a`） | `Sm8750Bluetooth` | ⚠️ 固件已上线 (`step 412`)，待测配对 |
-| **USB-C OTG (双口)** | DWC3 `0xa600000`（SMMU 恒等映射 + Park Mode 关闭 + HIDRM 放行）+ `pmih0108` / `PTN3222` + 端口切换 `GPIO30` | `Sm8750UsbHost` + `Sm8750XhciHost` | ⚠️ 修复验证中 |
+| **蓝牙** | WCN7860（QUP3 SE5 UART18 `0x1994000`，BT_EN SPMI1 `0x98c`，FAT12 `bluetooth_a`） | `Sm8750Bluetooth` + `BaldurBtHciShim` | ✅ 正常 |
+| **USB-C OTG (双口)** | DWC3 `0xa600000`（SMMU 恒等映射 + 3 中断源 + Park Mode 关闭 + HIDRM 放行）+ `pmih0108` / `PTN3222` + 端口切换 `GPIO30` | `Sm8750UsbHost` + `Sm8750XhciHost` | ✅ 正常 |
+| **USB-C DP / HDMI** | QMP Combo PHY v8 + UCSI Alt-Mode | 尚未移植 | ❌ 暂不支持 |
 | **电池与电源** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) + `AppleSmartBattery` | `BaldurAdsp` + `BaldurPower` | ✅ 正常 |
 | **实体按键** | PMK8850 PON (`PPID 0x013`, Power / Vol-) + TLMM GPIO101 (Vol+) | `BaldurButtons` | ✅ 正常 |
 | **音频** | 2 × AW882xx (`i2c4 0x34/0x37`) + WCD9395 + ADSP | 尚未移植 | ❌ 暂不支持 |

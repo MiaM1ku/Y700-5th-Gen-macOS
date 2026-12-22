@@ -32,9 +32,10 @@
 | **多点触控屏** | Novatek NT36536 (`SPI19 @ 0x1a80000`) | ✅ 可用 | 原生 10 点直触响应正常，四向旋屏坐标自动对齐；息屏自动屏蔽误触 |
 | **虚拟键盘 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | 类 iPadOS Liquid Glass **悬浮迷你 / 底部全宽停靠**双形态，含 `^C/^D/^L/^R/Home/End` 终端栏、Key Flicks 划键、输入框自动弹出与登录界面显示 |
 | **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
-| **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；`sm8750-wifi-supplicant` 联网后持久化加密凭据并绕过 `System.keychain` ACL 实现开机自动回连 |
-| **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ⚠️ 已上线待测配对 | 实机日志已确认 WCN7860 固件加载完成（`step 412`、`host-ready=Yes`、`bluetoothd` 通信正常），待实机验证外设配对 |
-| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ⚠️ 修复验证中 | 已接入 `AppleUSBXHCI`（A2）、关闭 Park Mode、保留 `pmih0108` 默认时钟并为 `IOUSBHostHIDDevice` 放行 `HIDRMDeviceState=Allowed`（解决外接键鼠被 macOS 配件安全静默拦截），待实机验证 |
+| **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL） |
+| **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
+| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`） |
+| **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + UCSI Alt-Mode | ❌ 暂不支持 | 尚未适配 SM8850 DisplayPort Alt-Mode 与外接视频输出 |
 | **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD；**短按电源键**物理息屏/秒亮屏（无锁屏卡死）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |

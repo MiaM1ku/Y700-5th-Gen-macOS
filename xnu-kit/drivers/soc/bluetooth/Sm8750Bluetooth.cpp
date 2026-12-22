@@ -990,6 +990,8 @@ class Sm8750Bluetooth : public IOService {
   bool publishRadio();
   void transportResult();
   void pump();
+  void tracePush(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+  void publishTrace();
   void linkEvent(const uint8_t *event, size_t bytes);
   static void transportWake(void *);
   static int transportPower(void *, bool);
@@ -1010,6 +1012,11 @@ class Sm8750Bluetooth : public IOService {
   BaldurBtUartIrq fUartIrq;
   bool fSessionActive = false;
   size_t fObserved = 0;
+  uint64_t fSessions = 0;
+  uint32_t fNonZeroCcLogged = 0;
+  static constexpr unsigned kTraceCap = 48;
+  char fTrace[kTraceCap][24] = {};
+  unsigned fTracePos = 0, fTraceCount = 0;
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
@@ -1217,12 +1224,57 @@ void Sm8750Bluetooth::linkEvent(const uint8_t *ev, size_t bytes)
          ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : ev[2] == 0x0c ? "tx-phy" : "role", extra);
 }
 
+void Sm8750Bluetooth::tracePush(const char *fmt, ...)
+{
+  char *slot = fTrace[fTracePos % kTraceCap];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(slot, 24, fmt, ap);
+  va_end(ap);
+  if (n < 0) slot[0] = '\0';
+  ++fTracePos;
+  if (fTraceCount < kTraceCap) ++fTraceCount;
+}
+
+void Sm8750Bluetooth::publishTrace()
+{
+  char buf[1024];
+  size_t at = 0;
+  buf[0] = '\0';
+  const unsigned start = fTracePos >= fTraceCount ? (fTracePos - fTraceCount) : 0;
+  for (unsigned i = 0; i < fTraceCount; ++i) {
+    const char *e = fTrace[(start + i) % kTraceCap];
+    const int w = snprintf(buf + at, sizeof(buf) - at, "%s%s", i ? " " : "", e);
+    if (w <= 0 || size_t(w) >= sizeof(buf) - at) break;
+    at += size_t(w);
+  }
+  setProperty("sm8750-bt-trace", buf);
+  if (fShim) {
+    char st[192];
+    snprintf(st, sizeof st,
+             "sess=%llu scanT=%u advT=%u scanTr=%llu hasLeF=%u leF=%02x%02x%02x%02x%02x%02x%02x%02x lastVsc=%04x(%02x,%02x,p%u)=%02x",
+             fSessions, (unsigned)fShim->scanTrans, (unsigned)fShim->advRandTrans, fShim->scanTranslated,
+             fShim->hasLeFeatures ? 1u : 0u,
+             fShim->leFeatures[0], fShim->leFeatures[1], fShim->leFeatures[2], fShim->leFeatures[3],
+             fShim->leFeatures[4], fShim->leFeatures[5], fShim->leFeatures[6], fShim->leFeatures[7],
+             fShim->lastVscOp, fShim->lastVscSub1, fShim->lastVscSub2, fShim->lastVscPlen, fShim->lastVscStatus);
+    setProperty("sm8750-bt-shim-state", st);
+  }
+}
+
 void Sm8750Bluetooth::pump()
 {
   Port &p = gB.port;
   const bool attached = qbt_transport_active();
   if (attached != fSessionActive) {
-    if (!attached) fShim->resetSession();
+    if (attached) {
+      ++fSessions;
+      tracePush("OPEN#%llu", fSessions);
+    } else {
+      tracePush("CLOSE#%llu", fSessions);
+      publishTrace();
+      fShim->resetSession();
+    }
     fSessionActive = attached;
   }
   auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
@@ -1243,8 +1295,19 @@ void Sm8750Bluetooth::pump()
         ++fRxPackets;
         if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
           ++fCompletions;
-          if (fCompletions <= 24)
-            note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
+          const uint16_t op = le16(packet + 3);
+          const uint8_t st = bytes > 5 ? packet[5] : 255;
+          tracePush("C:%04x=%02x", op, st);
+          if (fCompletions <= 48 || (st != 0 && ++fNonZeroCcLogged <= 32))
+            note("bt-path1: command complete opcode=%04x status=%02x", op, st);
+        } else if (type == kH4Event && bytes >= 6 && packet[0] == 0x0f) {
+          const uint8_t st = packet[2];
+          const uint16_t op = le16(packet + 4);
+          tracePush("S:%04x=%02x", op, st);
+          if (st != 0 && ++fNonZeroCcLogged <= 32)
+            note("bt-path1: command status opcode=%04x status=%02x", op, st);
+        } else if (type == kH4Event && bytes >= 2 && !(packet[0] == 0x3e && bytes >= 3 && (packet[2] == 2 || packet[2] == 0x0d))) {
+          tracePush("E:%02x(%02x)", packet[0], bytes >= 3 ? packet[2] : 0);
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
         if (type == kH4Event) linkEvent(packet, bytes);
@@ -1280,10 +1343,15 @@ void Sm8750Bluetooth::pump()
       });
       if (!action) break;
       if (action == 2) {
+        tracePush("V:%04x(%02x,%02x)=%02x", fShim->lastVscOp, fShim->lastVscSub1, fShim->lastVscSub2, fShim->lastVscStatus);
         drainShimRx();
         continue;
       }
       const uint32_t n = uint32_t(fShim->txHave);
+      if (n >= 4 && fShim->txBuf[0] == 0x01u) {
+        const uint16_t txOp = uint16_t(fShim->txBuf[1]) | (uint16_t(fShim->txBuf[2]) << 8);
+        tracePush("T:%04x(%u)", txOp, fShim->txBuf[3]);
+      }
       if (fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo);
@@ -1341,6 +1409,7 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
     setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
     setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
+    publishTrace();
     note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
          p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
          framing.resyncs, framing.oversized, framing.ibs);

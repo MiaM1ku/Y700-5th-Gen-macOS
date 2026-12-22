@@ -330,7 +330,7 @@ static void testHfpScoVscRoutingAndFraming()
   struct LiveVsc { uint16_t op; uint8_t plen; };
   const LiveVsc liveUnknowns[] = {
       {0xfc2eu, 0}, {0xfc4cu, 36}, {0xfc4eu, 4}, {0xff5eu, 4},
-      {0xfd3cu, 8}, {0xfce9u, 14}, {0xfce2u, 8}, {0xfd47u, 3},
+      {0xfd3cu, 8}, {0xfce9u, 14}, {0xfd47u, 3},
   };
   Fifo txIn;
   for (const auto &v : liveUnknowns) {
@@ -345,13 +345,25 @@ static void testHfpScoVscRoutingAndFraming()
   std::vector<uint8_t> toHost;
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.empty());
-  assert(toHost.size() == 8u * 7u);
-  for (size_t i = 0; i < 8u; ++i) {
+  assert(toHost.size() == 7u * 7u);
+  for (size_t i = 0; i < 7u; ++i) {
     const uint8_t *ev = toHost.data() + i * 7u;
     assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
     assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
     assert(ev[6] == 0x01u);  // Unknown HCI Command
   }
+
+  // 1b. Broadcom subopcode VSCs 0xfce2 and 0xfe6e must return 16-byte status=0x00 echoing params[0]
+  // so macOS 27.3 bluetoothd never hits "Invalid data size 0 (status=65535)" or "SubOpcode Incorrect".
+  toHost.clear();
+  txIn.push({0x01, 0xe2, 0xfc, 0x05, 0x42, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x6e, 0xfe, 0x02, 0x00, 0x01});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty() && toHost.size() == 2u * 16u);
+  assert(toHost[0] == 0x04 && toHost[1] == 0x0e && toHost[2] == 0x0d && toHost[4] == 0xe2 && toHost[5] == 0xfc &&
+         toHost[6] == 0x00 && toHost[7] == 0x42);
+  assert(toHost[16] == 0x04 && toHost[17] == 0x0e && toHost[18] == 0x0d && toHost[20] == 0x6e && toHost[21] == 0xfe &&
+         toHost[22] == 0x00 && toHost[23] == 0x00);
 
   // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
   toHost.clear();

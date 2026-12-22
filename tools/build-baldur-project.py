@@ -326,9 +326,12 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -r -c IOUSBHostDevice -d 5 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 140
             /usr/sbin/ioreg -r -c IOUSBHostHIDDevice -d 3 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 80
             echo "--- IOReg Sm8750Bluetooth ---"
-            /usr/sbin/ioreg -l -r -c Sm8750Bluetooth -d 2 2>&1 | /usr/bin/head -n 60
+            /usr/sbin/ioreg -l -r -c Sm8750Bluetooth -d 2 2>&1 | /usr/bin/head -n 90
             /bin/ps aux 2>&1 | /usr/bin/grep -iE "bluetoothd|BlueTool" | /usr/bin/grep -v grep || true
-            echo "--- Wi-Fi daemon logs ---"
+            /bin/ls -lt /Library/Logs/DiagnosticReports/*bluetooth* 2>&1 | /usr/bin/head -n 6 || true
+            /usr/bin/log show --last 2m --style compact --predicate 'process == "bluetoothd" OR process == "BlueTool"' 2>&1 | /usr/bin/tail -n 60 || true
+            echo "--- Wi-Fi saved-join & daemon logs ---"
+            /bin/ls -la /private/var/db/sm8750-wifi 2>&1 || true
             for lf in /private/var/log/wcn7860-firmware.log /private/var/log/sm8750-wifi-controls.log /private/var/log/sm8750-wifi-supplicant.log /private/var/log/sm8750-wifi-join.log /private/var/log/sm8750-airportd-kick.log; do
                 if [ -f "$lf" ]; then
                     echo ">>> $lf"

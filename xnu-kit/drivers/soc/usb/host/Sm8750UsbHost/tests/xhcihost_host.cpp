@@ -450,7 +450,8 @@ void testSwitch()
   CHECK((m.gctl & kGctlDsblClkGtng) && sw.clockGatingOff && (sw.now.gctl & kGctlDsblClkGtng));   // DWC_usb31 2.00a: STAR 4846132
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl & kGuctlHstInAutoRetry);
-  CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost));
+  CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisableFsls | kGuctl1ParkmodeDisableHs |
+                     kGuctl1ParkmodeDisableSs));
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -496,7 +497,7 @@ void testSwitch()
   CHECK(sg.ok && !sg.clockGatingOff && (g.gctl & kGctlDsblClkGtng));
   CHECK(backToDevice(hg, sg, HostPolicy{}).ok && prtcap(g.gctl) == kPrtcapDevice && (g.gctl & kGctlDsblClkGtng));
   CHECK(needsClockGatingOff(0x33310000, 0x3230302a) && !needsClockGatingOff(0x33310000, 0x3139302a) &&
-        !needsClockGatingOff(0x5533300a, 0x3230302a) && !needsClockGatingOff(0x33320000, 0x3230302a));
+        !needsClockGatingOff(0x5533300a, 0x3230302a) && needsClockGatingOff(0x33320000, 0x3230302a));
 
   // DWC_usb31 1.80a: the GCTL soft reset by Linux's rule, there and back; policy 0 never, 1 always.
   Model o;
