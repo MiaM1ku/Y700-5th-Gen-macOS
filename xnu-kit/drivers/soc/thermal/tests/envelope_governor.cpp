@@ -3,6 +3,7 @@
 #include "ThermalEnvelope.h"
 
 #include <chrono>
+#include <cstring>
 #include <initializer_list>
 #include <cstdint>
 #include <cstdio>
@@ -585,6 +586,235 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
 
 #include "registered_callbacks.inc"
 
+void testSm8850TsensTableAndDecoder()
+{
+    // Verified boards/baldur/live-fdt.dtb 7-controller / 55-sensor TSENS map.
+    unsigned total = 0;
+    for (unsigned c = 0; c < baldur::sm8850::kTsensCount; ++c) {
+        const auto &spec = baldur::sm8850::tsens[c];
+        CHECK(spec.tm == 0x0c229000u + 0x1000u * c);
+        CHECK(spec.count > 0 && spec.count <= baldur::sm8850::kTsensMaxSensors);
+        total += spec.count;
+    }
+    CHECK(total == baldur::sm8850::kTsensTotalSensors && total == 55u);
+    CHECK(baldur::sm8850::tsens[0].cdev == 0 && baldur::sm8850::tsens[1].cdev == 0);
+    CHECK(baldur::sm8850::tsens[2].cdev == 1 && baldur::sm8850::tsens[3].cdev == 1);
+    CHECK(baldur::sm8850::tsens[5].cdev == 2 && baldur::sm8850::tsens[5].passiveLast == 10);
+    CHECK(baldur::sm8850::kDdrCtrl == 5u && baldur::sm8850::kDdrSensor == 11u);
+
+    // TSENS 3-read consensus decoder + dead all-zero rejection + sign extension.
+    int32_t deci = 0;
+    CHECK(resolveTsensReads(kTsensTrdyBit | 452u, 0u, 0u, deci) && deci == 452);
+    CHECK(resolveTsensReads(0u, kTsensTrdyBit | 815u, 0u, deci) && deci == 815);
+    CHECK(resolveTsensReads(0u, 0u, kTsensTrdyBit | 990u, deci) && deci == 990);
+    CHECK(resolveTsensReads(512u, 512u, 0u, deci) && deci == 512);           // 2-of-3 consensus without TRDY
+    CHECK(resolveTsensReads(100u, 512u, 512u, deci) && deci == 512);         // r1==r2 consensus
+    CHECK(!resolveTsensReads(0u, 0u, 0u, deci) && deci == kTsensInvalidDeciC);  // dead all-zero MMIO rejected!
+    CHECK(!resolveTsensReads(100u, 200u, 300u, deci));                       // no consensus
+    const uint32_t neg15C = kTsensTrdyBit | (uint32_t(-150) & 0xfffu);
+    CHECK(resolveTsensReads(neg15C, neg15C, neg15C, deci) && deci == -150);  // -15.0 C valid
+    const uint32_t tooHot = kTsensTrdyBit | 1600u;
+    CHECK(!resolveTsensReads(tooHot, tooHot, tooHot, deci));                 // >150.0 C rejected
+}
+
+void testSm8850ScmiSmallShmemAndFastChannelGuard()
+{
+    // Forbidden SM8850 PDP/CPUCP RX write range guard [0x17610000, 0x17630000).
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0u, 4u));
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0x19980118ULL, 0u));
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0x17610000ULL, 4u));
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0x17610118ULL, 4u));
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0x1762fffcULL, 4u));
+    CHECK(scmi::isForbiddenFastChannelWriteAddr(0x1760fffcULL, 8u));  // overlaps start
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(0x17630000ULL, 4u));
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(0x19980118ULL, 4u));
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(0x1998011cULL, 4u));
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(0x1a980118ULL, 4u));
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(0x1a98011cULL, 4u));
+
+    // Mock SM8850 0x80-byte PDP SCMI shmem serving 29 Prime OPPs (v4, 5 words/entry => 4 levels/batch).
+    struct MockPdp {
+        uint32_t shmem[scmi::sm8850::kShmemBytes / 4]{};
+        uint64_t us = 0;
+        unsigned rings = 0;
+        bool msgAttrFails = true;
+        enum : unsigned { kLevels = 29 };
+        MockPdp() { shmem[scmi::kChanStatus / 4] = scmi::kStatusFree; }
+        static uint32_t rd(void *p, uint32_t off)
+        {
+            CHECK(off + 4u <= scmi::sm8850::kShmemBytes);
+            return static_cast<MockPdp *>(p)->shmem[off / 4];
+        }
+        static void wr(void *p, uint32_t off, uint32_t v)
+        {
+            CHECK(off + 4u <= scmi::sm8850::kShmemBytes);
+            static_cast<MockPdp *>(p)->shmem[off / 4] = v;
+        }
+        static uint64_t now(void *p) { return static_cast<MockPdp *>(p)->us; }
+        static void pause(void *p, uint32_t dt) { static_cast<MockPdp *>(p)->us += dt; }
+        static void ring(void *p)
+        {
+            auto *m = static_cast<MockPdp *>(p);
+            ++m->rings;
+            const auto h = scmi::decodeHeader(m->shmem[scmi::kHeader / 4]);
+            const uint32_t p0 = m->shmem[scmi::kPayload / 4];
+            const uint32_t p1 = m->shmem[scmi::kPayload / 4 + 1];
+            uint32_t *out = &m->shmem[scmi::kPayload / 4];
+            unsigned words = 1;
+            out[0] = 0;
+            if (h.message == scmi::kDomainAttributes) {
+                out[1] = scmi::kDomSetLevel | scmi::kDomLevelIndexing;  // note: omits kDomFastChannel!
+                out[2] = 500u;                                          // rateLimitUs
+                out[3] = 4396800u;                                      // sustainedKhz
+                out[4] = 27u;                                           // sustainedLevel
+                std::memcpy(&out[5], "prime-cluster\0\0\0", 16);
+                words = 9;
+            } else if (h.message == scmi::kDescribeLevels) {
+                const unsigned start = p1;
+                const unsigned batch = (start + 4u <= kLevels) ? 4u : (start < kLevels ? kLevels - start : 0u);
+                const unsigned rem = (start + batch < kLevels) ? (kLevels - start - batch) : 0u;
+                out[1] = batch | (rem << 16);
+                for (unsigned i = 0; i < batch; ++i) {
+                    const unsigned idx = start + i;
+                    const uint32_t khz = 883200u + idx * 133000u;
+                    uint32_t *e = &out[2 + i * 5];
+                    e[0] = idx;
+                    e[1] = 0;
+                    e[2] = 30;
+                    e[3] = (idx == kLevels - 1u) ? 4608000u : khz;
+                    e[4] = idx;
+                }
+                words = 2u + batch * 5u;
+            } else if (h.message == scmi::kMessageAttributes) {
+                out[0] = m->msgAttrFails ? uint32_t(-1) : 0u;
+                words = 1;
+            } else if (h.message == scmi::kDescribeFastchannel) {
+                CHECK(p0 == 1u && p1 == scmi::kLevelSet);
+                out[1] = scmi::kFcDoorbell | (2u << 1);  // 4-byte doorbell
+                out[2] = 500u;
+                out[3] = 0x1a980118u;
+                out[4] = 0u;
+                out[5] = 4u;
+                out[6] = 0x1a98011cu;
+                out[7] = 0u;
+                out[8] = 1u;
+                out[9] = 0u;
+                out[10] = 0u;
+                out[11] = 0u;
+                words = 12;
+            }
+            m->shmem[scmi::kLength / 4] = 4u + 4u * words;
+            m->shmem[scmi::kChanStatus / 4] = scmi::kStatusFree;
+        }
+    } pdp;
+
+    scmi::Channel ch;
+    ch.shmemBytes = scmi::sm8850::kShmemBytes;
+    CHECK(ch.maxPayloadWords() == 25u);
+    ch.io = {&pdp, MockPdp::rd, MockPdp::wr, MockPdp::ring, MockPdp::now, MockPdp::pause};
+
+    scmi::Domain dom{};
+    CHECK(scmi::describeDomain(ch, 0x40000u, 1u, dom) == 0);
+    CHECK(dom.count == 29u && dom.canSet && dom.indexing);
+    CHECK(dom.levels[0].khz == 883200u && dom.levels[28].khz == 4608000u);
+    CHECK(dom.levels[28].key == 28u && std::strcmp(dom.name, "prime-cluster") == 0);
+
+    // Non-forced fastchannel fails when PROTOCOL_MESSAGE_ATTRIBUTES returns -1; forced SM8850 probe succeeds.
+    scmi::FastChannelDesc fc{};
+    CHECK(scmi::describeFastChannel(ch, 1u, scmi::kLevelSet, 4u, true, false, fc) == -1);
+    CHECK(scmi::describeFastChannel(ch, 1u, scmi::kLevelSet, 4u, true, true, fc) == 0);
+    CHECK(fc.valid && fc.chanAddr == 0x1a980118ULL && fc.hasDoorbell && fc.dbAddr == 0x1a98011cULL && fc.dbWidth == 4u);
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(fc.chanAddr, fc.chanSize));
+    CHECK(!scmi::isForbiddenFastChannelWriteAddr(fc.dbAddr, fc.dbWidth));
+}
+
+void testSm8850JunctionAndSkinEnvelope()
+{
+    // Construct realistic SM8850 28-OPP Perf (384..3628.8 MHz) and 29-OPP Prime (883.2..4608 MHz) domains.
+    scmi::Domain perf{}, prime{};
+    perf.count = 28;
+    perf.canSet = true;
+    for (unsigned i = 0; i < perf.count; ++i) {
+        perf.levels[i].khz = (i == 27u) ? 3628800u : (384000u + i * 120000u);
+        perf.levels[i].key = i;
+    }
+    prime.count = 29;
+    prime.canSet = true;
+    for (unsigned i = 0; i < prime.count; ++i) {
+        prime.levels[i].khz = (i == 28u) ? 4608000u : (883200u + i * 128000u);
+        prime.levels[i].key = i;
+    }
+
+    // Balanced (profile 0): uncapped < 80 C, drops smoothly 80->105 C, OPP 0 floor >= 105 C.
+    CHECK(junctionBudgetPermille(799, 0) == 1000u);
+    CHECK(junctionBudgetPermille(850, 0) == 850u);
+    CHECK(junctionBudgetPermille(920, 0) == 620u);
+    CHECK(junctionBudgetPermille(980, 0) == 400u);
+    CHECK(junctionBudgetPermille(1050, 0) == 0u);
+    // Performance (profile 1): +5 C knee shift, same 105 C floor.
+    CHECK(junctionBudgetPermille(849, 1) == 1000u);
+    CHECK(junctionBudgetPermille(900, 1) == 850u);
+    CHECK(junctionBudgetPermille(1050, 1) == 0u);
+
+    // Anti-sawtooth JunctionCeiling: immediate drop on heat, +1 OPP / 500 ms recovery with 2.0 C hysteresis.
+    JunctionCeiling jc{};
+    jc.reset(prime);
+    uint64_t ms = 1000;
+    CHECK(jc.update(prime, 750, 0, ms) == 28u);   // 75.0 C -> full 4.608 GHz
+    ms += 100;
+    const unsigned at85 = jc.update(prime, 850, 0, ms);
+    CHECK(at85 < 28u && prime.levels[at85].khz <= 3916800u);  // immediate drop <= 85% of 4608 MHz
+    // Cooling only 1.0 C (84.0 C) inside 2.0 C hyst band must NOT climb back.
+    ms += 1000;
+    CHECK(jc.update(prime, 840, 0, ms) == at85);
+    // Cool to 70.0 C: climbs at most +1 OPP per 500 ms (no instant jump back to 28).
+    const unsigned beforeClimb = jc.level;
+    ms += 100;
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // first +1 OPP step after >= 500 ms
+    ms += 400;
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // < 500 ms since last step -> wait
+    ms += 100;
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 2u);  // >= 500 ms -> second +1 OPP step
+    // Spike to 105.0 C -> immediate floor OPP 0.
+    ms += 100;
+    CHECK(jc.update(prime, 1050, 0, ms) == 0u);
+
+    // SkinGearTracker: 43/45/47/49 C entry, 41/43/45/47 C release.
+    SkinGearTracker skin{};
+    CHECK(skin.update(42900) == 0u && skin.cpuCapKhz(0) == 0u && skin.gpuCapKhz() == 0u);
+    CHECK(skin.update(43000) == 1u && skin.cpuCapKhz(0) == 1996800u && skin.cpuCapKhz(1) == 2880000u &&
+          skin.gpuCapKhz() == 902000u);
+    CHECK(skin.update(41500) == 1u);   // hysteresis holds gear 1 until < 41 C
+    CHECK(skin.update(40900) == 0u);
+    CHECK(skin.update(49500) == 4u && skin.cpuCapKhz(0) == 384000u && skin.cpuCapKhz(1) == 883200u &&
+          skin.gpuCapKhz() == 222000u);
+    CHECK(skin.update(46900) == 3u);
+    CHECK(skin.update(40000) == 0u);
+
+    // Verified-TSENS safety guard: !tsensHealthy strictly clamps ceiling <= boot OPP (or 0 if unknown).
+    bool skinLim = false;
+    CHECK(sm8850EffectiveCeiling(prime, 8, false, 28u, 0u, skinLim) == 8u && !skinLim);
+    CHECK(sm8850EffectiveCeiling(prime, -1, false, 28u, 0u, skinLim) == 0u);
+    CHECK(sm8850EffectiveCeiling(prime, 8, true, 28u, 0u, skinLim) == 28u && !skinLim);
+    const unsigned skinCapped = sm8850EffectiveCeiling(prime, 8, true, 28u, 2880000u, skinLim);
+    CHECK(skinLim && prime.levels[skinCapped].khz <= 2880000u);
+
+    // CriticalTracker: 118.0 C x 3 consecutive polls OR 122.0 C immediate.
+    CriticalTracker crit{};
+    CHECK(!crit.step(1179));
+    CHECK(!crit.step(1180));
+    CHECK(!crit.step(1185));
+    CHECK(!crit.step(1170));   // drop resets streak
+    CHECK(!crit.step(1180));
+    CHECK(!crit.step(1180));
+    CHECK(crit.step(1180));    // 3rd consecutive >= 118.0 C latches!
+    CHECK(crit.step(400));     // stays latched
+
+    CriticalTracker imm{};
+    CHECK(!imm.step(1219));
+    CHECK(imm.step(1220));     // >= 122.0 C latches immediately
+}
+
 }  // namespace
 
 int main()
@@ -609,7 +839,11 @@ int main()
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
     registered_callbacks::testInputBoost();
+    registered_callbacks::testBaldurBootArgGating();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
+    testSm8850TsensTableAndDecoder();
+    testSm8850ScmiSmallShmemAndFastChannelGuard();
+    testSm8850JunctionAndSkinEnvelope();
     return 0;
 }

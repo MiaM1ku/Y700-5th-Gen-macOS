@@ -81,6 +81,73 @@ int main()
   Reading mid;
   mid.code = 0x8000;
   check(scale(connectors[0], mid) == Err::none && mid.milliC == 25599, "connector mid scale");
+
+  // SM8850 (baldur) PMK8850 ADC5-Gen4 channels from boards/baldur/live-fdt.dtb.
+  struct { const ChannelDesc &c; uint8_t bytes[kConfigBytes]; } expect8850[] = {
+    {sm8850::kXo,       {0x00, 0x80, 0x01, 0xd7, 0x80, 0x44, 0x02}},  // bus 0 SID 0 ch 0x44, dec 340
+    {sm8850::kSkin,     {0x01, 0x80, 0x01, 0xd7, 0x80, 0x44, 0x02}},  // bus 0 SID 1 ch 0x44, dec 340
+    {sm8850::kQuiet,    {0x01, 0x80, 0x01, 0xd7, 0x80, 0x4c, 0x02}},  // bus 0 SID 1 ch 0x4c, dec 340
+    {sm8850::kUsbConn,  {0x27, 0x80, 0x01, 0xd7, 0x80, 0x47, 0x02}},  // bus 1 SID 7 ch 0x47, dec 340
+    {sm8850::kBattConn, {0x27, 0x80, 0x01, 0xd7, 0x80, 0x4c, 0x02}},  // bus 1 SID 7 ch 0x4c, dec 340
+  };
+  for (const auto &e : expect8850) {
+    uint8_t out[kConfigBytes];
+    commandBytes(e.c, found, out);
+    char what[64];
+    std::snprintf(what, sizeof what, "sm8850 %s command bytes", e.c.name);
+    check(!std::memcmp(out, e.bytes, sizeof out), what);
+    check(e.c.gen == Gen::gen4 && e.c.fullScale() == 0xffff, "sm8850 gen4 full scale");
+  }
+
+  // SM8850 SPMI v8 arbiter detection, Win::map APID lookup (ppid = map & 0xfff), EE=0 preference,
+  // and directObsv single-APID reads for APID >= 1024.
+  struct MockV8 {
+    uint32_t ver = 0x80000001u;
+    uint32_t feat = 2048u;
+    uint32_t obsLastCmdOff = 0xffffffffu;
+    uint32_t obsLastCmdVal = 0;
+    uint32_t obsRdata0 = 0x12345678u;
+    static uint32_t rd(void *p, Win w, uint32_t off)
+    {
+      auto *m = static_cast<MockV8 *>(p);
+      if (w == Win::core) return off == 0 ? m->ver : (off == 4 ? m->feat : 0u);
+      if (w == Win::map) {
+        if (off == 4u * 120u) return 0x00010090u;   // PPID 0x090 owned by EE 4
+        if (off == 4u * 1500u) return 0x00000090u;  // PPID 0x090 owned by EE 0 (APPS)
+        return 0u;
+      }
+      if (w == Win::cnfg) {
+        if (off == 4u * 120u) return 4u;
+        if (off == 4u * 1500u) return 0u;
+        return 7u;
+      }
+      if (w == Win::obsv) {
+        if (off == kChStatus) return kChDone;
+        if (off == kChRdata0) return m->obsRdata0;
+      }
+      return 0u;
+    }
+    static void wr(void *p, Win w, uint32_t off, uint32_t v)
+    {
+      auto *m = static_cast<MockV8 *>(p);
+      if (w == Win::obsv && off == kChCmd) {
+        m->obsLastCmdOff = off;
+        m->obsLastCmdVal = v;
+      }
+    }
+    static void delay(void *, uint32_t) {}
+    static uint64_t now(void *) { return 0; }
+  } v8;
+  Io v8Io{&v8, MockV8::rd, MockV8::wr, MockV8::delay, MockV8::now};
+  Adc v8Adc;
+  check(v8Adc.find(v8Io) == Err::none, "spmi v8 adc find");
+  check(v8Adc.arbiter.v8 && !v8Adc.arbiter.v7 && v8Adc.arbiter.count == 2048u, "spmi v8 arbiter detect");
+  check(v8Adc.where.apid == 1500 && v8Adc.where.owner == 0 && v8Adc.where.entries == 2u, "spmi v8 ee0 apid preference");
+  check(v8Adc.bus.directObsv && v8Adc.bus.apid == 1500, "spmi v8 directObsv enabled");
+  uint8_t buf[2]{};
+  check(v8Adc.bus.read(kRegType, buf, 2) == Err::none, "spmi v8 directObsv read apid>=1024");
+  check(v8.obsLastCmdOff == kChCmd && buf[0] == 0x78 && buf[1] == 0x56, "spmi v8 directObsv offset 0 & payload");
+
   if (!failures) std::printf("channels: ok\n");
   return failures != 0;
 }

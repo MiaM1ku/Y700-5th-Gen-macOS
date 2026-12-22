@@ -114,6 +114,7 @@ def main() -> None:
                 " sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1"
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
+                " baldur-thermal=1 baldur-cpufreq=1"
                 if project_image else ""
             )
         ),

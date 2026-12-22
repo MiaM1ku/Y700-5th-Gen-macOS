@@ -50,7 +50,7 @@ constexpr int32_t kMinMilliC = -40000, kMaxMilliC = 125000;
 // The windows: core, cnfg and obsv as above (obsv: EE 0's 1024 observer channels), chnl = the read/write channel page of the ADC
 // SDAM's APID only (mapped by the caller after find()). rd/wr take a window and a byte offset into it; wr is only ever used on obsv
 // (a read command) and chnl. delayUs waits at least that long (it may sleep); nowUs is a monotonic clock.
-enum class Win : uint8_t { core, cnfg, obsv, chnl };
+enum class Win : uint8_t { core, cnfg, obsv, chnl, map };
 struct Io {
   void *ctx;
   uint32_t (*rd)(void *ctx, Win w, uint32_t offset);
@@ -112,13 +112,21 @@ inline const char *errName(Err e)
 struct Arbiter {
   uint32_t version = 0, count = 0;
   bool v7 = false;
+  bool v8 = false;
 };
 inline Arbiter readArbiter(const Io &io)
 {
   Arbiter a;
   a.version = io.rd(io.ctx, Win::core, 0);
-  a.count = io.rd(io.ctx, Win::core, 4) & 0x7ffu;
-  a.v7 = (a.version >> 28) == 7 && a.count && a.count <= kMaxApids;
+  const uint32_t feat = io.rd(io.ctx, Win::core, 4);
+  const uint32_t major = (a.version >> 28) & 0xfu;
+  if (major >= 8u) {
+    a.count = feat & 0x1fffu;
+    a.v8 = a.count && a.count <= sm8850::kMaxApids;
+  } else {
+    a.count = feat & 0x7ffu;
+    a.v7 = major == 7u && a.count && a.count <= kMaxApids;
+  }
   return a;
 }
 
@@ -128,12 +136,17 @@ struct Apid {
   unsigned entries = 0;   // map entries with this PPID
 };
 // The APID of a PPID; an entry owned by EE 0 wins (Linux's choice for its writes).
+// Supports both SPMI arbiter v7 (APID map in core+0x2000, ppid = map>>8) and
+// SPMI arbiter v8 (separate chnl_map window Win::map, ppid = map&0xfff).
 inline Apid findApid(const Io &io, const Arbiter &a, uint16_t ppid)
 {
   Apid f;
-  for (uint32_t i = 0; a.v7 && i < a.count; ++i) {
-    const uint32_t map = io.rd(io.ctx, Win::core, kApidMap + 4 * i);
-    if (!map || ((map >> 8) & 0xfffu) != ppid) continue;
+  if (!a.v7 && !a.v8) return f;
+  for (uint32_t i = 0; i < a.count; ++i) {
+    const uint32_t map = a.v8 ? io.rd(io.ctx, Win::map, 4 * i) : io.rd(io.ctx, Win::core, kApidMap + 4 * i);
+    if (!map || map == 0xffffffffu) continue;
+    const uint32_t entryPpid = a.v8 ? (map & 0xfffu) : ((map >> 8) & 0xfffu);
+    if (entryPpid != ppid) continue;
     ++f.entries;
     const uint32_t owner = io.rd(io.ctx, Win::cnfg, 4 * i) & 7u;
     if (f.apid < 0 || (owner == 0 && f.owner != 0)) {
@@ -150,6 +163,7 @@ struct Bus {
   Io io{};
   int apid = -1;
   bool writes = false;
+  bool directObsv = false;   // true on SPMI v8 when Win::obsv is mapped directly to apid's observer channel
   uint32_t lastStatus = 0;
   uint32_t reads = 0, writeCount = 0;
 
@@ -164,8 +178,9 @@ struct Bus {
   // Serialize the transaction with other users of the PMIC arbiter.
   Err readApid(int a, unsigned reg, uint8_t *buf, unsigned bytes)
   {
-    if (a < 0 || uint32_t(a) >= kMaxApids || !bytes || bytes > 8 || reg + bytes > 0x100) return Err::refused;
-    const uint32_t ch = kObsvStride * uint32_t(a);
+    const uint32_t apidLimit = directObsv ? sm8850::kMaxApids : kMaxApids;
+    if (a < 0 || uint32_t(a) >= apidLimit || !bytes || bytes > 8 || reg + bytes > 0x100) return Err::refused;
+    const uint32_t ch = directObsv ? 0u : (kObsvStride * uint32_t(a));
     uint32_t st = 0;
     const sm8750spmi::Result r = sm8750spmi::read([&](uint32_t off) { return io.rd(io.ctx, Win::obsv, ch + off); },
                                                 [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Win::obsv, ch + off, v); },
@@ -252,10 +267,11 @@ class Adc {
   {
     bus.io = io;
     arbiter = readArbiter(io);
-    if (!arbiter.v7) return stop(Err::notArbiterV7);
+    if (!arbiter.v7 && !arbiter.v8) return stop(Err::notArbiterV7);
     where = findApid(io, arbiter, kAdcPpid);
     if (where.apid < 0) return stop(Err::noApid);
     bus.apid = where.apid;
+    bus.directObsv = arbiter.v8;
     if (where.owner != 0) return stop(Err::notOwned);
     return Err::none;
   }

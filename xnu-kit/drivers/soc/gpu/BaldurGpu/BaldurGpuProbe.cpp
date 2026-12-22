@@ -23,6 +23,7 @@
 
 #include "BaldurGen8Regs.h"
 #include "BaldurPowerProto.h"
+#include "BaldurGpuDiag.h"
 
 using namespace opd2515_gen8;
 
@@ -624,29 +625,9 @@ int arcIndex(const ArcRail &a, uint32_t lvl, bool clamp) {
     return (clamp && a.count) ? static_cast<int>(a.count - 1) : -1;
 }
 
-// ---- Alor (SM8845P / Adreno 829) OPP & BW tables (verified from capture/live.dts:15993-16153) ----
-struct GpuOpp { uint32_t mhz, level, kbps, acd; };
-constexpr GpuOpp kAlorGpuOpps[] = {
-    { 160,  50,  2136718, 0x00000000u },
-    { 191,  51,  2136718, 0x00000000u },
-    { 222,  52,  2136718, 0x00000000u },
-    { 282,  54,  5285156, 0xca2e5ffdu },
-    { 342,  56,  5285156, 0xe22a5ffdu },
-    { 382,  60,  5285156, 0xa22c5ffdu },
-    { 422,  64,  6074218, 0xa22c5ffdu },
-    { 461,  76,  6074218, 0xe82e5ffdu },
-    { 500,  80,  6074218, 0xe82c5ffdu },
-    { 578, 128,  6074218, 0xc02c5ffdu },
-    { 646, 144,  8171875, 0xc02c5ffdu },
-    { 726, 192,  8171875, 0x882f5ffdu },
-    { 826, 224, 12449218, 0xa82c5ffdu },
-    { 902, 256, 12449218, 0xa82b5ffdu },
-    {1000, 384, 16500000, 0x882a5ffdu },
-    {1050, 416, 20832031, 0x88295ffdu },
-};
-
+// ---- SM8850 (kaanapali / baldur) Adreno 840v2 OPP & BW tables (verified from boards/baldur/live-fdt.dtb) ----
 struct GmuOpp { uint32_t mhz, level; };
-constexpr GmuOpp kAlorGmuOpps[] = {
+constexpr GmuOpp kBaldurGmuOpps[] = {
     {475,  56},
     {575,  64},
     {700, 128},
@@ -658,13 +639,15 @@ constexpr unsigned kCxMax = 6;
 constexpr unsigned kBwMax = 16;
 constexpr unsigned kBwWords = 160;
 
-uint32_t gGpuMhz[kGxMax], gGpuLevel[kGxMax], gGpuKbps[kGxMax];
+uint32_t gGpuMhz[kGxMax], gGpuLevel[kGxMax], gGpuKbps[kGxMax], gGpuAcd[kGxMax];
 uint32_t gGxVotes[kGxMax], gDepVotes[kGxMax], gCxVotes[kCxMax], gBwKbps[kBwMax];
 unsigned gNumGpu = 0, gNumGmu = 0, gNumBw = 0;
+uint32_t gSpeedBin = 0, gBinIdx = 0;
+uint32_t gUiFloorOpp = 10u; // resolved dynamically to ~578 MHz after buildHfiTables()
 volatile uint32_t gCurGpuOpp = 0, gCurGpuMhz = 0, gCurGpuBwKbps = 0;
 volatile bool gApiUp = false;
 volatile uint32_t gLastFence = 0;
-uint32_t gFixedGpuOpp = 5u;
+uint32_t gFixedGpuOpp = 10u; // resolved dynamically to ~578 MHz unless pinned by gpu-opp=N
 IOLock *gHfiLock = nullptr;
 bool gHfiQuiet = false;
 volatile uint32_t gGpuDcvsWant = 0u;
@@ -678,9 +661,9 @@ uint64_t gDcvsLastAbs       = 0ULL;
 uint32_t gDcvsLastFence     = 0u;
 uint32_t gDcvsThermCnt      = 0u;
 uint32_t gDcvsProfileGen    = 0u;
-// Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS (E3-verified -768.9 mW mean / -731.0 mW med on gpu_bw_30s)
+// Wave 3B T1.3: CX-domain GBIF/GBIF_PWR counters & decoupled BW-DCVS
 volatile uint32_t gGpuBwDcvsOn       = 1u;
-volatile uint32_t gGpuBwGxFloorOpp   = 10u; // 826 MHz (stock Android gpu_bw_30s freq)
+volatile uint32_t gGpuBwGxFloorOpp   = 13u; // resolved dynamically to ~826 MHz after buildHfiTables()
 volatile uint32_t gCurGpuBwIdx       = 0u;
 volatile uint32_t gLastGpuVotedAb    = 0u;
 opd2515_power::GpuBwDcvsState gBwDcvs = {};
@@ -710,26 +693,53 @@ bool buildHfiTables() {
     const ArcRail *sec = arcRead(gmxc, false) ? &gmxc : &mx;
     (void)arcRead(gbx, false);
 
+    // Read SM8850 QFPROM gpu_speed_bin@142 (reg=<0x142 0x2>, bits=<3 9>, read-only)
+    gSpeedBin = 0u;
+    gBinIdx = 0u;
+    {
+        const vm_offset_t qfp = baldur_io_map(opd2515_power::kBaldurQfpromPhys,
+                                              opd2515_power::kBaldurQfpromSize, VM_WIMG_IO);
+        if (qfp) {
+            const uint32_t word140 = rd32(qfp + opd2515_power::kBaldurSpeedBinWordOff);
+            gSpeedBin = opd2515_power::baldurDecodeGpuSpeedBin(word140);
+            baldur_io_unmap(qfp, opd2515_power::kBaldurQfpromSize);
+        }
+    }
+    int32_t binOverride = -1;
+    (void)PE_parse_boot_argn("baldur-gpu-bin", &binOverride, sizeof(binOverride));
+    const uint32_t activeOpps = opd2515_power::baldurSelectGpuOppCount(gSpeedBin, binOverride, &gBinIdx);
+
     gNumGpu = 1;
     gNumBw = 1;
-    gGpuMhz[0] = gGpuLevel[0] = gGpuKbps[0] = 0;
+    gGpuMhz[0] = gGpuLevel[0] = gGpuKbps[0] = gGpuAcd[0] = 0;
     gBwKbps[0] = 0;
-    for (unsigned i = 0; i < sizeof(kAlorGpuOpps) / sizeof(kAlorGpuOpps[0]) && gNumGpu < kGxMax; ++i) {
-        if (arcIndex(gfx, kAlorGpuOpps[i].level, false) < 0) {
-            IOLog("BALDUR-GPU: skipping OPP %u MHz (level %u not in gfx.lvl)\n",
-                  kAlorGpuOpps[i].mhz, kAlorGpuOpps[i].level);
+    for (unsigned i = 0; i < activeOpps && i < opd2515_power::kBaldurGpuOppMaxCount && gNumGpu < kGxMax; ++i) {
+        const auto &opp = opd2515_power::kBaldurGpuOppsAll[i];
+        if (arcIndex(gfx, opp.level, false) < 0) {
+            IOLog("BaldurGpu: skipping OPP %u MHz (level 0x%x not in gfx.lvl)\n", opp.mhz, opp.level);
             continue;
         }
-        gGpuMhz[gNumGpu] = kAlorGpuOpps[i].mhz;
-        gGpuLevel[gNumGpu] = kAlorGpuOpps[i].level;
-        gGpuKbps[gNumGpu] = kAlorGpuOpps[i].kbps;
+        gGpuMhz[gNumGpu]   = opp.mhz;
+        gGpuLevel[gNumGpu] = opp.level;
+        gGpuKbps[gNumGpu]  = opp.kbps;
+        gGpuAcd[gNumGpu]   = opp.acd;
         ++gNumGpu;
     }
     if (gNumGpu <= 1) {
-        IOLog("BALDUR-GPU: no GPU OPPs matched gfx.lvl!\n");
+        IOLog("BaldurGpu: no GPU OPPs matched gfx.lvl!\n");
         return false;
     }
-    // Exact 11-level Alor DT qcom,bus-table-ddr (live.dts:15959, verified in msm_kgsl.ko)
+    // Resolve SM8850 UI floor (~578 MHz) and BW-DCVS GX floor (~826 MHz) dynamically from active OPPs
+    gUiFloorOpp = opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1u, 578u);
+    __atomic_store_n(&gGpuBwGxFloorOpp,
+                     opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1u, 826u), __ATOMIC_RELEASE);
+    IOLog("BaldurGpu: QFPROM speed_bin=0x%x override=%d -> bin=%u (%u OPPs, %u..%u MHz, ui_floor=%u/%uMHz bw_floor=%u/%uMHz)\n",
+          gSpeedBin, binOverride, gBinIdx, gNumGpu - 1u, gGpuMhz[1], gGpuMhz[gNumGpu - 1u],
+          gUiFloorOpp, gGpuMhz[gUiFloorOpp],
+          __atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE),
+          gGpuMhz[__atomic_load_n(&gGpuBwGxFloorOpp, __ATOMIC_ACQUIRE)]);
+
+    // Exact 12-level SM8850 DT qcom,bus-table-ddr (0..20832031 kB/s)
     gNumBw = 0;
     for (unsigned i = 0; i < opd2515_power::kAlorBusTableDdrCount && gNumBw < kBwMax; ++i) {
         gBwKbps[gNumBw++] = opd2515_power::kAlorBusTableDdr[i];
@@ -758,10 +768,10 @@ bool buildHfiTables() {
     gNumGmu = 1;
     gCxVotes[0] = (static_cast<uint32_t>(cx.level[0]) << 16) |
                   (static_cast<uint32_t>(arcIndex(mx, cx.level[0], true)) << 8);
-    for (unsigned i = 0; i < sizeof(kAlorGmuOpps) / sizeof(kAlorGmuOpps[0]) && gNumGmu < kCxMax; ++i, ++gNumGmu) {
-        const int p = arcIndex(cx, kAlorGmuOpps[i].level, false);
+    for (unsigned i = 0; i < sizeof(kBaldurGmuOpps) / sizeof(kBaldurGmuOpps[0]) && gNumGmu < kCxMax; ++i, ++gNumGmu) {
+        const int p = arcIndex(cx, kBaldurGmuOpps[i].level, false);
         if (p < 0) {
-            IOLog("OPD2515-GPU: cx.lvl missing level %u (GMU %u MHz)\n", kAlorGmuOpps[i].level, kAlorGmuOpps[i].mhz);
+            IOLog("BaldurGpu: cx.lvl missing level %u (GMU %u MHz)\n", kBaldurGmuOpps[i].level, kBaldurGmuOpps[i].mhz);
             return false;
         }
         const int s = arcIndex(mx, cx.level[p], true);
@@ -786,7 +796,7 @@ bool buildHfiTables() {
     gPerfMsg[at++] = 0;
     for (unsigned i = 1; i < gNumGmu; ++i) {
         gPerfMsg[at++] = gCxVotes[i];
-        gPerfMsg[at++] = kAlorGmuOpps[i - 1].mhz * 1000u;
+        gPerfMsg[at++] = kBaldurGmuOpps[i - 1].mhz * 1000u;
     }
     gPerfWords = at;
 
@@ -1684,10 +1694,13 @@ static bool sendAopAcdQmp(bool enable) {
 
 __attribute__((noinline))
 static bool sendHfiAcdInit() {
-    uint32_t acdLvls[17] = {};
-    constexpr unsigned kCount = sizeof(kAlorGpuOpps) / sizeof(kAlorGpuOpps[0]);
-    for (unsigned i = 0; i < kCount && i < 17u; ++i) acdLvls[i] = kAlorGpuOpps[i].acd;
-    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, kCount);
+    if (gNumGpu <= 1u) return false;
+    uint32_t acdLvls[kGxMax] = {};
+    const unsigned count = gNumGpu - 1u;
+    for (unsigned i = 0; i < count && i < kGxMax; ++i) {
+        acdLvls[i] = gGpuAcd[i + 1u];
+    }
+    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, count);
     if (n == 0u) return false;
 
     // Strict Gen8 order (msm_kgsl.ko gen8_hfi_send_acd_feature_ctrl 0x5bfa4, reversed vs A6xx):
@@ -1740,14 +1753,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
 }
 
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
-    uint32_t bwIdx = 0u;
-    if (opp < gNumGpu) {
-        for (unsigned i = 1u; i < gNumBw; ++i) {
-            if (gBwKbps[i] == gGpuKbps[opp]) { bwIdx = i; break; }
-            if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
-        }
-    }
-    return bwIdx;
+    if (opp < 1u || opp >= gNumGpu) return 0u;
+    return opd2515_power::baldurBwIdxForKbps(gBwKbps, gNumBw, gGpuKbps[opp]);
 }
 
 __attribute__((noinline))
@@ -1822,7 +1829,7 @@ void gpuDcvsEnable() {
     gWlogQuiet = prevQ;
     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
     if (cur < 1u || cur >= gNumGpu) cur = gFixedGpuOpp;
-    gDcvs.init(cur, gNumGpu - 1u, gFixedGpuOpp);
+    gDcvs.init(cur, gNumGpu - 1u, gUiFloorOpp);
     gBwDcvs.init();
     gpuGbifReadCounters(gGbifLast);
     gDcvsLastBusyTicks = gpuReadBusyTicks();
@@ -2119,10 +2126,7 @@ bool gmuUp(uint32_t speed) {
         return false;
     }
 
-    uint32_t bwIdx = 0u;
-    for (unsigned i = 1; i < gNumBw; ++i) {
-        if (gBwKbps[i] == gGpuKbps[speed]) bwIdx = i;
-    }
+    const uint32_t bwIdx = gpuDefaultBwIdxForOpp(speed);
     const bool abq = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t maxIb = (gNumBw > 1u) ? gBwKbps[gNumBw - 1u] : opd2515_power::kAdrenoGen8MaxDdrIbKbps;
     uint32_t vote[4] = {0, 1, speed, opd2515_power::adrenoGmuBwVoteWord(bwIdx, gBwKbps[bwIdx], false, abq, maxIb)};
@@ -2289,10 +2293,11 @@ constexpr uint32_t kTest2Off              = 0x1010u;
 constexpr uint32_t kTest1Val              = 0x0829f001u;
 constexpr uint32_t kTest2Val              = 0x08291b02u;
 
-// Exact 51-entry gen8_9_0_nonctxt_regs extracted from OPD2515 ColorOS msm_kgsl.ko (.rodata+0x16bf0).
-// Note key Adreno 829 differences vs Adreno 840: 0x8e01=0x20, 0x8e09=0x02600000 (18 MiB GMEM), 0xae09=0x00c21800.
+// Adreno 840v2 (gen8_2_1, SM8850) non-context registers verified against Linux a840_nonctxt_regs
+// and refs/UniXNU-pudding/scripts/pudding_gpu.c:3409-3460 (including SP_CHICKEN_BITS=0x05000000,
+// SP_CHICKEN_BITS_2=0x00c21800, SP_CHICKEN_BITS_4=0x00000002).
 struct NonCtxtReg { uint32_t reg, val, pipes; };
-constexpr NonCtxtReg kGen890NonCtxt[] = {
+constexpr NonCtxtReg kGen821NonCtxt[] = {
     {0x00000008u, 0x22122212u, 0x1u},
     {0x00000010u, 0x00000030u, 0x1u},
     {0x00000011u, 0x00000030u, 0x1u},
@@ -2301,9 +2306,10 @@ constexpr NonCtxtReg kGen890NonCtxt[] = {
     {0x0000007du, 0x70809060u, 0x1u},
     {0x0000007eu, 0x30000000u, 0x1u},
     {0x0000009du, 0x00000040u, 0x1u},
-    {0x0000ae03u, 0x04000000u, 0x1u},
+    {0x0000ae03u, 0x05000000u, 0x1u},
     {0x0000ae05u, 0x00000008u, 0x1u},
-    {0x0000ae09u, 0x00c20800u, 0x1u},
+    {0x0000ae09u, 0x00c21800u, 0x1u},
+    {0x0000ae0bu, 0x00000002u, 0x1u},
     {0x00000440u, 0x00000001u, 0x1u},
     {0x00000500u, 0x00000001u, 0x1u},
     {0x000005ecu, 0x00000001u, 0x1u},
@@ -2422,6 +2428,7 @@ uint32_t gCurSpace = kSpaceKernel;
 volatile uint32_t gRestartLost = 0;
 volatile uint32_t gRestartDone = 0;
 volatile SharedStatLine *gStatLine = nullptr;
+volatile BaldurFencePage *gFencePage = nullptr;
 volatile uint32_t gStatSeq = 0;
 
 volatile uint32_t gIrqActive = 0, gIrqCount = 0, gIrqStatus = 0, gIrqMasked = 0, gSpuriousIrqStreak = 0;
@@ -2429,25 +2436,43 @@ bool gIrqAttached = false;
 int gFenceEvent = 0;
 
 void statPublish() {
-    volatile SharedStatLine *p = __atomic_load_n(&gStatLine, __ATOMIC_ACQUIRE);
-    if (!p) return;
-    const uint32_t s = __atomic_add_fetch(&gStatSeq, 2u, __ATOMIC_ACQ_REL) - 1u;  // odd while updating
-    p->seq = s;
-    __asm__ volatile("dmb ishst" ::: "memory");
     const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
     const volatile uint32_t *fv = gFenceView;
     const uint32_t retired = (up && fv) ? fv[kFenceOff / 4u] : 0u;
     const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
-    p->flags = up ? 1u : 2u;  // bit 0 = IRQ retire active, bit 1 = poisoned/down
-    p->submitted = issued;
-    p->global_retired = retired;
-    p->ring_retired[0] = retired;
-    p->ring_retired[1] = retired;
-    p->fault_epoch = __atomic_load_n(&gRestartLost, __ATOMIC_ACQUIRE);
-    p->suspends = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
-    p->recovery_epoch = p->suspends;
-    __asm__ volatile("dmb ishst" ::: "memory");
-    p->seq = s + 1u;  // even = stable
+    const uint32_t lost = __atomic_load_n(&gRestartLost, __ATOMIC_ACQUIRE);
+    const uint32_t back = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
+
+    volatile SharedStatLine *p = __atomic_load_n(&gStatLine, __ATOMIC_ACQUIRE);
+    if (p) {
+        const uint32_t s = __atomic_add_fetch(&gStatSeq, 2u, __ATOMIC_ACQ_REL) - 1u;  // odd while updating
+        p->seq = s;
+        __asm__ volatile("dmb ishst" ::: "memory");
+        p->flags = up ? 1u : 2u;  // bit 0 = IRQ retire active, bit 1 = poisoned/down
+        p->submitted = issued;
+        p->global_retired = retired;
+        p->ring_retired[0] = retired;
+        p->ring_retired[1] = retired;
+        p->fault_epoch = lost;
+        p->suspends = back;
+        p->recovery_epoch = back;
+        __asm__ volatile("dmb ishst" ::: "memory");
+        p->seq = s + 1u;  // even = stable
+    }
+
+    // Also update NativeAdrenoAbiFencePage ('FNC1' v2) for upstream UniXNU Turnip patch 0050.
+    volatile BaldurFencePage *fp = __atomic_load_n(&gFencePage, __ATOMIC_ACQUIRE);
+    if (fp) {
+        uint32_t flags = 0u;
+        if (!up) flags |= kBaldurFenceFlagLost;
+        if (!gIrqAttached || __atomic_load_n(&gIrqMasked, __ATOMIC_ACQUIRE) != 0u) {
+            flags |= kBaldurFenceFlagPolling;
+        }
+        const uint32_t epoch = 1u + lost + back;
+        __atomic_store_n(&fp->retired, retired, __ATOMIC_RELEASE);
+        __atomic_store_n(&fp->flags, flags, __ATOMIC_RELEASE);
+        __atomic_store_n(&fp->epoch, epoch, __ATOMIC_RELEASE);
+    }
 }
 
 // Lock-free display fence-watch hook (mirrors Adreno740 M4.8 Component C):
@@ -2766,7 +2791,7 @@ bool coreEnsureOobLocked() {
 
 // Gen8 CP power-up register restore list at kPwrupIova (used by SQE on IFPC exit).
 static constexpr uint16_t kIfpcPairRegs[] = {
-    0x440, 0x5ec, 0xae02, 0xae03, 0xae05, 0xae08, 0xae09, 0xae0a, 0xae0f, 0x500, 0x58f,
+    0x440, 0x5ec, 0xae02, 0xae03, 0xae05, 0xae08, 0xae09, 0xae0a, 0xae0b, 0xae0f, 0x500, 0x58f,
     0xae6c, 0xae73, 0xae74, 0xae76, 0xae12, 0xae13, 0x8b6,
 };
 static constexpr uint16_t kPwrPairRegs[] = {
@@ -3297,15 +3322,15 @@ void coreProgramRegs(bool enableProtect) {
     }
     W_G(UCHE_CLIENT_PF, (1u << 7) | 1u);
 
-    // gen8_9_0_nonctxt_regs per pipe
-    constexpr unsigned kNonCtxtCount = sizeof(kGen890NonCtxt) / sizeof(kGen890NonCtxt[0]);
+    // Adreno 840v2 (gen8_2_1) non-context registers per pipe
+    constexpr unsigned kNonCtxtCount = sizeof(kGen821NonCtxt) / sizeof(kGen821NonCtxt[0]);
     for (uint32_t pipe = kPipeNone; pipe <= kPipeDdeBv; ++pipe) {
         if (pipe == kPipeLpac) continue;
         aperture(pipe);
         for (unsigned i = 0; i < kNonCtxtCount; ++i) {
-            if (kGen890NonCtxt[i].pipes & (1u << pipe)) {
-                wlog(gGpu + 4UL * kGen890NonCtxt[i].reg, kGpuPhys + 4UL * kGen890NonCtxt[i].reg,
-                     "nonctxt", kGen890NonCtxt[i].val);
+            if (kGen821NonCtxt[i].pipes & (1u << pipe)) {
+                wlog(gGpu + 4UL * kGen821NonCtxt[i].reg, kGpuPhys + 4UL * kGen821NonCtxt[i].reg,
+                     "nonctxt", kGen821NonCtxt[i].val);
             }
         }
     }
@@ -3339,8 +3364,12 @@ void coreProgramRegs(bool enableProtect) {
         if (pipe == kPipeLpac) continue;
         aperture(pipe);
         W_G(CP_APRIV_CNTL_PIPE, pipe == kPipeBr ? 0x6fu : 0x0fu);
+        // Enable per-pipe CP interrupt & HW fault status reporting (verified against Linux a8xx / pudding_gpu.c:3573)
+        W_G(CP_INTERRUPT_STATUS_MASK_PIPE, 0x07e83f7fu);
+        W_G(CP_HW_FAULT_STATUS_MASK_PIPE, 0x0000077fu);
     }
     aperture(kPipeNone);
+    W_G(CP_INTERRUPT_STATUS_MASK_GLOBAL, 0x007f007fu);
     wlogG64(CP_SQE_INSTR_BASE, "CP_SQE_INSTR_BASE", kSqeIova);
     wlogG64(CP_RB_BASE, "CP_RB_BASE", kRingIova);
     W_G(CP_RB_CNTL, 12u | (2u << 8));
@@ -3821,7 +3850,6 @@ uint32_t gCcProbeK[4] = { 0u, 0u, 0u, 0u };
 // non-shareable non-cacheable (control) vs write-back inner-shareable (kPteCoreWb) pages.
 // Enables gCcLive = 7 (owned BOs coherent + RO/RW imports hardware-snooped) ONLY when hardware snooping is proven.
 __attribute__((noinline))
-__attribute__((noinline))
 void gpuCcProbe() {
     uint32_t ccArg = 2u;
     (void)PE_parse_boot_argn("iceagx_cc", &ccArg, sizeof(ccArg));
@@ -4060,8 +4088,8 @@ void runGpuProbe(void *arg, wait_result_t) {
 
     // Step 2: Stage 4.2 (GMU/HFI/OOB) + Stage 4.3 (3D Core) + Stage 4.4 (Persistent Service)
     {
-        uint32_t oppSpeed = (mode >= 7) ? 5u : 1u;
-        (void)PE_parse_boot_argn("gpu-opp", &oppSpeed, sizeof(oppSpeed));
+        uint32_t oppSpeed = (mode >= 7) ? gUiFloorOpp : 1u;
+        const bool oppPinned = PE_parse_boot_argn("gpu-opp", &oppSpeed, sizeof(oppSpeed));
         if (gNumGpu > 1) {
             if (oppSpeed < 1u) oppSpeed = 1u;
             if (oppSpeed >= gNumGpu) oppSpeed = gNumGpu - 1u;
@@ -4103,10 +4131,27 @@ void runGpuProbe(void *arg, wait_result_t) {
                     __atomic_store_n(&gApiUp, true, __ATOMIC_RELEASE);
                     statPublish();
                     gpuCcProbe();
-                    IOLog("OPD2515-GPU: === Stage 4.4 PERSISTENT SERVICE LIVE (chip=0x%08x opp=%u/%uMHz fence=%u cc=%u) ===\n",
-                          gChipId, oppSpeed, gGpuMhz[oppSpeed], gLastFence, __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE));
-                    sm8845_usbcon_printf("\r\n[gpu] Stage 4.4 LIVE (chip=0x%08x opp=%u/%uMHz cc=%u)\r\n",
-                                         gChipId, oppSpeed, gGpuMhz[oppSpeed], __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE));
+
+                    // Prime TSENS5 GPU die temp and enable dynamic GPU DCVS by default unless
+                    // pinned with gpu-opp=N or explicitly disabled with gpu-dcvs=0.
+                    // IFPC stays opt-in via gpu-ifpc=1 so existing boot stability cannot regress.
+                    const int32_t initTemp = opd2515_thermal_get_gpu_deci();
+                    uint32_t dcvsBoot = oppPinned ? 0u : 1u;
+                    uint32_t ifpcBoot = 0u;
+                    (void)PE_parse_boot_argn("gpu-dcvs", &dcvsBoot, sizeof(dcvsBoot));
+                    (void)PE_parse_boot_argn("gpu-ifpc", &ifpcBoot, sizeof(ifpcBoot));
+                    if (dcvsBoot != 0u) {
+                        __atomic_store_n(&gGpuDcvsWant, 1u, __ATOMIC_RELEASE);
+                    }
+                    if (ifpcBoot != 0u && gIfpcArmed) {
+                        __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
+                    }
+
+                    IOLog("BaldurGpu: === Stage 4.4 PERSISTENT SERVICE LIVE (chip=0x%08x bin=%u/0x%x opp=%u/%uMHz max=%uMHz dcvs=%u ifpc=%u/%u cc=%u temp=%d.%dC fence=%u) ===\n",
+                          gChipId, gBinIdx, gSpeedBin, oppSpeed, gGpuMhz[oppSpeed], gGpuMhz[gNumGpu - 1u],
+                          dcvsBoot ? 1u : 0u, (ifpcBoot && gIfpcArmed) ? 1u : 0u, gIfpcArmed ? 1u : 0u,
+                          __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE),
+                          initTemp / 10, (initTemp < 0 ? -initTemp : initTemp) % 10, gLastFence);
                     (void)opd2515_agx_publish("baldur-a840");
 
                     // Stay alive permanently serving AGXAccelerator; also runs hot-toggle GPU DCVS (16ms) & 2s watchdog.
@@ -4702,6 +4747,55 @@ void opd2515_gpu_agx_stat(void *line) {
     statPublish();
 }
 
+void baldur_gpu_agx_fence_page(void *page) {
+    if (!page) return;
+    BaldurFencePage *fp = static_cast<BaldurFencePage *>(page);
+    fp->reserved = 0u;
+    fp->version = kBaldurFencePageVersion;
+    fp->epoch = 1u;
+    fp->flags = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) ? 0u : kBaldurFenceFlagLost;
+    fp->retired = (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
+    __atomic_store_n(&fp->magic, kBaldurFencePageMagic, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFencePage, fp, __ATOMIC_RELEASE);
+    statPublish();
+}
+
+void baldur_gpu_wake_dcvs(void) {
+    if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) < gUiFloorOpp) {
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    }
+}
+
+uint32_t baldur_gpu_levels_khz(uint32_t *khz, uint32_t capacity) {
+    if (gNumGpu <= 1u) return 0u;
+    const uint32_t count = gNumGpu - 1u;
+    if (khz && capacity > 0u) {
+        const uint32_t n = (count < capacity) ? count : capacity;
+        for (uint32_t i = 0u; i < n; ++i) {
+            khz[i] = gGpuMhz[i + 1u] * 1000u;
+        }
+    }
+    return count;
+}
+
+void adreno830_dcvs_park(void) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE) > 1u) {
+        if (gpuVoteOpp(1u, true, true)) {
+            gDcvs.curOpp = 1u;
+        }
+    }
+}
+
+void adreno830_dcvs_park_if_above(uint32_t requiredKhz) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return;
+    const uint32_t curMhz = __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE);
+    if (curMhz * 1000u > requiredKhz) {
+        adreno830_dcvs_park();
+    }
+}
+
 void opd2515_gpu_set_dcvs(int on) {
     __atomic_store_n(&gGpuDcvsWant, on ? 1u : 0u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
@@ -4747,6 +4841,35 @@ void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
     if (smmuReadable()) {
         out->cb0Fsr = rd32(gSmmu + smmuCb(0) + kCbFsr) & kFsrAll;
     }
+}
+
+void baldur_gpu_get_diag(BaldurGpuDiag *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    Opd2515GpuTelemetry gt = {};
+    opd2515_gpu_get_telemetry(&gt);
+    out->up        = gt.up;
+    out->chipId    = gChipId;
+    out->speedBin  = gSpeedBin;
+    out->binIdx    = gBinIdx;
+    out->oppCount  = (gNumGpu > 1u) ? (gNumGpu - 1u) : 0u;
+    out->curOpp    = gt.oppIdx;
+    out->curMhz    = __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE);
+    out->maxMhz    = (gNumGpu > 1u) ? gGpuMhz[gNumGpu - 1u] : 0u;
+    out->bwKbps    = gt.bwKbps;
+    out->busyPct   = gt.busyPct;
+    out->dcvsOn    = gt.dcvsOn;
+    out->ifpcOn    = gt.ifpcOn;
+    out->ifpcPct   = gt.ifpcPct;
+    out->ccLive    = __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE);
+    out->tempDeciC = opd2515_thermal_get_gpu_deci();
+    out->issued    = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    out->retired   = (gt.up && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
+    out->irqs      = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
+    out->cb0Fsr    = gt.cb0Fsr;
+    out->acdArmed  = __atomic_load_n(&gGpuAcdArmed, __ATOMIC_ACQUIRE);
+    out->llccOn    = __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE);
+    out->gxOn      = gt.gxOn;
 }
 
 static volatile uint32_t gPendingGpuOpp = 0u;

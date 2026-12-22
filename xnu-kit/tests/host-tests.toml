@@ -2194,3 +2194,11 @@ MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings
   tests/metal/test_memory_reclaim.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "baldur-gpu-sm8850"
+paths = ["drivers/soc/gpu/BaldurGpu/", "drivers/soc/gpu/tests/baldur-gpu-sm8850.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/BaldurGpu -Idrivers/soc/gpu drivers/soc/gpu/tests/baldur-gpu-sm8850.cpp -o "$OUT/t"
+"$OUT/t"
+'''

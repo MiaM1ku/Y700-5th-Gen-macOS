@@ -452,7 +452,10 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
  char args[1024]={};size_t size=sizeof(args)-1;
  if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-free-wakeup=1"))return;
  const char *hz=strstr(args,"droidvm-display-hz=");
- const double refresh=1.0/(hz && atoi(hz+19)>=30 && atoi(hz+19)<=240?atoi(hz+19):120);
+ int hzVal=0;
+ if(hz)hzVal=atoi(hz+19);
+ else if((hz=strstr(args,"vsync=")))hzVal=atoi(hz+6);
+ const double refresh=1.0/(hzVal>=30 && hzVal<=240?hzVal:120);
  Class display=objc_getClass("CAWindowServerDisplay");
  static SEL wakeSel=sel_registerName("nextWakeupTime"),beginSel=sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
  Method wake=display?class_getInstanceMethod(display,wakeSel):nullptr,begin=display?class_getInstanceMethod(display,beginSel):nullptr;

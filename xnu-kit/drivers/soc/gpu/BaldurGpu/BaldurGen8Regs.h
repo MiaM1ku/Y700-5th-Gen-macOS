@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Adreno Gen8 (A8XX / Adreno 829 gen80900) register word offsets.
-// Verified against Mesa freedreno a6xx_gmu.xml, a6xx.xml, and OPD2515 msm_kgsl.ko.
+// Adreno Gen8 (A8XX / Adreno 840v2 gen80200, SM8850) register word offsets.
+// Verified against Mesa freedreno a6xx_gmu.xml, a6xx.xml, and SM8850 live-fdt.dtb.
 #pragma once
 
 #include <stdint.h>
@@ -39,8 +39,11 @@ constexpr uint32_t CP_PROTECT_STATUS_PIPE             = 0x0084f;
 constexpr uint32_t CP_PROTECT_GLOBAL_BASE             = 0x00850;
 constexpr uint32_t CP_PROTECT_PIPE_BASE               = 0x008a0;
 constexpr uint32_t CP_HW_FAULT_STATUS_PIPE            = 0x008b3;
+constexpr uint32_t CP_HW_FAULT_STATUS_MASK_PIPE       = 0x008b4;
 constexpr uint32_t CP_INTERRUPT_STATUS_GLOBAL         = 0x008b5;
+constexpr uint32_t CP_INTERRUPT_STATUS_MASK_GLOBAL    = 0x008b6;
 constexpr uint32_t CP_INTERRUPT_STATUS_PIPE           = 0x008b7;
+constexpr uint32_t CP_INTERRUPT_STATUS_MASK_PIPE      = 0x008b8;
 constexpr uint32_t CP_SQE_STATUS_PIPE                 = 0x008bb;
 constexpr uint32_t CP_PERFCTR_CP_SEL_BASE             = 0x008d0;
 

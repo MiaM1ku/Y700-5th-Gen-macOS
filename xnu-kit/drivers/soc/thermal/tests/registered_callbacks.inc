@@ -85,6 +85,18 @@ void IOSleep(unsigned)
     std::lock_guard<std::mutex> callback(remoteCpu->callback);
 }
 int cpuMode = 2;
+uint32_t bootArgSkipLegacy = 0, bootArgThermal = 0, bootArgCpufreq = 0;
+bool PE_parse_boot_argn(const char *name, void *buf, int len)
+{
+    if (!name || !buf || len < int(sizeof(uint32_t))) return false;
+    uint32_t val = 0;
+    if (std::strcmp(name, "baldur-skip-legacy") == 0) val = bootArgSkipLegacy;
+    else if (std::strcmp(name, "baldur-thermal") == 0) val = bootArgThermal;
+    else if (std::strcmp(name, "baldur-cpufreq") == 0) val = bootArgCpufreq;
+    else return false;
+    std::memcpy(buf, &val, sizeof(val));
+    return val != 0;
+}
 
 #include "../SchedulerCallbacks.inc"
 
@@ -99,7 +111,7 @@ void Dispatch::startStop()
 
 struct IOService { bool start(IOService *) { return true; } };
 struct Sm8750Thermal : IOService {
-    bool taskDemand = false, fastSwitchReady = true;
+    bool taskDemand = false, fastSwitchReady = true, polledDemandReady = false;
     bool start(IOService *);
     void startPolling() {}
     IOSimpleLock lock, lock1;
@@ -280,6 +292,61 @@ void testInputBoost()
     CHECK(hw.mmio == perf.levels[3].key);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
           perf.levels[3].khz);
+}
+
+void testBaldurBootArgGating()
+{
+    struct Reset {
+        ~Reset() {
+            bootArgSkipLegacy = 0;
+            bootArgThermal = 0;
+            bootArgCpufreq = 0;
+        }
+    } reset;
+
+    // 1. baldur-skip-legacy=1 alone skips driver start completely.
+    bootArgSkipLegacy = 1;
+    bootArgThermal = 0;
+    bootArgCpufreq = 0;
+    {
+        Sm8750Thermal hw;
+        installed = {};
+        CHECK(!hw.start(nullptr));
+        CHECK(!hw.taskDemand && !installed.csw);
+    }
+
+    // 2. baldur-skip-legacy=1 + baldur-thermal=1 allows SM8850 staged thermal bring-up.
+    bootArgThermal = 1;
+    {
+        Sm8750Thermal hw;
+        installed = {};
+        CHECK(hw.start(nullptr));
+        CHECK(hw.taskDemand && installed.csw != nullptr);
+        unregisterPerfcontrol();
+    }
+
+    // 3. baldur-skip-legacy=1 + baldur-cpufreq=1 allows SM8850 cpufreq+thermal start.
+    bootArgThermal = 0;
+    bootArgCpufreq = 1;
+    {
+        Sm8750Thermal hw;
+        hw.fastSwitchReady = false;
+        hw.polledDemandReady = true;
+        installed = {};
+        CHECK(hw.start(nullptr));
+        CHECK(hw.taskDemand && installed.csw != nullptr);
+        unregisterPerfcontrol();
+    }
+
+    // 4. Without fastSwitchReady or polledDemandReady, start succeeds without perfcontrol registration.
+    {
+        Sm8750Thermal hw;
+        hw.fastSwitchReady = false;
+        hw.polledDemandReady = false;
+        installed = {};
+        CHECK(hw.start(nullptr));
+        CHECK(!hw.taskDemand && installed.csw == nullptr);
+    }
 }
 
 }  // namespace registered_callbacks

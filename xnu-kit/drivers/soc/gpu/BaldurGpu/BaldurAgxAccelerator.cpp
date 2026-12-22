@@ -64,8 +64,10 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include "BaldurGpuDiag.h"
 #include <os/cpp_util.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -252,6 +254,7 @@ enum : uint32_t {
 	kAGXParamsHostImport = 1,       /* Query flag: BoImport pins the caller's pages */
 	kAGXParamsOwnedCoherent = 2,    /* Query flag: owned BOs may be mapped "cached" by the CPU (agx_owned_coherent) */
 	kAGXDeviceClientIova = 1,       /* GetDeviceInfo flag: the client chooses BO addresses */
+	kAGXDeviceCachedCoherent = 2,   /* GetDeviceInfo flag: hardware IO-coherency proven (Turnip 0005) */
 	kAGXQueues = 32,                /* queue ids 0..31 (0 open from the start); all ride the one ring */
 	/* KFP (6 Dec): the fast paths' wire (NativeMetal b17c4b7 abi.rs:36-48, 225-300; Adreno740 a8a41de NativeAdrenoABI.h) */
 	kAGXParamsSubmitManifest = 8,   /* Query flag: method 19 */
@@ -899,7 +902,7 @@ agx_owned_coherent(void)
 	static int cc = -1;
 
 	if (cc < 0) {
-		uint32_t v = 1;
+		uint32_t v = 2;
 
 		(void)PE_parse_boot_argn("iceagx_cc", &v, sizeof(v));
 		cc = v != 0 && agx_wc_explicit();
@@ -1199,6 +1202,7 @@ agx_clients_lock_get(void)
  * poll_status). Only the A840's connections (the stand-in has no interrupt to keep it current).
  */
 static IOBufferMemoryDescriptor * agx_stat_md;
+static IOBufferMemoryDescriptor * agx_fence_md;
 
 static IOBufferMemoryDescriptor *
 agx_stat_page(void)
@@ -1218,6 +1222,27 @@ agx_stat_page(void)
 		IOLockUnlock(agx_clients_lock);
 	}
 	return agx_stat_md;
+}
+
+/* Upstream UniXNU Turnip (0050-turnip-darwin-retired-fence-memstore.patch) read-only retired-fence page ('FN' / 'FNC1' v2). */
+static IOBufferMemoryDescriptor *
+agx_fence_page(void)
+{
+	if (agx_fence_md == NULL && agx_clients_lock_get() != NULL) {
+		IOLockLock(agx_clients_lock);
+		if (agx_fence_md == NULL) {
+			IOBufferMemoryDescriptor * md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut |
+			    kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
+
+			if (md != NULL) {
+				bzero(md->getBytesNoCopy(), PAGE_SIZE);
+				baldur_gpu_agx_fence_page(md->getBytesNoCopy());
+				agx_fence_md = md;
+			}
+		}
+		IOLockUnlock(agx_clients_lock);
+	}
+	return agx_fence_md;
 }
 
 /*
@@ -2136,6 +2161,17 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 		}
 		return kIOReturnSuccess;
 	}
+	if (type == kBaldurFencePageType) {
+		IOBufferMemoryDescriptor * page = gpu_ == &agx_a840 && !closed_ ? agx_fence_page() : NULL;
+
+		if (page == NULL) {
+			return kIOReturnUnsupported;
+		}
+		page->retain();
+		*memory = page;
+		*options = kIOMapReadOnly;
+		return kIOReturnSuccess;
+	}
 	IOLockLock(lock_);
 	if (closed_) {
 		r = kIOReturnNotReady;
@@ -2243,7 +2279,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		d.ubwc_swizzle = 6;
 		d.macrotile_mode = 1;
 		d.ubwc_version = 6;
-		d.flags = kAGXDeviceClientIova;
+		d.flags = kAGXDeviceClientIova | ((agx_cc_now() & 1u) != 0 ? kAGXDeviceCachedCoherent : 0u);
 		if (d.chip_id == 0) {
 			return kIOReturnNotReady;
 		}
@@ -3833,7 +3869,60 @@ AGXAccelerator::copyProperty(const char * key) const
 	return nm != NULL ? nm : IOService::copyProperty(key);
 }
 
-/* the whole table (IORegistryEntryCreateCFProperties): an agx-nmv2 process gets a copy with NativeMetal's two names */
+static void
+agx_set_u32(OSDictionary * table, const char * key, uint32_t value)
+{
+	OSNumber * n = OSNumber::withNumber(value, 32);
+
+	if (n != NULL) {
+		table->setObject(key, n);
+		n->release();
+	}
+}
+
+static void
+agx_set_i32(OSDictionary * table, const char * key, int32_t value)
+{
+	OSNumber * n = OSNumber::withNumber(static_cast<unsigned long long>(static_cast<int64_t>(value)), 64);
+
+	if (n != NULL) {
+		table->setObject(key, n);
+		n->release();
+	}
+}
+
+static void
+agx_attach_baldur_diag(OSDictionary * table)
+{
+	BaldurGpuDiag diag = {};
+
+	baldur_gpu_get_diag(&diag);
+	agx_set_u32(table, "BaldurGpuUp", diag.up);
+	agx_set_u32(table, "BaldurGpuChipId", diag.chipId);
+	agx_set_u32(table, "BaldurGpuSpeedBin", diag.speedBin);
+	agx_set_u32(table, "BaldurGpuBinIdx", diag.binIdx);
+	agx_set_u32(table, "BaldurGpuOppCount", diag.oppCount);
+	agx_set_u32(table, "BaldurGpuOpp", diag.curOpp);
+	agx_set_u32(table, "BaldurGpuFreqMhz", diag.curMhz);
+	agx_set_u32(table, "BaldurGpuMaxFreqMhz", diag.maxMhz);
+	agx_set_u32(table, "BaldurGpuBwKbps", diag.bwKbps);
+	agx_set_u32(table, "BaldurGpuBusyPct", diag.busyPct);
+	agx_set_u32(table, "BaldurGpuDcvs", diag.dcvsOn);
+	agx_set_u32(table, "BaldurGpuIfpc", diag.ifpcOn);
+	agx_set_u32(table, "BaldurGpuIfpcPct", diag.ifpcPct);
+	agx_set_u32(table, "BaldurGpuCcLive", diag.ccLive);
+	agx_set_i32(table, "BaldurGpuTempDeciC", diag.tempDeciC);
+	agx_set_u32(table, "BaldurGpuFencesIssued", diag.issued);
+	agx_set_u32(table, "BaldurGpuFencesRetired", diag.retired);
+	agx_set_u32(table, "BaldurGpuIrqs", diag.irqs);
+	agx_set_u32(table, "BaldurGpuCb0Fsr", diag.cb0Fsr);
+	agx_set_u32(table, "BaldurGpuAcd", diag.acdArmed);
+	agx_set_u32(table, "BaldurGpuLlcc", diag.llccOn);
+	agx_set_u32(table, "BaldurGpuGxOn", diag.gxOn);
+	agx_set_u32(table, "BaldurGpuOpens", static_cast<uint32_t>(agx_opens));
+}
+
+/* the whole table (IORegistryEntryCreateCFProperties): publish live SM8850 telemetry and route agx-nmv2 processes */
 bool
 AGXAccelerator::serializeProperties(OSSerialize * s) const
 {
@@ -3848,19 +3937,24 @@ AGXAccelerator::serializeProperties(OSSerialize * s) const
 	if (route == 2 && agx_is_render_server(name, sizeof(name))) {
 		agx_nm_told();
 	}
-	if (route != 1 || (table = dictionaryWithProperties()) == NULL) {
+	table = dictionaryWithProperties();
+	if (table == NULL) {
 		return IOService::serializeProperties(s);
 	}
-	if (agx_is_render_server(name, sizeof(name))) {
-		agx_nm_told();
+	agx_attach_baldur_diag(table);
+	if (route == 1) {
+		if (agx_is_render_server(name, sizeof(name))) {
+			agx_nm_told();
+		}
+		ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") &&
+		    agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice") && table->serialize(s);
+		if (ok && OSIncrementAtomic(&agx_reads) < 24) {
+			IOLog("agx: %s reads %s%s%s%s\n", name, "all properties", ": ", "NMAdrenoMetal", "");
+		}
+	} else {
+		ok = table->serialize(s);
 	}
-	ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") && agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice") &&
-	    table->serialize(s);
 	OSSafeReleaseNULL(table);
-	/* (agx_note_read's line, so its format is shared) */
-	if (ok && OSIncrementAtomic(&agx_reads) < 24) {
-		IOLog("agx: %s reads %s%s%s%s\n", name, "all properties", ": ", "NMAdrenoMetal", "");
-	}
 	return ok;
 }
 

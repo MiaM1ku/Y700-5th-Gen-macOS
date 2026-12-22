@@ -70,22 +70,25 @@ struct TsensCtrlSpec {
     const char *name;
 };
 
-// Verified against capture/live.dts:24885-24953 & capture/groundtruth/thermal_power/thermal_cpu_gpu_power.txt:
+// Verified against boards/baldur/live-fdt.dtb (SM8850 kaanapali / Lenovo Legion Tab Y700 5th Gen):
 //   tsens0 (5):  cpullc-0-0..1, qmx-0-0..2
 //   tsens1 (12): cpu-0-0-0..cpu-0-5-1 (6x Perf)
 //   tsens2 (7):  cpullc-1-0..1, qmx-1-0..4
 //   tsens3 (4):  cpu-1-0-0..cpu-1-1-1 (2x Prime)
-//   tsens4 (5):  nsphvx-0..2, nsphmx-0..1
-//   tsens5 (8):  gpuss-0..7
-//   tsens6 (8):  [0]=ddr (NOTE: moved from tsens5[11] on Iceland!), [1..4]=mdmss-0..3, [5..6]=camera-0..1, [7]=video
+//   tsens4 (8):  nsphvx / nsphmx
+//   tsens5 (12): [0..10]=gpuss-0..10 (11 GPU die sensors), [11]=ddr
+//   tsens6 (7):  mdmss / camera / video
+constexpr uint32_t kTsensGpuCtrlIdx     = 5u;
+constexpr uint32_t kTsensGpuSensorCount = 11u; // gpuss-0..10 on tsens5@0x0c22e000
+constexpr uint32_t kTsensDdrSensorIdx   = 11u; // ddr on tsens5[11]
 static constexpr TsensCtrlSpec kTsensCtrls[kTsensCtrlCount] = {
     { 0x0c229000ULL,  5u, "tsens0(perf-llc)" },
     { 0x0c22a000ULL, 12u, "tsens1(perf-cpu)" },
     { 0x0c22b000ULL,  7u, "tsens2(prime-llc)" },
     { 0x0c22c000ULL,  4u, "tsens3(prime-cpu)" },
-    { 0x0c22d000ULL,  5u, "tsens4(nsp)" },
-    { 0x0c22e000ULL,  8u, "tsens5(gpu)" },
-    { 0x0c22f000ULL,  8u, "tsens6(ddr-mdm)" },
+    { 0x0c22d000ULL,  8u, "tsens4(nsp)" },
+    { 0x0c22e000ULL, 12u, "tsens5(gpu-ddr)" },
+    { 0x0c22f000ULL,  7u, "tsens6(mdm-cam-vid)" },
 };
 
 // Decode 12-bit signed two's-complement decidegrees C (0.1 C units) from TM_STATUS[11:0]
@@ -160,10 +163,11 @@ inline void tsensSummarize(const int32_t deciC[kTsensCtrlCount][kTsensMaxSensors
             if (c == 0u || c == 1u) updMax(s.perfMaxDeciC, v);
             else if (c == 2u || c == 3u) updMax(s.primeMaxDeciC, v);
             else if (c == 4u) updMax(s.nspMaxDeciC, v);
-            else if (c == 5u) updMax(s.gpuMaxDeciC, v);
-            else if (c == 6u) {
-                if (i == 0u) s.ddrDeciC = v;
-                else         updMax(s.mdmMaxDeciC, v);
+            else if (c == 5u) {
+                if (i < kTsensGpuSensorCount) updMax(s.gpuMaxDeciC, v);
+                else if (i == kTsensDdrSensorIdx) s.ddrDeciC = v;
+            } else if (c == 6u) {
+                updMax(s.mdmMaxDeciC, v);
             }
         }
     }
@@ -1011,8 +1015,8 @@ constexpr uint32_t kHfiFeatureAcd           = 0x0cu;
 constexpr uint32_t kHfiAcdSetValType        = 0x70u; // 112
 constexpr uint32_t kHfiAcdSetValSubtype     = 0x2cu; // 44
 constexpr uint32_t kHfiMsgAcdWords          = 69u;   // 5 header/meta + 64 data words = 276 B
-constexpr uint32_t kAdrenoGen8MaxDdrIbKbps  = 18671875u; // live.dts:15959 qcom,bus-table-ddr max
-constexpr uint32_t kAdrenoGen8DdrAbScale    = 4u;        // adreno_gpu_core_gen8_9_0 + 0x50
+constexpr uint32_t kAdrenoGen8MaxDdrIbKbps  = 20832031u; // SM8850 live-fdt.dtb qcom,bus-table-ddr[11] max
+constexpr uint32_t kAdrenoGen8DdrAbScale    = 4u;        // adreno_gpu_core_gen8_2_1 bus_ab_scale
 
 // Extract HFI ACK error code: v5 4-word ACKs (FEATURE_CTRL/SET_VALUE) place err_code in m[3]
 // and ret_val in m[2]; 3-word ACKs (PERF_TABLE/BW_TABLE/ACD) place err_code in m[2].
@@ -1829,6 +1833,105 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
         st.capTicks++;
         return cfg.capKhz;
     }
+    return 0u;
+}
+
+// ============================================================================
+// 17. SM8850 (kaanapali / baldur) Adreno 840v2 (0x44050a01 / gen8_2_1)
+//     Verified directly against boards/baldur/live-fdt.dtb:
+//       - /soc/qfprom@221c8000/gpu_speed_bin@142 (reg=<0x142 0x2>, bits=<3 9>)
+//       - /soc/qcom,kgsl-3d0@3d00000/qcom,gpu-pwrlevel-bins (bins 0..3)
+//       - /soc/qcom,kgsl-3d0@3d00000/qcom,bus-table-ddr (12 entries, 0..20832031 kB/s)
+//     DDR bus votes at 826..1000 MHz follow tb323fu-linux patch 0227 & DT bus-max
+//     so sustained workloads are not starved at 12.4 GB/s.
+// ============================================================================
+constexpr uint64_t kBaldurQfpromPhys       = 0x221c8000ULL;
+constexpr uint32_t kBaldurQfpromSize       = 0x1000u;
+constexpr uint32_t kBaldurSpeedBinWordOff  = 0x140u; // byte 0x142 + bit 3 == bit 19 in word @ 0x140
+constexpr uint32_t kBaldurSpeedBinShift    = 19u;
+constexpr uint32_t kBaldurSpeedBinMask     = 0x1ffu;
+constexpr uint32_t kBaldurSpeedBin0        = 0xddu;  // 16 OPPs: 160..1050 MHz
+constexpr uint32_t kBaldurSpeedBin1        = 0xfcu;  // 18 OPPs: 160..1200 MHz
+constexpr uint32_t kBaldurSpeedBin2        = 0x111u; // 19 OPPs: 160..1300 MHz
+
+struct BaldurGpuOpp {
+    uint32_t mhz;
+    uint32_t level;
+    uint32_t kbps;
+    uint32_t acd;
+};
+
+// Ascending-frequency SM8850 Adreno 840v2 OPP ladder (19 entries total):
+//   - Bin 0 (0xdd): first 16 entries (160..1050 MHz)
+//   - Bin 1 (0xfc): first 18 entries (160..1200 MHz)
+//   - Bin 2 (0x111) / Bin 3 (SKU 0): all 19 entries (160..1300 MHz)
+constexpr uint32_t kBaldurGpuOppMaxCount = 19u;
+static constexpr BaldurGpuOpp kBaldurGpuOppsAll[kBaldurGpuOppMaxCount] = {
+    {  160u, 0x032u,  2136718u, 0x00000000u },
+    {  191u, 0x033u,  2136718u, 0x00000000u },
+    {  222u, 0x034u,  2136718u, 0x00000000u },
+    {  282u, 0x036u,  5285156u, 0xca2e5ffdu },
+    {  342u, 0x038u,  5285156u, 0xe22a5ffdu },
+    {  382u, 0x03cu,  5285156u, 0xa22c5ffdu },
+    {  422u, 0x040u,  6074218u, 0xa22c5ffdu },
+    {  461u, 0x04cu,  6074218u, 0xe82e5ffdu },
+    {  500u, 0x050u,  6074218u, 0xe82c5ffdu },
+    {  578u, 0x080u,  6074218u, 0xc02c5ffdu },
+    {  646u, 0x090u,  8171875u, 0xc02c5ffdu },
+    {  726u, 0x0c0u,  8171875u, 0x882f5ffdu },
+    {  826u, 0x0e0u, 16500000u, 0xa82c5ffdu }, // DT bus_max=9 (16.5 GB/s; tb323fu-linux 0227)
+    {  902u, 0x100u, 16500000u, 0xa82b5ffdu }, // DT bus_max=9 (16.5 GB/s; tb323fu-linux 0227)
+    { 1000u, 0x180u, 18671875u, 0x882a5ffdu }, // DT bus_max=10 (18.67 GB/s; tb323fu-linux 0227)
+    { 1050u, 0x1a0u, 20832031u, 0x88295ffdu }, // DT bus_max=11 (20.83 GB/s)
+    { 1100u, 0x1b0u, 20832031u, 0x88295ffdu }, // Bin 1+ (0xfc / 0x111)
+    { 1200u, 0x1c0u, 20832031u, 0xa02e5ffdu }, // Bin 1+ (0xfc / 0x111)
+    { 1300u, 0x1c4u, 20832031u, 0x802d5ffdu }, // Bin 2+ (0x111)
+};
+
+// Decode 9-bit gpu_speed_bin from 32-bit word read at QFPROM + 0x140 (byte 0x142, bits [11:3]).
+inline uint32_t baldurDecodeGpuSpeedBin(uint32_t qfpromWord140) {
+    return (qfpromWord140 >> kBaldurSpeedBinShift) & kBaldurSpeedBinMask;
+}
+
+// Map QFPROM speed-bin (or explicit override 0/1/2) to active OPP count and bin index.
+// Unknown or unreadable fuse values safely fall back to Bin 0 (16 OPPs, max 1050 MHz).
+inline uint32_t baldurSelectGpuOppCount(uint32_t speedBin, int32_t binOverride, uint32_t *outBinIdx = nullptr) {
+    uint32_t idx = 0u;
+    uint32_t count = 16u;
+    if (binOverride == 0) {
+        idx = 0u; count = 16u;
+    } else if (binOverride == 1) {
+        idx = 1u; count = 18u;
+    } else if (binOverride >= 2) {
+        idx = 2u; count = 19u;
+    } else if (speedBin == kBaldurSpeedBin2) {
+        idx = 2u; count = 19u;
+    } else if (speedBin == kBaldurSpeedBin1) {
+        idx = 1u; count = 18u;
+    } else if (speedBin == kBaldurSpeedBin0) {
+        idx = 0u; count = 16u;
+    } else {
+        idx = 0u; count = 16u;
+    }
+    if (outBinIdx) *outBinIdx = idx;
+    return count;
+}
+
+// Find bus table index for requested bandwidth, clamping to the highest entry instead of returning 0.
+inline uint32_t baldurBwIdxForKbps(const uint32_t *bwKbps, uint32_t numBw, uint32_t wantKbps) {
+    if (!bwKbps || numBw <= 1u || wantKbps == 0u) return 0u;
+    for (uint32_t i = 1u; i < numBw; ++i) {
+        if (bwKbps[i] >= wantKbps) return i;
+    }
+    return numBw - 1u;
+}
+
+// Compute GPU thermal pressure (0..3) from TSENS5 max GPU temperature in deci-C.
+inline uint8_t baldurGpuThermalPressure(int32_t gpuDeciC) {
+    if (gpuDeciC <= kTsensInvalidDeciC) return 0u;
+    if (gpuDeciC >= 980) return 3u; // >= 98.0 C -> heavy cap (~422 MHz)
+    if (gpuDeciC >= 920) return 2u; // >= 92.0 C -> medium cap (~646 MHz)
+    if (gpuDeciC >= 850) return 1u; // >= 85.0 C -> light cap (~826 MHz)
     return 0u;
 }
 

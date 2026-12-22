@@ -91,12 +91,18 @@ class Channel {
  public:
   Io io{};
   uint32_t freeWaitUs = 10000, replyWaitUs = 50000;
+  uint32_t shmemBytes = kShmemBytes;
   // statistics
   uint32_t messages = 0, failures = 0, maxUs = 0;
   uint64_t totalUs = 0;
   int32_t lastError = 0;
 
   bool ready() const { return io.read && io.write && io.ring && io.nowUs && io.pause; }
+  unsigned maxPayloadWords() const
+  {
+    const uint32_t bytes = shmemBytes > kPayload && shmemBytes <= kShmemBytes ? shmemBytes : kShmemBytes;
+    return (bytes - kPayload) / 4u;
+  }
 
   // One command of protocol 0x13: in[0..inWords) out; on return *outWords (at most what it was) return words after the status in
   // out. The SCMI status, or one of kErr*. A transport failure (busy, timeout, channel error, wrong answer) is sticky in
@@ -106,11 +112,14 @@ class Channel {
     unsigned room = outWords ? *outWords : 0;
     if (outWords) *outWords = 0;
     if (!ready()) return kErrNoChannel;
-    if (inWords > kPayloadWords) return -2;
+    const unsigned payloadLimit = maxPayloadWords();
+    if (inWords > payloadLimit) return -2;
     const uint64_t start = io.nowUs(io.context);
-    const uint32_t h = header(message, kProtocolPerf, token_++);
+    token_ = (token_ + 1u) & 0x3ffu;
+    if (!token_) token_ = 1u;
+    const uint32_t h = header(message, kProtocolPerf, token_);
     int32_t result = 0;
-    if (!waitFree(start, freeWaitUs)) {
+    if (!waitFree(start, freeWaitUs, false)) {
       result = kErrBusy;
     } else {
       io.write(io.context, kChanStatus, 0);   // ours now: not free, no error
@@ -119,7 +128,7 @@ class Channel {
       io.write(io.context, kHeader, h);
       for (unsigned i = 0; i < inWords; ++i) io.write(io.context, kPayload + 4 * i, in[i]);
       io.ring(io.context);
-      if (!waitFree(io.nowUs(io.context), replyWaitUs)) {
+      if (!waitFree(io.nowUs(io.context), replyWaitUs, true)) {
         result = kErrTimeout;
       } else if (io.read(io.context, kChanStatus) & kStatusError) {
         result = kErrChannel;
@@ -128,7 +137,7 @@ class Channel {
       } else {
         const uint32_t length = io.read(io.context, kLength);
         unsigned got = length >= 8 ? (length - 8) / 4 : 0;
-        if (got > kPayloadWords - 1) got = kPayloadWords - 1;
+        if (got > payloadLimit - 1) got = payloadLimit - 1;
         if (got > room) got = room;
         for (unsigned i = 0; i < got; ++i) out[i] = io.read(io.context, kPayload + 4 + 4 * i);
         if (outWords) *outWords = got;
@@ -145,10 +154,11 @@ class Channel {
   }
 
  private:
-  bool waitFree(uint64_t from, uint32_t limitUs)
+  bool waitFree(uint64_t from, uint32_t limitUs, bool allowError)
   {
+    const uint32_t mask = allowError ? (kStatusFree | kStatusError) : kStatusFree;
     for (;;) {
-      if (io.read(io.context, kChanStatus) & kStatusFree) return true;
+      if (io.read(io.context, kChanStatus) & mask) return true;
       if (io.nowUs(io.context) - from >= limitUs) return false;
       io.pause(io.context, 10);
     }
@@ -157,7 +167,7 @@ class Channel {
 };
 
 // ------------------------------------------------------------------------------------------------------------- perf domains
-constexpr unsigned kMaxLevels = 32;
+constexpr unsigned kMaxLevels = 40;
 
 struct Level {
   uint32_t key;        // what LEVEL_SET takes and LEVEL_GET returns (the index in indexing mode, else the value)
@@ -249,7 +259,7 @@ inline int32_t describeDomain(Channel &ch, uint32_t version, uint32_t domain, Do
   d.name[16] = 0;
   for (uint32_t index = 0; d.count < kMaxLevels;) {
     const uint32_t in[2] = {domain, index};
-    n = kPayloadWords - 1;
+    n = ch.maxPayloadWords() - 1;
     r = ch.call(kDescribeLevels, in, 2, out, &n);
     if (r) return r;
     uint32_t remaining = 0;
@@ -337,6 +347,15 @@ inline int32_t messageAttributes(Channel &ch, uint8_t messageId, uint32_t &attri
   return 0;
 }
 
+// Safety guard: SM8850 PDP/CPUCP RX block [0x17610000, 0x17630000) must NEVER be written.
+constexpr bool isForbiddenFastChannelWriteAddr(uint64_t addr, uint32_t size)
+{
+  if (!addr || !size) return true;
+  const uint64_t end = addr + size;
+  if (end < addr) return true;
+  return addr < sm8850::kRxForbiddenEnd && end > sm8850::kRxForbiddenBase;
+}
+
 // Describe one SCMI fast channel (PERF_DESCRIBE_FASTCHANNEL 0xB), matching Linux
 // scmi_common_fastchannel_init (drivers/firmware/arm_scmi/driver.c) and QUIRK_PERF_FC_FORCE.
 inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t messageId, uint32_t validSize,
@@ -345,9 +364,10 @@ inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t message
   fc = {};
   uint32_t msgAttr = 0;
   int32_t r = messageAttributes(ch, messageId, msgAttr);
-  if (!r && force) msgAttr |= kMsgFastChannel;
-  if (r) return r;
-  if (!(msgAttr & kMsgFastChannel)) return -1;
+  if (!force) {
+    if (r) return r;
+    if (!(msgAttr & kMsgFastChannel)) return -1;
+  }
 
   const uint32_t in[2] = {domain, messageId};
   uint32_t out[11]{};
@@ -391,6 +411,27 @@ inline void describeDomainFastChannels(Channel &ch, const Domain &d, uint32_t do
   if (d.canSet) out.setStatus = describeFastChannel(ch, domain, kLevelSet, 4, true, false, out.set);
 }
 
+// Gunyah EL2 ISV=1 single-instruction 32-bit aligned MMIO accessors (plain volatile on host).
+inline uint32_t fcRead32(volatile uint32_t *p)
+{
+#if defined(__aarch64__)
+  uint32_t v = 0;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
+  return v;
+#else
+  return *p;
+#endif
+}
+
+inline void fcWrite32(volatile uint32_t *p, uint32_t v)
+{
+#if defined(__aarch64__)
+  __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(p) : "memory");
+#else
+  *p = v;
+#endif
+}
+
 // Mapped fast channel MMIO handle (level register + optional doorbell).
 struct FastChannel {
   volatile uint32_t *chan = nullptr;
@@ -404,12 +445,12 @@ struct FastChannel {
 
   uint32_t readKey() const
   {
-    const uint32_t key = *chan;
+    const uint32_t key = fcRead32(chan);
     ioBarrier();
     return key;
   }
 
-  // Ring fastchannel doorbell matching scmi_common_fastchannel_db_ring().
+  // Ring fastchannel doorbell matching scmi_common_fastchannel_db_ring(), using ISV=1 32-bit ldr/str on ARM64.
   void ringDoorbell() const
   {
     if (!db) return;
@@ -421,10 +462,10 @@ struct FastChannel {
       auto *p = static_cast<volatile uint16_t *>(db);
       uint16_t val = dbPreserve ? uint16_t(*p & dbPreserve) : 0;
       *p = uint16_t(dbSet) | val;
-    } else if (dbWidth == 4) {
+    } else if (dbWidth == 4 || (uintptr_t(db) & 7u) != 0) {
       auto *p = static_cast<volatile uint32_t *>(db);
-      uint32_t val = dbPreserve ? uint32_t(*p & dbPreserve) : 0;
-      *p = uint32_t(dbSet) | val;
+      uint32_t val = dbPreserve ? uint32_t(fcRead32(p) & dbPreserve) : 0;
+      fcWrite32(p, uint32_t(dbSet) | val);
     } else {
       auto *p = static_cast<volatile uint64_t *>(db);
       uint64_t val = dbPreserve ? (*p & dbPreserve) : 0;
@@ -435,7 +476,7 @@ struct FastChannel {
 
   void writeKey(uint32_t key) const
   {
-    *chan = key;
+    fcWrite32(chan, key);
     ioBarrier();
     ringDoorbell();
   }

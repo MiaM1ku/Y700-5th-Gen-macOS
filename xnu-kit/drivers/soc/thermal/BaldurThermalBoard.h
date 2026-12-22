@@ -1,33 +1,117 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: lenzhang/UniXNU-xiaomipad8pro@2438556c77c90c22c7b76e57eb8b40c44b35f1af
-// Board parameters from sm8750-baldur.dts, pmk8550.dtsi and sm8750.dtsi,
-// linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2.
+// Legacy SM8750 board parameters retained for host test compatibility;
+// SM8850 (kaanapali / Lenovo Legion Tab Y700 5th Gen TB-323FU "baldur")
+// parameters verified directly against boards/baldur/live-fdt.dtb and
+// tb323fu-linux baldur-{thermal,skin-thermal,adc}.dtsi.
 #pragma once
 #include <stdint.h>
 namespace baldur {
-// Sensors 1..passiveLast carry the controller's passive zones.
+// Sensors 1..passiveLast carry the controller's passive zones (legacy SM8750 layout).
 struct Controller { uint32_t tm; unsigned count, passiveLast; };
 constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,8},{0xc22b000,9,0}};
-// Trips in millidegrees, linux-sm8750 e87020348141 (baldur-v1.0.2):
-//  every TSENS zone: hot 120/5 C, critical 125 C (sm8750.dtsi 7480-7497 and on); Linux's hot trip has no action here.
-//  CPU, TSENS0 s1-12 (CPUs 0-5) and TSENS1 s1-4 (CPUs 6-7): passive 118/8 C, poll 250 ms (sm8750-baldur.dts 381-747).
-//  GPU, TSENS2 s1-8: passive 105/5 C (sm8750.dtsi gpuss0-7, 7876 on); unpolled there, every 4 ms in the stock
-//  vendor_boot DTB (gpuss-0..7), so evaluated at each TSENS read.
-//  XO: passive 88/8 C on both clusters and the GPU from state 5, 90/10 C on both clusters, hot 100 C, poll 5 s
-//  (sm8750-baldur.dts 768-822, the stock sys-therm-0 zone).
+// Trips in millidegrees (legacy SM8750 defaults).
 struct Trip { int milliC, hystMilliC; };
 constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
 constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
 constexpr int criticalMilliC = 125000;
-// polling-delay-passive: sm8750-baldur.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
 constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
 constexpr unsigned xoGpuLowerState = 5;
+
+// Verified SM8850 (kaanapali / TB-323FU baldur) hardware facts from boards/baldur/live-fdt.dtb:
+//   7 TSENS-v2 controllers, 55 sensors total (0-indexed; sensor 0 IS a real CPU/GPU sensor!).
+namespace sm8850 {
+struct TsensCtrl {
+  uint32_t tm;           // TM register base (reg[0], size 0x1ff; TM_STATUS at +0xa0 + 4*s)
+  uint8_t count;         // #qcom,sensors
+  uint8_t passiveFirst;  // first passive sensor index (inclusive); passiveFirst > passiveLast => none
+  uint8_t passiveLast;   // last passive sensor index (inclusive)
+  int8_t cdev;           // 0=kCpu0 (Perf), 1=kCpu1 (Prime), 2=kGpu, -1=hot/critical monitor only
+  const char *name;
+};
+constexpr unsigned kTsensCount = 7;
+constexpr unsigned kTsensMaxSensors = 12;
+constexpr unsigned kTsensTotalSensors = 55;
+constexpr TsensCtrl tsens[kTsensCount] = {
+  // tsens0@c229000 (5): [0..1] cpullc-0-0..1 -> Perf cluster 0, [2..4] qmx-0-0..2
+  {0x0c229000u,  5, 0,  1,  0, "tsens0"},
+  // tsens1@c22a000 (12): [0..11] cpu-0-0-0..cpu-0-5-1 -> Perf cluster 0 (6 Oryon cores)
+  {0x0c22a000u, 12, 0, 11,  0, "tsens1"},
+  // tsens2@c22b000 (7): [0..1] cpullc-1-0..1 -> Prime cluster 1, [2..6] qmx-1-0..4
+  {0x0c22b000u,  7, 0,  1,  1, "tsens2"},
+  // tsens3@c22c000 (4): [0..3] cpu-1-0-0..cpu-1-1-1 -> Prime cluster 1 (2 Oryon cores)
+  {0x0c22c000u,  4, 0,  3,  1, "tsens3"},
+  // tsens4@c22d000 (8): [0..3] nsphvx-0..3, [4..7] nsphmx-0..3
+  {0x0c22d000u,  8, 1,  0, -1, "tsens4"},
+  // tsens5@c22e000 (12): [0..10] gpuss-0..10 -> GPU, [11] ddr
+  {0x0c22e000u, 12, 0, 10,  2, "tsens5"},
+  // tsens6@c22f000 (7): [0..3] mdmss-0..3, [4..5] camera-0..1, [6] video
+  {0x0c22f000u,  7, 1,  0, -1, "tsens6"},
+};
+constexpr unsigned kDdrCtrl = 5;
+constexpr unsigned kDdrSensor = 11;
+
+// Thermal safety envelope for 8.8" baldur chassis (in deci-C = 0.1 C):
+//   - Balanced (default, baldur-cpufreq=1): uncapped < 80 C (full 4.61 GHz Prime / 3.63 GHz Perf),
+//     smooth proportional ramp 80 -> 85 -> 92 -> 98 -> 105 C + passive step-wise at 85 C / 95 C.
+//   - Performance (baldur-cpufreq=2): soft knee +5 C (85 -> 90 -> 95 -> 100 -> 105 C), same hard safety floors.
+//   - Critical halt: >= 118.0 C for 3 consecutive 100 ms polls (300 ms) OR >= 122.0 C immediately
+//     (stock live-fdt.dtb reset-mon-cfg is 125.0 C).
+constexpr int32_t kHotDeciC = 1150;            // 115.0 C non-CPU/SoC hot trip -> Serious
+constexpr int32_t kFloorDeciC = 1050;          // 105.0 C stock thermal-hal-config -> drop to OPP 0
+constexpr int32_t kCriticalDebounceDeciC = 1180; // 118.0 C x 3 polls (300 ms) -> emergency halt
+constexpr unsigned kCriticalDebounceTicks = 3;
+constexpr int32_t kCriticalImmediateDeciC = 1220; // 122.0 C -> immediate emergency halt
+constexpr uint64_t kTsensStaleMs = 1000;       // require fresh valid CPU TSENS within 1 s to unlock boost
+constexpr unsigned kRecoveryStepMs = 500;      // smooth +1 OPP / 500 ms ceiling recovery (anti-sawtooth)
+constexpr int32_t kRecoveryHystDeciC = 20;     // 2.0 C hysteresis before raising junction ceiling
+
+// Board skin ("quiet_therm", PMH0101 AMUX3_GPIO 0x14c) 4-gear throttle table from
+// tb323fu-linux baldur-skin-thermal.dtsi (Android /vendor/etc/thermal-engine_cpu_0.conf):
+//   quiet_therm:  43 C / 45 C / 47 C / 49 C (clear 2 C lower)
+//   cluster 0:    1996.8 / 998.4 / 384.0 / 384.0 MHz
+//   cluster 1:    2880.0 / 1747.2 / 1017.6 / 883.2 MHz
+//   GPU:          902 / 646 / 500 / 222 MHz
+struct SkinGear {
+  int32_t enterMilliC;
+  int32_t leaveMilliC;
+  uint32_t cpu0CapKhz;
+  uint32_t cpu1CapKhz;
+  uint32_t gpuCapKhz;
+};
+constexpr unsigned kSkinGearCount = 4;
+constexpr SkinGear kSkinGears[kSkinGearCount] = {
+  {43000, 41000, 1996800u, 2880000u, 902000u},
+  {45000, 43000,  998400u, 1747200u, 646000u},
+  {47000, 45000,  384000u, 1017600u, 500000u},
+  {49000, 47000,  384000u,  883200u, 222000u},
+};
+}  // namespace sm8850
 }
 namespace sm8750thermal::scmi {
+// Legacy SM8750 SCMI mailbox/shmem defaults (kept for existing host tests).
 constexpr uint64_t kShmemTx=0x17b4e000, kMboxTx=0x17830000;
 constexpr uint32_t kDoorbell=0x104, kShmemBytes=0x200;
+
+// Verified SM8850 (baldur live-fdt.dtb) PDP SCMI 0x13 transport:
+//   /soc/pdp-sram@81f08000/scmi-shmem@100 -> TX shmem at 0x81f08100 (size 0x80 B)
+//   /soc/qcom,pdp0@0x19980000 -> TX mailbox doorbell at +0x104 (FastChannel dom0: 0x19980118/0x1998011c)
+//   /soc/qcom,pdp1@0x1a980000 -> TX FastChannel dom1: 0x1a980118/0x1a98011c
+//   RX block [0x17610000, 0x17630000) MUST NEVER be written!
+namespace sm8850 {
+constexpr uint64_t kShmemPage = 0x81f08000ULL;
+constexpr uint32_t kShmemTxOff = 0x100u;
+constexpr uint64_t kShmemTx = kShmemPage + kShmemTxOff;
+constexpr uint32_t kShmemBytes = 0x80u;
+constexpr uint64_t kMboxTx = 0x19980000ULL;
+constexpr uint64_t kPdp1Tx = 0x1a980000ULL;
+constexpr uint32_t kDoorbell = 0x104u;
+constexpr uint64_t kRxForbiddenBase = 0x17610000ULL;
+constexpr uint64_t kRxForbiddenEnd = 0x17630000ULL;
+}  // namespace sm8850
 }
 namespace sm8750thermal::adc {
+// Legacy SM8750 SPMI v7 arbiter windows.
 constexpr uint64_t kSpmiCore=0xc400000, kSpmiCnfg=0xc42d000, kSpmiObsv=0xc440000, kSpmiChnls=0xc500000;
 constexpr uint32_t kCoreBytes=0x3000, kCnfgBytes=0x1000, kObsvBytes=0x8000, kChnlBytes=0x1000;
 enum class Gen : uint8_t { gen3, gen4 };
@@ -54,11 +138,32 @@ struct ChannelDesc {
 };
 
 constexpr ChannelDesc xo={"xo","xo-therm","xo",0x44,Gen::gen3,1360,200,Role::board};
-// sm8750-baldur.dts pmk8550_vadc channel@144: PM8550 (SID 1) skin NTC, set up as xo-therm. Telemetry only: the stock
-// zone on it (sys-therm-2, 60 C) skips GPU snapshots and cools nothing.
 constexpr ChannelDesc skin={"skin","skin-therm","skin",0x144,Gen::gen3,1360,200,Role::board};
 constexpr uint16_t kDecimations[3] = {85, 340, 1360};
 constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
+
+// Verified SM8850 (baldur live-fdt.dtb) SPMI v8 arbiter & PMK8850 ADC5-Gen4 channels:
+//   /soc/arbiter@c400000 (qcom,canoe-spmi-pmic-arb v8) + /soc/arbiter@c400000/spmi@c426000 (Bus 0)
+//   /soc/arbiter@c400000/spmi@c426000/pmk8850@0/vadc@9000 (qcom,spmi-adc5-gen4, PPID 0x090)
+namespace sm8850 {
+constexpr uint64_t kSpmiCore = 0x0c400000ULL;
+constexpr uint32_t kSpmiCoreBytes = 0x3000u;
+constexpr uint64_t kSpmiChnlMap = 0x0c403000ULL;
+constexpr uint32_t kSpmiChnlMapBytes = 0x8000u;
+constexpr uint64_t kSpmiBus0Owner = 0x0c42a000ULL;
+constexpr uint32_t kSpmiBus0OwnerBytes = 0x8000u;
+constexpr uint64_t kSpmiObsv = 0x0c4c0000ULL;
+constexpr uint32_t kSpmiObsvStride = 0x20u;
+constexpr uint64_t kSpmiChnls = 0x0c900000ULL;
+constexpr uint32_t kSpmiChnlStride = 0x200u;
+constexpr uint32_t kMaxApids = 8192u;
+
+constexpr ChannelDesc kXo = {"xo", "pmk8850_xo_therm", "xo", 0x0044, Gen::gen4, 340, 200, Role::board};
+constexpr ChannelDesc kSkin = {"skin", "pmh0101_skin_therm", "skin", 0x0144, Gen::gen4, 340, 200, Role::board};
+constexpr ChannelDesc kQuiet = {"quiet", "pmh0101_quiet_therm", "quiet", 0x014c, Gen::gen4, 340, 200, Role::board};
+constexpr ChannelDesc kUsbConn = {"usb-connector", "pmih010x_usb_therm", "", 0x2747, Gen::gen4, 340, 200, Role::connector};
+constexpr ChannelDesc kBattConn = {"battery-connector", "pmih010x_batt_therm_2", "", 0x274c, Gen::gen4, 340, 200, Role::connector2};
+}  // namespace sm8850
 
 constexpr int decimationIndex(uint16_t d)
 {

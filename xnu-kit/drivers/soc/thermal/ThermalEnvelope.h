@@ -263,4 +263,220 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
     return pct ? pct : 1u;
 }
 
+// ============================================================================
+// SM8850 (baldur) 7-TSENS / 55-sensor Thermal Safety & Proportional Envelope
+// ============================================================================
+constexpr int32_t kTsensInvalidDeciC = -2049;
+constexpr uint32_t kTsensTrdyBit = 1u << 21;
+
+inline int32_t decodeTsensDeciC(uint32_t raw)
+{
+    int32_t t = int32_t(raw & 0xfffu);
+    if (t & 0x800) t -= 4096;
+    return t;
+}
+
+// Resolve 3 consecutive TSENS-v2 TM_STATUS reads (Linux MAX_READ_RETRY=3 consensus),
+// rejecting dead all-zero MMIO (TRDY=0 & r0==r1==r2==0) and out-of-range readings.
+inline bool resolveTsensReads(uint32_t r0, uint32_t r1, uint32_t r2, int32_t &outDeciC)
+{
+    uint32_t raw = 0;
+    bool got = false;
+    if (r0 & kTsensTrdyBit) {
+        raw = r0;
+        got = true;
+    } else if (r1 & kTsensTrdyBit) {
+        raw = r1;
+        got = true;
+    } else if (r2 & kTsensTrdyBit) {
+        raw = r2;
+        got = true;
+    } else if ((r0 & 0xfffu) == (r1 & 0xfffu) && r0 != 0u) {
+        raw = r1;
+        got = true;
+    } else if ((r1 & 0xfffu) == (r2 & 0xfffu) && r1 != 0u) {
+        raw = r2;
+        got = true;
+    }
+    if (!got) {
+        outDeciC = kTsensInvalidDeciC;
+        return false;
+    }
+    const int32_t deci = decodeTsensDeciC(raw);
+    if (deci < -400 || deci > 1500) {
+        outDeciC = kTsensInvalidDeciC;
+        return false;
+    }
+    outDeciC = deci;
+    return true;
+}
+
+// Profile 0 = Balanced (80/85/92/98/105 C), Profile 1 = Performance (85/90/95/100/105 C).
+// Returns desired max percentage (0..100) of domain maxKhz for a given cluster junction temp (deci-C);
+// 0 means force OPP 0 floor immediately (>= 105.0 C).
+inline uint32_t junctionBudgetPermille(int32_t tempDeciC, unsigned profile)
+{
+    if (tempDeciC <= kTsensInvalidDeciC) return 1000u;
+    const int32_t shift = (profile == 1u) ? 50 : 0;   // +5.0 C in Performance profile
+    const int32_t k0 = 800 + shift;   // 80.0 C (bal) / 85.0 C (perf): 100% -> 85%
+    const int32_t k1 = 850 + shift;   // 85.0 C / 90.0 C: 85% -> 62%
+    const int32_t k2 = 920 + shift;   // 92.0 C / 97.0 C: 62% -> 40%
+    const int32_t k3 = 980 + (profile == 1u ? 20 : 0); // 98.0 C / 100.0 C: 40% -> 25%
+    const int32_t kFloor = baldur::sm8850::kFloorDeciC; // 105.0 C always!
+
+    if (tempDeciC < k0) return 1000u;
+    if (tempDeciC >= kFloor) return 0u;
+
+    auto lerp = [](int32_t t, int32_t t0, int32_t t1, uint32_t p0, uint32_t p1) -> uint32_t {
+        if (t <= t0 || t1 <= t0) return p0;
+        if (t >= t1) return p1;
+        return p0 - uint32_t((uint64_t(t - t0) * uint64_t(p0 - p1)) / uint64_t(t1 - t0));
+    };
+    if (tempDeciC < k1) return lerp(tempDeciC, k0, k1, 1000u, 850u);
+    if (tempDeciC < k2) return lerp(tempDeciC, k1, k2, 850u, 620u);
+    if (tempDeciC < k3) return lerp(tempDeciC, k2, k3, 620u, 400u);
+    return lerp(tempDeciC, k3, kFloor, 400u, 250u);
+}
+
+// Per-domain anti-sawtooth junction ceiling: drops immediately on rising temperature,
+// climbs back at most +1 OPP per kRecoveryStepMs when temp is >= 2.0 C below entry knee.
+struct JunctionCeiling {
+    unsigned level = 0;
+    bool initialized = false;
+    uint64_t lastRiseMs = 0;
+
+    void reset(const scmi::Domain &dom)
+    {
+        level = dom.count ? dom.count - 1u : 0u;
+        initialized = dom.count > 0u;
+        lastRiseMs = 0;
+    }
+
+    unsigned update(const scmi::Domain &dom, int32_t tempDeciC, unsigned profile, uint64_t nowMs)
+    {
+        if (!dom.count) return 0u;
+        const unsigned top = dom.count - 1u;
+        if (!initialized || level > top) {
+            level = top;
+            initialized = true;
+        }
+        if (tempDeciC <= kTsensInvalidDeciC) return level;
+
+        const uint32_t maxKhz = dom.levels[top].khz;
+        const uint32_t pmDown = junctionBudgetPermille(tempDeciC, profile);
+        unsigned wantDown = 0u;
+        if (pmDown == 0u) {
+            wantDown = 0u;
+        } else if (pmDown >= 1000u) {
+            wantDown = top;
+        } else {
+            const uint32_t capKhz = uint32_t((uint64_t(maxKhz) * pmDown) / 1000u);
+            wantDown = scmi::fastestAtMost(dom, capKhz);
+        }
+
+        if (wantDown < level) {
+            level = wantDown;       // Immediate drop on heat
+            lastRiseMs = nowMs;
+            return level;
+        }
+
+        // Recovery uses +2.0 C hysteresis margin so ceiling never chatters around a knee.
+        const uint32_t pmUp = junctionBudgetPermille(tempDeciC + baldur::sm8850::kRecoveryHystDeciC, profile);
+        unsigned wantUp = top;
+        if (pmUp == 0u) {
+            wantUp = 0u;
+        } else if (pmUp < 1000u) {
+            const uint32_t capKhz = uint32_t((uint64_t(maxKhz) * pmUp) / 1000u);
+            wantUp = scmi::fastestAtMost(dom, capKhz);
+        }
+
+        if (wantUp > level && nowMs >= lastRiseMs + baldur::sm8850::kRecoveryStepMs) {
+            ++level;
+            lastRiseMs = nowMs;
+        }
+        return level;
+    }
+};
+
+// 4-gear hysteresis board skin thermistor ("quiet_therm") tracker matching baldur-skin-thermal.dtsi.
+struct SkinGearTracker {
+    unsigned gear = 0;   // 0 = uncapped, 1..4 = baldur::sm8850::kSkinGears[gear - 1]
+
+    unsigned update(int32_t milliC)
+    {
+        if (milliC < -40000 || milliC > 125000) return gear;
+        while (gear < baldur::sm8850::kSkinGearCount &&
+               milliC >= baldur::sm8850::kSkinGears[gear].enterMilliC) {
+            ++gear;
+        }
+        while (gear > 0 &&
+               milliC < baldur::sm8850::kSkinGears[gear - 1].leaveMilliC) {
+            --gear;
+        }
+        return gear;
+    }
+
+    uint32_t cpuCapKhz(unsigned domain) const
+    {
+        if (gear == 0 || gear > baldur::sm8850::kSkinGearCount) return 0u;
+        const auto &g = baldur::sm8850::kSkinGears[gear - 1];
+        return domain ? g.cpu1CapKhz : g.cpu0CapKhz;
+    }
+
+    uint32_t gpuCapKhz() const
+    {
+        if (gear == 0 || gear > baldur::sm8850::kSkinGearCount) return 0u;
+        return baldur::sm8850::kSkinGears[gear - 1].gpuCapKhz;
+    }
+};
+
+// Critical overtemp shutdown tracker: 118.0 C x 3 consecutive polls OR 122.0 C immediate.
+struct CriticalTracker {
+    unsigned hotTicks = 0;
+    bool latched = false;
+
+    bool step(int32_t maxDieDeciC)
+    {
+        if (latched) return true;
+        if (maxDieDeciC <= kTsensInvalidDeciC) {
+            hotTicks = 0;
+            return false;
+        }
+        if (maxDieDeciC >= baldur::sm8850::kCriticalImmediateDeciC) {
+            latched = true;
+            return true;
+        }
+        if (maxDieDeciC >= baldur::sm8850::kCriticalDebounceDeciC) {
+            if (++hotTicks >= baldur::sm8850::kCriticalDebounceTicks) latched = true;
+        } else {
+            hotTicks = 0;
+        }
+        return latched;
+    }
+};
+
+// SM8850 safety-guarded ceiling combiner:
+//   - If !tsensHealthy (no verified CPU TSENS readings within kTsensStaleMs), clamps ceiling <= bootLevel
+//     so boost OPPs are NEVER unlocked without live temperature telemetry!
+//   - Otherwise takes min(junctionCeiling, skinGearCap).
+inline unsigned sm8850EffectiveCeiling(const scmi::Domain &dom, int bootLevel, bool tsensHealthy,
+                                       unsigned junctionLevel, uint32_t skinCapKhz, bool &outSkinLimited)
+{
+    outSkinLimited = false;
+    if (!dom.count) return 0u;
+    unsigned ceiling = junctionLevel < dom.count ? junctionLevel : (dom.count - 1u);
+    if (skinCapKhz > 0u) {
+        const unsigned skinLvl = scmi::fastestAtMost(dom, skinCapKhz);
+        if (skinLvl < ceiling) {
+            ceiling = skinLvl;
+            outSkinLimited = true;
+        }
+    }
+    if (!tsensHealthy) {
+        const unsigned safeBoot = (bootLevel >= 0 && unsigned(bootLevel) < dom.count) ? unsigned(bootLevel) : 0u;
+        if (ceiling > safeBoot) ceiling = safeBoot;
+    }
+    return ceiling;
+}
+
 }  // namespace sm8750thermal::envelope

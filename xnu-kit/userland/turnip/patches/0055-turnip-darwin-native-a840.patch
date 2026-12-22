@@ -1,0 +1,20 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+Decode SM8850 (kaanapali / baldur) Adreno 840v2 chip IDs (0x44050a01 base and
+slice-populated variants such as 0x44050a31 for 3 slices) to gpu_id 840 in
+tu_knl_darwin_load(), matching 0023-turnip-darwin-native-a830.patch for A830.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -3420,6 +3420,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    /* Gen8 ids do not decode either (0x44050001 would read as 6850): the A830 of SM8750, which Adreno830 reports. */
+    if (info->chip_id == 0x44050001)
+       device->dev_id.gpu_id = 830;
++   /* SM8850 Adreno 840v2 (0x44050a01 base, 0x44050a31 with 3 active slices). */
++   if ((info->chip_id & 0xffffff0fu) == 0x44050a01u)
++      device->dev_id.gpu_id = 840;
+    device->gmem_size = debug_get_num_option("TU_GMEM", info->gmem_bytes);
+    device->gmem_base = info->gmem_base;
+    device->uche_trap_base = info->uche_trap_base;
