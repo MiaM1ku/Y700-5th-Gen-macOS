@@ -21,6 +21,7 @@
 #include <sys/errno.h>
 
 #include "../../common/block-io/DiskIdentity.h"
+#include "../../common/privilege/CallerPrivilege.h"
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
@@ -37,6 +38,7 @@
 #include <LogLine.h>
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Baldur.h"
+#include "BaldurSlotSwitch.h"
 #include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
@@ -99,6 +101,7 @@ public:
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
   IOReturn setPowerState (unsigned long state, IOService *device) override;
+  IOReturn setProperties (OSObject *properties) override;
   void cancelSleep (void);   // UniXNU-piano: native-ufs-suspend-cancel=1 (RootPower.h ufsCancelWanted)
 };
 
@@ -1833,6 +1836,99 @@ static void registerBaldurDiag (void)
          (unsigned long long) gAllowedDiag.first, (unsigned long long) gAllowedDiag.last);
 }
 
+static IOLock *gSlotSwitchLock = nullptr;
+
+static IOReturn slotStatusToIOReturn (baldur_slot::Status st)
+{
+  switch (st) {
+    case baldur_slot::Status::Ok:
+    case baldur_slot::Status::AlreadyArmed:
+    case baldur_slot::Status::DryRunOk:
+      return kIOReturnSuccess;
+    case baldur_slot::Status::NotReady:
+      return kIOReturnNotReady;
+    case baldur_slot::Status::NotWritable:
+      return kIOReturnNotWritable;
+    case baldur_slot::Status::InvalidGpt:
+      return kIOReturnInvalid;
+    case baldur_slot::Status::NoMemory:
+      return kIOReturnNoMemory;
+    case baldur_slot::Status::IoError:
+    case baldur_slot::Status::VerifyFailed:
+      return kIOReturnIOError;
+  }
+  return kIOReturnError;
+}
+
+IOReturn NativeUfs::setProperties (OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
+  if (!dict) return IOService::setProperties (properties);
+  OSObject *reqObj = dict->getObject ("baldur-force-slot-a");
+  if (!reqObj) return IOService::setProperties (properties);
+
+  const bool isRoot = (callerPrivilege (current_task ()) == CallerPrivilege::Root);
+  OSNumber *reqNum = OSDynamicCast (OSNumber, reqObj);
+  const uint64_t reqVal = reqNum ? reqNum->unsigned64BitValue () : 0;
+  const baldur_slot::RequestAction act = baldur_slot::judgeSlotRequest (true, isRoot, reqNum != nullptr, reqVal);
+  if (act == baldur_slot::RequestAction::NotPrivileged) {
+    IOLog ("NativeUfs: force-slot-a refused: caller is not root\n");
+    return kIOReturnNotPrivileged;
+  }
+  if (act != baldur_slot::RequestAction::Execute && act != baldur_slot::RequestAction::DryRun) {
+    return kIOReturnBadArgument;
+  }
+  if (!gSlotSwitchLock || !gHost.ready || gHost.down || hostAsyncDown ()) {
+    setProperty ("baldur-slot-a-status", "err(not-ready) reason=host-not-ready");
+    return kIOReturnNotReady;
+  }
+
+  const bool dryRun = (act == baldur_slot::RequestAction::DryRun);
+  baldur_slot::SlotIo io = {};
+#if NATIVE_UFS_DATA_WRITES
+  io.writesEnabled = true;
+#else
+  io.writesEnabled = false;
+#endif
+  io.read4k = [] (void *, uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) -> bool {
+    return hostRead4k (lun, lba, blocks, dst) == kIOReturnSuccess;
+  };
+  io.armLun4GptWrite = [] (void *, const baldur_slot::Lun4WriteRanges &ranges) -> bool {
+    return hostLun4GptWriteArm (ranges);
+  };
+  io.disarmLun4GptWrite = [] (void *) {
+    hostLun4GptWriteDisarm ();
+  };
+  io.writeLun4Gpt4k = [] (void *, uint64_t lba, uint32_t blocks, const void *src) -> bool {
+    return hostWriteLun4Gpt4k (lba, blocks, src) == kIOReturnSuccess;
+  };
+  io.syncLun4 = [] (void *) -> bool {
+    return hostSyncCacheLun (4) == kIOReturnSuccess;
+  };
+  io.queryBootLunEn = [] (void *, uint8_t *outVal) -> bool {
+    uint32_t raw = 0;
+    if (hostQueryReadAttr (baldur_slot::kUfsAttrBootLunEn, &raw) != kIOReturnSuccess) return false;
+    *outVal = static_cast<uint8_t> (raw & 0xffu);
+    return true;
+  };
+  io.alloc4k = [] (void *, size_t bytes) -> void * {
+    return IOMallocAligned (bytes, 4096);
+  };
+  io.free4k = [] (void *, void *ptr, size_t bytes) {
+    if (ptr) IOFreeAligned (ptr, bytes);
+  };
+
+  IOLockLock (gSlotSwitchLock);
+  const baldur_slot::Result res = baldur_slot::executeForceSlotA (io, dryRun);
+  IOLockUnlock (gSlotSwitchLock);
+
+  char statusBuf[256];
+  res.formatStatus (statusBuf, sizeof (statusBuf));
+  setProperty ("baldur-slot-a-status", statusBuf);
+  IOLog ("NativeUfs: force-slot-a(%u): %s\n", dryRun ? 2U : 1U, statusBuf);
+  return slotStatusToIOReturn (res.status);
+}
+
 bool NativeUfs::start (IOService *provider)
 {
   unsigned rootMode = 0;
@@ -1862,6 +1958,14 @@ bool NativeUfs::start (IOService *provider)
     gSlotPrds = static_cast<UfsPrd (*)[kMaxPrds]> (IOMallocZero (kSlots * kMaxPrds * sizeof (UfsPrd)));
     if (!gSlotPrds) {
       native_ufs_root_failure = "slot PRDT allocation";
+      rootDecide (-1);
+      return false;
+    }
+  }
+  if (!gSlotSwitchLock) {
+    gSlotSwitchLock = IOLockAlloc ();
+    if (!gSlotSwitchLock) {
+      native_ufs_root_failure = "slot-switch lock allocation";
       rootDecide (-1);
       return false;
     }
@@ -1909,6 +2013,8 @@ bool NativeUfs::startRoot (IOService *provider)
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   registerBaldurDiag ();
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
+  setProperty ("baldur-slot-a-status", "idle");
+  registerService ();            // expose NativeUfs to IOServiceMatching("NativeUfs") for root-only baldur-force-slot-a
   return true;
 }
 

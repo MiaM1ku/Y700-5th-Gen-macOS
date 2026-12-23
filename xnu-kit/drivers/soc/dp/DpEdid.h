@@ -157,11 +157,16 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
   return EdidStatus::Ok;
 }
 
-// CTA-861 1080p60, UHD and the CTA equivalents of the four HDMI VICs.
+// CTA-861 progressive standard timings (VGA/720p/1080p/UHD and CTA equivalents of the four HDMI VICs).
 constexpr DpTiming vicTiming(uint8_t vic)
 {
   switch (vic) {
+    case 1: return {25175, 640, 160, 16, 96, 480, 45, 10, 2, false, false};
+    case 4: return {74250, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
     case 16: return {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+    case 19: return {74250, 1280, 700, 440, 40, 720, 30, 5, 5, true, true};
+    case 31: return {148500, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
+    case 63: return {297000, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
     case 93: return {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, true, true};
     case 94: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
@@ -335,7 +340,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
   for (size_t offset = 0; offset < length; offset += kEdidBlockBytes)
     if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
-  if (bytes[18] != 1 || bytes[19] != 4) return EdidStatus::UnsupportedVersion;
+  // HDMI monitors and USB-C-to-HDMI bridges commonly advertise EDID 1.3 (per CTA-861/HDMI);
+  // DisplayPort monitors advertise EDID 1.4. Both share the same base block & extension layout.
+  if (bytes[18] != 1 || (bytes[19] != 3 && bytes[19] != 4)) return EdidStatus::UnsupportedVersion;
 
   EdidInfo parsed;
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];

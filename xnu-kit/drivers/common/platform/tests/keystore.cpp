@@ -1317,11 +1317,12 @@ int main()
         }
 
         // aks_fv_verify_user_opts (75): right password, blank password, domain.select gating on opts & 2,
-        // ACM rejection, wrong password, unbound token, cross-type swaps, and unrelated KEK verifier.
-        auto verifyUser = [&](IOUserClient *c, const std::vector<uint8_t> &pw, const std::vector<uint8_t> &ver,
-                              const std::vector<uint8_t> &tok, uint64_t opts = 2,
-                              const std::vector<uint8_t> &acm = {}) {
-            const std::vector<uint8_t> inDer = fvSeq({noParams, pw, ver, tok, acm});
+        // ACM PasscodeValidated2 (items[4]) and ACM passphrase fetch (params.flags & 4), wrong password,
+        // unbound token, cross-type swaps, and unrelated KEK verifier.
+        auto verifyUserOpts = [&](IOUserClient *c, const std::vector<uint8_t> &params, const std::vector<uint8_t> &pw,
+                                  const std::vector<uint8_t> &ver, const std::vector<uint8_t> &tok, uint64_t opts = 2,
+                                  const std::vector<uint8_t> &acm = {}) {
+            const std::vector<uint8_t> inDer = fvSeq({params, pw, ver, tok, acm});
             uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), opts};
             uint8_t outBuf[64]{};
             IOExternalMethodArguments a{sIn, 3, nullptr, 0, outBuf, sizeof(outBuf)};
@@ -1329,6 +1330,11 @@ int main()
             if (rc == kIOReturnSuccess)
                 assert(a.structureOutputSize == 2 && outBuf[0] == 0x30 && outBuf[1] == 0x00);
             return rc;
+        };
+        auto verifyUser = [&](IOUserClient *c, const std::vector<uint8_t> &pw, const std::vector<uint8_t> &ver,
+                              const std::vector<uint8_t> &tok, uint64_t opts = 2,
+                              const std::vector<uint8_t> &acm = {}) {
+            return verifyUserOpts(c, noParams, pw, ver, tok, opts, acm);
         };
         assert(verifyUser(od, pwA, verifierA, boundToken, 2) == kIOReturnSuccess);
         assert(verifyUser(od, pwA, verifierA, newlyBoundToken, 0) == kIOReturnSuccess);
@@ -1338,9 +1344,183 @@ int main()
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 0) == kIOReturnSuccess);
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
         assert(verifyUser(authdClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
-        // Non-empty ACM context is refused even on a blank-password verifier (no SEP to validate ACM).
-        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
-        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        // Malformed/short or all-zero ACM handles are refused with BadArgument before touching ACM.
+        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnBadArgument);
+        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnBadArgument);
+        assert(verifyUser(od, pwA, verifierA, boundToken, 0, std::vector<uint8_t>(16, 0)) == kIOReturnBadArgument);
+        // Valid 16-byte ACM handle with no AppleCredentialManager registered fails cleanly (never silent success).
+        const std::vector<uint8_t> acmCtxHandle = {
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01};
+        const std::vector<uint8_t> acmUnknownHandle = {
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a};
+        const std::vector<uint8_t> acmSecretHandle = {
+            0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30};
+        gMockAcmService = nullptr;
+        assert(verifyUser(od, pwA, verifierA, boundToken, 0, acmCtxHandle) == kAksError);
+
+        // Wire-faithful mock AppleCredentialManager implementing "performCommandV3" for cmd 5 & cmd 41.
+        struct AddedCred {
+            std::vector<uint8_t> handle;
+            uint32_t credType = 0, flags = 0, scope = 0;
+            std::vector<uint8_t> userUuid, tokenUuid;
+        };
+        struct MockAcm final : IOService {
+            std::set<std::vector<uint8_t>> validHandles;
+            std::map<std::pair<std::vector<uint8_t>, uint32_t>, std::vector<uint8_t>> storedData;
+            std::vector<AddedCred> added;
+            unsigned getDataCalls = 0;
+            bool forceOversizedOutLen = false;
+
+            IOReturn callPlatformFunction(const OSSymbol *sym, bool waitForFunction, void *p1, void *p2, void *p3,
+                                          void *p4) override
+            {
+                assert(sym && std::strcmp(sym->getCStringNoCopy(), "performCommandV3") == 0);
+                assert(!waitForFunction);
+                auto *inDesc = static_cast<IOMemoryDescriptor *>(p1);
+                auto *outDesc = static_cast<IOMemoryDescriptor *>(p2);
+                auto *outLen32 = static_cast<uint32_t *>(p3);
+                auto *ctx = static_cast<const uint8_t *>(p4);
+                assert(inDesc && inDesc->direction == kIODirectionOut && outLen32 && ctx);
+                const size_t inLen = inDesc->getLength();
+                assert(inLen >= kAcmHeaderBytes);
+                std::vector<uint8_t> cmd(inLen);
+                assert(inDesc->readBytes(0, cmd.data(), inLen) == inLen);
+                assert(getLe32(cmd.data()) == kAcmMagic && cmd[5] == 0 && cmd[6] == 0 && cmd[7] == kAcmVersion);
+                // Verify ACMPerformCommandContextV3 (29B): clientId == -2, owningTask == 0, cmdId == cmd[4], tail == 0.
+                assert(static_cast<int32_t>(getLe32(ctx)) == kAcmClientIdPrivileged);
+                for (size_t i = 4; i < 12; ++i)
+                    assert(ctx[i] == 0);
+                assert(ctx[12] == cmd[4]);
+                for (size_t i = 13; i < kAcmCommandContextV3Bytes; ++i)
+                    assert(ctx[i] == 0);
+
+                if (cmd[4] == kAcmCmdAddCredential) {
+                    assert(!outDesc && *outLen32 == 0);
+                    assert(inLen == kAcmAddCredPasscodeValidated2CmdBytes);
+                    std::vector<uint8_t> handle(cmd.begin() + 8, cmd.begin() + 24);
+                    const uint8_t *cred = cmd.data() + 24;
+                    assert(getLe32(cred + 0) == kAcmCredPasscodeValidated2);
+                    assert(getLe32(cred + 4) < 4 && getLe32(cred + 8) < 257);
+                    assert(getLe32(cred + 28) == kAcmPasscodeValidated2DataBytes);
+                    const uint8_t *payload = cred + kAcmCredHeaderBytes;
+                    const uint32_t flags = getLe32(payload + 0);
+                    const uint32_t scope = getLe32(payload + kAcmPasscodeValidated2DataBytes);
+                    assert((flags & (1u << 5)) == 0);  // PKI bit must never be set for password verification
+                    assert(scope == kAcmScopeContext);
+                    if (!validHandles.count(handle))
+                        return -7;  // kACMErrorNotFound
+                    added.push_back(AddedCred{
+                        handle,
+                        getLe32(cred + 0),
+                        flags,
+                        scope,
+                        std::vector<uint8_t>(payload + 4, payload + 20),
+                        std::vector<uint8_t>(payload + 20, payload + 36),
+                    });
+                    return kIOReturnSuccess;
+                }
+                if (cmd[4] == kAcmCmdContextGetData) {
+                    ++getDataCalls;
+                    assert(outDesc && outDesc->direction == kIODirectionIn && *outLen32 == outDesc->getLength());
+                    assert(inLen == kAcmGetDataCmdBytes);
+                    std::vector<uint8_t> handle(cmd.begin() + 8, cmd.begin() + 24);
+                    const uint32_t slot = getLe32(cmd.data() + 24);
+                    assert(cmd[28] == 0 && getLe32(cmd.data() + 29) == 0);
+                    if (!validHandles.count(handle))
+                        return -7;
+                    auto it = storedData.find({handle, slot});
+                    if (it == storedData.end())
+                        return -7;
+                    if (forceOversizedOutLen) {
+                        *outLen32 = *outLen32 + 1;
+                        return kIOReturnSuccess;
+                    }
+                    if (it->second.size() > *outLen32)
+                        return -8;
+                    if (!it->second.empty())
+                        assert(outDesc->writeBytes(0, it->second.data(), it->second.size()) == it->second.size());
+                    *outLen32 = static_cast<uint32_t>(it->second.size());
+                    return kIOReturnSuccess;
+                }
+                assert(false && "unexpected ACM command");
+                return kIOReturnUnsupportedMode;
+            }
+        };
+
+        auto *mockAcm = new MockAcm;
+        mockAcm->validHandles.insert(acmCtxHandle);
+        mockAcm->validHandles.insert(acmSecretHandle);
+        gMockAcmService = mockAcm;
+
+        // 1) Privacy & Security ("Open Anyway") / coreautha path: plaintext password + items[4] policy ACMHandle.
+        gLog.clear();
+        assert(verifyUser(od, pwA, verifierA, boundToken, 0, acmCtxHandle) == kIOReturnSuccess);
+        assert(mockAcm->added.size() == 1);
+        assert(mockAcm->added[0].handle == acmCtxHandle && mockAcm->added[0].credType == kAcmCredPasscodeValidated2 &&
+               mockAcm->added[0].flags == 0 && mockAcm->added[0].scope == kAcmScopeContext &&
+               mockAcm->added[0].userUuid == uuidA && mockAcm->added[0].tokenUuid == uuidTok);
+
+        // 2) Wrong password with valid ACM handle: MUST fail with NotReadable and MUST NEVER add credential to ACM!
+        assert(verifyUser(od, pwWrong, verifierA, boundToken, 0, acmCtxHandle) == kIOReturnNotReadable);
+        assert(mockAcm->added.size() == 1);
+
+        // 3) Unbound token with right password + valid ACM handle: MUST fail and NEVER touch ACM!
+        assert(verifyUser(od, pwA, verifierA, unboundToken, 0, acmCtxHandle) == kIOReturnNotReadable);
+        assert(mockAcm->added.size() == 1);
+
+        // 4) Unknown/expired ACM handle even with right password: ACM rejects -> fvVerify returns kAksError.
+        assert(verifyUser(od, pwA, verifierA, boundToken, 0, acmUnknownHandle) == kAksError);
+        assert(mockAcm->added.size() == 1);
+
+        // 5) Console-domain gating (opts=2) still enforced before touching ACM.
+        assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2, acmCtxHandle) == kIOReturnNotPermitted);
+        assert(mockAcm->added.size() == 1);
+
+        // 6) Blank-password verifier with valid ACM handle sets kAcmPasscodeValidatedFlagNotSet (bit 0).
+        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, acmCtxHandle) == kIOReturnSuccess);
+        assert(mockAcm->added.size() == 2 && mockAcm->added[1].flags == kAcmPasscodeValidatedFlagNotSet &&
+               mockAcm->added[1].userUuid == uuidA && mockAcm->added[1].tokenUuid == uuidTok);
+
+        // 7) params->flags & kFvParamFlagAcm (bit 2): items[1] is a 16-byte ACM handle holding data[7] or data[5].
+        std::vector<uint8_t> acmFlagParams(24, 0);
+        acmFlagParams[8] = 0x04;
+        // Malformed/all-zero items[1] rejected cleanly.
+        assert(verifyUserOpts(od, acmFlagParams, {1, 2, 3}, verifierA, boundToken, 0) == kIOReturnBadArgument);
+        assert(verifyUserOpts(od, acmFlagParams, std::vector<uint8_t>(16, 0), verifierA, boundToken, 0) ==
+               kIOReturnBadArgument);
+        // Missing data[7] and data[5] -> kIOReturnNotReadable (after trying both slots).
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0) == kIOReturnNotReadable);
+        assert(mockAcm->getDataCalls == 2);
+        // data[7] (extractable passphrase) right password + target items[4] ACM handle -> succeeds and adds cred!
+        mockAcm->storedData[{acmSecretHandle, kAcmDataPassphraseExtractable}] = pwA;
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0, acmCtxHandle) ==
+               kIOReturnSuccess);
+        assert(mockAcm->added.size() == 3 && mockAcm->added[2].flags == 0 && mockAcm->added[2].userUuid == uuidA);
+        // data[7] wrong password -> kIOReturnNotReadable and no ACM add!
+        mockAcm->storedData[{acmSecretHandle, kAcmDataPassphraseExtractable}] = pwWrong;
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0, acmCtxHandle) ==
+               kIOReturnNotReadable);
+        assert(mockAcm->added.size() == 3);
+        // Fallback to data[5] when data[7] is absent -> succeeds!
+        mockAcm->storedData.erase({acmSecretHandle, kAcmDataPassphraseExtractable});
+        mockAcm->storedData[{acmSecretHandle, kAcmDataPassphrase}] = pwA;
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0) == kIOReturnSuccess);
+        // Oversized passphrase (> kMaxSecretBytes) or corrupted outLen32 > outCap rejected cleanly.
+        mockAcm->storedData[{acmSecretHandle, kAcmDataPassphrase}] = std::vector<uint8_t>(kMaxSecretBytes + 1, 'x');
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0) == kIOReturnNotReadable);
+        mockAcm->storedData[{acmSecretHandle, kAcmDataPassphrase}] = pwA;
+        mockAcm->forceOversizedOutLen = true;
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0) == kIOReturnNotReadable);
+        mockAcm->forceOversizedOutLen = false;
+        // Missing ACM service with params.flags & 4 -> kAksError.
+        gMockAcmService = nullptr;
+        assert(verifyUserOpts(od, acmFlagParams, acmSecretHandle, verifierA, boundToken, 0) == kAksError);
+        // Verify mockAcm refcount returned to 1 (zero leaked service/symbol/descriptor references) and no secret logged.
+        assert(mockAcm->refs == 1);
+        for (const std::string &line : gLog)
+            assert(line.find("correct-horse") == std::string::npos && line.find("not-the-password") == std::string::npos);
+        mockAcm->release();
+
         assert(verifyUser(od, pwWrong, verifierA, boundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, pwA, verifierA, unboundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, {}, verifierEmpty, boundToken) == kIOReturnNotReadable);  // unrelated KEK

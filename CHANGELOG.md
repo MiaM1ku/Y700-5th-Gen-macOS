@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## [v0.2.4] - 2026-12-23
+
+### 已实机验证的新增功能与修复
+- **CPU 全频动态调频与温控 (`Sm8750Thermal`)**：
+  - 适配 SM8850 PDP SCMI `0x13`（6×Perf 最高 3.63 GHz / 2×Prime 最高 4.61 GHz）、7 组 55 路 TSENS-v2 传感器与 PMK8850 ADC5-Gen4 温控护栏；
+  - `7-Zip (7zz b)` 全频实测单核 **7,492 MIPS（@ 4.39 GHz）** / 多核 **42,452 MIPS（@ 3.68 GHz）**。
+- **Adreno 840v2 硬件 Metal 与动态 DCVS (`BaldurGpu`)**：
+  - 实机验证 QFPROM 速度档位（18 OPP，最高 1200 MHz）、20.83 GB/s DDR 带宽、硬件 IO 一致性、动态 DCVS 与 TSENS5 85 °C 温控保护，桌面 165Hz 零故障。
+- **内置双扬声器与麦克风 (`BaldurAudio`，`baldur-audio=3`)**：
+  - 实机验证 2× AW88461 功放（`i2c4 0x34/0x37`，运行期加载本机提取的 `aw882xx_acf.bin`）与 WCD9395 SoundWire 麦克风均已接入 macOS 默认内置音频设备。
+- **Iris VPU 4.0 视频硬解 (`Sm8750Video`，`baldur-video=6 baldur-video-vt=1`)**：
+  - 实机验证 TrustZone PAS 9 固件加载（需从本机提取 `vpu40_2v.mbn`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC（3840×2160）** VideoToolbox 硬件解码。
+- **离线开机硬件时钟 (`sm8750-rtc=1`) 与 PSCI `ret` 空闲省电 (`baldur-cpuidle=1`)**：
+  - 实机验证 PMK8850 RTC + SDAM2 (`0xbc`) 离线开机自动恢复准确时间（`boot_set=1`），并在联网后通过 4 重 XPU 安全门控回写偏移；
+  - 实机验证 8 核 PSCI `ret` 运行期 cpuidle（搭配 USB OTG 动态 WFI 保护，零拒绝）。
+- **多档原生刷新率与 Liquid Glass 控制中心 (`NativeGopDisplay` + `baldur-osk`)**：
+  - 系统设置支持 **60 / 90 / 120 / 165Hz** 刷新率切换（默认 165Hz）；
+  - 升级 `baldur-osk` Liquid Glass 控制中心（新增触屏拖动与鼠标滚轮平滑滚动、紧凑布局）、旋转 HUD、内核级动态音量键、外接 USB/蓝牙键盘自动隐藏 OSK，以及直接重启并依赖 `tries=1` 回退 Android 的快捷按钮（空闲 CPU 占用 0%）。
+- **12 GB / 16 GB 双内存版本 UEFI 与 ESP 支持**：
+  - `tools/pack-baldur-esp.py` 新增 `--ram-gb {12,16}`，同步构建 16 GB（12.75 GiB 窗口）与 12 GB（8.75 GiB 窗口）两套匹配固件与 `macos_esp` 镜像（请按机型内存容量对应刷入，切勿混刷）。
+- **文档与 CI 改进**：
+  - 刷机与分区文档改为推荐 **紫罗兰工具箱（Violet Toolbox）** / **LTBox** 图形化 9008 分区（移除手动 LBA 计算），新增 Windows 一键 AI 辅助装机提示词（`docs/AI_WINDOWS_INSTALL_PROMPT.md`）；
+  - 新增 Dortania KDK `25F84` 头文件校验工作流、自托管构建工作流，并修复 Release 工作流仅发布当前版本更新日志（且不再覆盖 UEFI/ESP `SHA256SUMS.txt`）。
+
+### 实验性适配 / 持续实机验证中
+- **OpenGL-over-Metal (`BaldurMetalGL.bundle`)**：修复 MTLB v2.7 容器偏移、`NS_RETURNS_RETAINED` 所有权与 `NativeAdrenoMetal` 运行期 SPI 桩函数，持续验证 CorelDRAW 等 OpenGL 3D 应用。
+- **USB-C DP / HDMI 外接显示 (`Sm8750Dp` + `NativeGopDisplay`)**：已打通 FSA4480 SBU、DP0 AUX 与 256B EDID 读取；本版修复 DPU 13.0 `INTF_MUX`（`0x000f0002`）、`INTF_CONFIG2` 与 MDSS SMMU 32 MiB 边界探测/自愈，继续验证外接完整输出。
+- **隐私与安全性授权 (`KeyStoreStandIn` ACM SecureToken)**：启用 `baldur` 账户 SecureToken 并在内核接入 `AppleCredentialManager` 密码校验，继续实机验证「仍要打开」授权流程。
+- **S2idle 深度休眠**：默认保持关闭（维持短按电源键物理息屏），继续完善休眠唤醒体验。
+
 ## v0.2.3 (2026-12-23)
 
 - **WCN7860 蓝牙修复与实机验证 (`BaldurBtHciShim` + `Sm8750Bluetooth`)**：

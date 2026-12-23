@@ -418,6 +418,15 @@ static void testDescriptor()
   CHECK(deviceInfo(Kind::buttons).descriptor == kButtonsDescriptor && deviceInfo(Kind::buttons).descriptorBytes == sizeof kButtonsDescriptor);
 }
 
+static void testBaldurSleepGate()
+{
+  CHECK(!baldurSleepTriggerEnabled(false, 0));
+  CHECK(!baldurSleepTriggerEnabled(false, 1));
+  CHECK(!baldurSleepTriggerEnabled(true, 0));
+  CHECK(baldurSleepTriggerEnabled(true, 1));
+  CHECK(!baldurSleepTriggerEnabled(true, 2));
+}
+
 int main()
 {
   testSpmi();
@@ -426,6 +435,7 @@ int main()
   testIdlePeriod();
   testAdaptivePolling();
   testPowerKey();
+  testBaldurSleepGate();
   testDescriptor();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);

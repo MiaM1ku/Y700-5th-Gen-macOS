@@ -38,6 +38,7 @@
 #include "GopCompose.h"
 #include "GopFence.h"
 #include "GopRefresh.h"
+#include "GopExtDisplay.h"
 #include "GopShotDiagnostics.h"
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
 #include "../../Sm8750Dpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
@@ -2005,13 +2006,36 @@ static void testRefreshContract()
     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
-    for (const unsigned hz : {90u, 144u}) {
+    for (const unsigned hz : {90u, 144u, 165u}) {
         CHECK(fixedAttributes(hz, toAbs, w));
         CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
         CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
     CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+
+    // Discrete selectable refresh mode table (baldur 165 Hz default -> 165 / 120 / 90 / 60 Hz).
+    RefreshMode modes[kMaxRefreshModes]{};
+    CHECK(buildRefreshModes(165, true, 1000, modes) == 4);
+    CHECK(modes[0].timingId == 1000 && modes[0].hz == 165 && modes[0].score == 4000);
+    CHECK(modes[1].timingId == 1001 && modes[1].hz == 120 && modes[1].score == 3000);
+    CHECK(modes[2].timingId == 1002 && modes[2].hz == 90 && modes[2].score == 2000);
+    CHECK(modes[3].timingId == 1003 && modes[3].hz == 60 && modes[3].score == 1000);
+    CHECK(findRefreshModeByTimingId(modes, 4, 1000) == &modes[0]);
+    CHECK(findRefreshModeByTimingId(modes, 4, 1003) == &modes[3]);
+    CHECK(findRefreshModeByTimingId(modes, 4, 1004) == nullptr);
+    CHECK(findRefreshModeByHz(modes, 4, 165) == &modes[0]);
+    CHECK(findRefreshModeByHz(modes, 4, 90) == &modes[2]);
+    CHECK(findRefreshModeByHz(modes, 4, 144) == nullptr);
+    // Single-mode fallback (native-gop-display-modes=0).
+    CHECK(buildRefreshModes(165, false, 1000, modes) == 1);
+    CHECK(modes[0].timingId == 1000 && modes[0].hz == 165 && modes[0].score == 1000);
+    CHECK(findRefreshModeByTimingId(modes, 1, 1001) == nullptr);
+    // Lower boot rates never advertise above bootHz.
+    CHECK(buildRefreshModes(120, true, 1000, modes) == 3);
+    CHECK(modes[0].hz == 120 && modes[1].hz == 90 && modes[2].hz == 60);
+    CHECK(buildRefreshModes(60, true, 1000, modes) == 1 && modes[0].hz == 60);
+    CHECK(buildRefreshModes(144, true, 1000, modes) == 4 && modes[0].hz == 144 && modes[1].hz == 120 && modes[2].hz == 90 && modes[3].hz == 60);
     // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
     const uint64_t P = 200000;
     CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed
@@ -2328,8 +2352,103 @@ static void testTimedPresent()
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 }
 
+void testExternalDpContract()
+{
+    using namespace gopext;
+    using namespace baldurdp;
+
+    // 1. Baldur TB-323FU splash_region layout: 0xfc800000 + 0x2b00000 (43 MiB), primary 1904x3040 stride 7616 (22.08 MiB)
+    const ExtScanoutWindow win = computeExtScanout(0xfc800000ULL, 0x2b00000ULL, 0xfc800000ULL, 7616ULL * 3040ULL);
+    CHECK(win.valid);
+    CHECK(win.phys == 0xfde20000ULL);
+    CHECK(win.size == 0x014e0000ULL);
+    CHECK(!rangesOverlap(win.phys, win.size, 0xfc800000ULL, 7616ULL * 3040ULL));
+    // 3440x1440x4 fits inside 0x014e0000 (19,814,400 <= 21,889,024)
+    CHECK(uint64_t(alignedStride(3440u)) * 1440u == 19814400ULL);
+    CHECK(uint64_t(alignedStride(3440u)) * 1440u <= win.size);
+    // Odd width stride alignment (1366 -> 5504, 64B aligned)
+    CHECK(alignedStride(1366u) == 5504u && (alignedStride(1366u) % 64u) == 0u);
+    // Reject overlapping override, >4 GiB override, or zero splash space
+    CHECK(!computeExtScanout(0xfc800000ULL, 0x2b00000ULL, 0xfc800000ULL, 7616ULL * 3040ULL, 0xfd000000ULL, 0x1000000ULL).valid);
+    CHECK(!computeExtScanout(0xfc800000ULL, 0x2b00000ULL, 0xfc800000ULL, 7616ULL * 3040ULL, 0x100000000ULL, 0x1000000ULL).valid);
+    CHECK(!computeExtScanout(0xfc800000ULL, 0x1600000ULL, 0xfc800000ULL, 7616ULL * 3040ULL).valid);
+    // Valid explicit override outside primary panel
+    const ExtScanoutWindow ov = computeExtScanout(0, 0, 0xfc800000ULL, 7616ULL * 3040ULL, 0xfde20000ULL, 0x1400000ULL);
+    CHECK(ov.valid && ov.phys == 0xfde20000ULL && ov.size == 0x1400000ULL);
+
+    // 2. Mode filtering: admit 3440x1440@60, 2560x1440@120, 1920x1080@60; reject 3840x2160@60 (>20.875 MiB) and invalid timings
+    BaldurDpDisplayInfo info{};
+    info.size = sizeof(info);
+    info.version = kContractVersion;
+    info.generation = 2;
+    info.connected = 1;
+    info.activeModeIdx = 1; // 3440x1440@60
+    info.modeCount = 5;
+    // idx 0: 3840x2160@60 (33.18 MiB -> rejected)
+    info.modes[0] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, {0, 0}, 594000000u, 60u << 16};
+    // idx 1: 3440x1440@60 (19.81 MiB -> admitted, active!)
+    info.modes[1] = {3600, 3440, 32, 80, 48, 1481, 1440, 10, 28, 3, 1, 0, {0, 0}, 319750000u, (60u << 16)};
+    // idx 2: 2560x1440@120 (14.75 MiB -> admitted)
+    info.modes[2] = {2720, 2560, 32, 80, 48, 1525, 1440, 5, 77, 3, 1, 0, {0, 0}, 497750000u, (120u << 16)};
+    // idx 3: 1920x1080@59.94 (8.29 MiB -> admitted, roundedHz == 60)
+    info.modes[3] = {2200, 1920, 44, 148, 88, 1125, 1080, 5, 36, 4, 1, 1, {0, 0}, 148351648u, 3928228u};
+    // idx 4: invalid (zero pixelHz -> rejected)
+    info.modes[4] = {1650, 1280, 40, 220, 110, 750, 720, 5, 20, 5, 1, 1, {0, 0}, 0u, 60u << 16};
+
+    const ExtModeTable table = buildExtModes(info, win.size, 1000u);
+    CHECK(table.count == 3u);
+    CHECK(table.initialIdx == 0u); // dpIdx 1 landed at slot 0
+    CHECK(table.modes[0].timingId == 1000u && table.modes[0].dpModeIndex == 1u && table.modes[0].desc.hActive == 3440u);
+    CHECK(table.modes[1].timingId == 1001u && table.modes[1].dpModeIndex == 2u && table.modes[1].refreshHz == 120u);
+    CHECK(table.modes[2].timingId == 1002u && table.modes[2].dpModeIndex == 3u && table.modes[2].refreshHz == 60u);
+    CHECK(table.modes[0].score > table.modes[1].score && table.modes[1].score > table.modes[2].score);
+    CHECK(findExtModeByTimingId(table, 1001u) == &table.modes[1]);
+    CHECK(findExtModeByTimingId(table, 9999u) == nullptr);
+
+    // If activeModeIdx was 0 (rejected 4K), initialIdx falls back to slot 0 (3440x1440)
+    info.activeModeIdx = 0;
+    const ExtModeTable table2 = buildExtModes(info, win.size, 1000u);
+    CHECK(table2.count == 3u && table2.initialIdx == 0u && table2.modes[0].dpModeIndex == 1u);
+
+    // 3. Refresh bounds & IOMFBDisplayRefresh range words
+    const RefreshBounds unpl = extRefreshBounds(table, false);
+    CHECK(unpl.minHz == kUnpluggedMinHz && unpl.maxHz == kUnpluggedMaxHz);
+    const RefreshBounds conn = extRefreshBounds(table, true);
+    CHECK(conn.minHz == 60u && conn.maxHz == 120u);
+    uint64_t rWords[goprefresh::kWords] = {};
+    CHECK(rangeRefreshAttributes(conn.minHz, conn.maxHz, [](uint64_t ns) { return ns; }, rWords));
+    CHECK(rWords[goprefresh::kMinFixed] == goprefresh::periodFixed(120u));
+    CHECK(rWords[goprefresh::kMaxFixed] == goprefresh::periodFixed(60u));
+    CHECK(rWords[goprefresh::kMinAbs] < rWords[goprefresh::kMaxAbs]);
+    CHECK(rWords[goprefresh::kStepFixed] == 0u && rWords[goprefresh::kStepAbs] == 0u);
+    CHECK(!rangeRefreshAttributes(120u, 60u, [](uint64_t ns) { return ns; }, rWords));
+
+    // 4. IOAVVideoTimingData 80-byte packing
+    uint8_t raw[80] = {};
+    fillIoavTimingData(table.modes[0].desc, raw);
+    auto u32at = [&](size_t off) { uint32_t v = 0; std::memcpy(&v, raw + off, 4); return v; };
+    CHECK(u32at(4) == 3600u && u32at(8) == 3440u && u32at(12) == 32u && u32at(16) == 80u && u32at(20) == 48u && u32at(28) == 1u);
+    CHECK(u32at(36) == 1481u && u32at(40) == 1440u && u32at(44) == 10u && u32at(48) == 28u && u32at(52) == 3u && u32at(56) == (60u << 16) && u32at(60) == 0u);
+    CHECK(u32at(68) == 319750000u);
+
+    // 5. Fallback mode & string sanitization
+    const ExtModeTable fb = fallbackExtModes(win.size, 1000u);
+    CHECK(fb.count == 1u && fb.modes[0].desc.hActive == 1920u && fb.modes[0].desc.vActive == 1080u && fb.modes[0].dpModeIndex == kKeepActiveMode);
+    char mfg[4] = {};
+    sanitizeMfgCode("XMI", mfg);
+    CHECK(std::strcmp(mfg, "XMI") == 0);
+    sanitizeMfgCode("12?", mfg);
+    CHECK(std::strcmp(mfg, "EXT") == 0);
+    char pname[32] = {};
+    sanitizeProductName("Mi Monitor   \n", pname);
+    CHECK(std::strcmp(pname, "Mi Monitor") == 0);
+    sanitizeProductName("", pname);
+    CHECK(std::strcmp(pname, "Baldur External Display") == 0);
+}
+
 int main()
 {
+    testExternalDpContract();
     testPresentationContent();
     testShotBusyDiagnostics();
     testRefreshContract();

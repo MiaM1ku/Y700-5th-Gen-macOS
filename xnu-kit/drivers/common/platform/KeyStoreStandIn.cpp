@@ -16,6 +16,9 @@
 // Software FileVault / SecureToken operations (selectors 74..78, 84, 85) wrap per-user verifiers and volume
 // access tokens using PBKDF2-HMAC-SHA512 and HMAC-SHA256 keyed from /chosen/unique-chip-id, gated on
 // com.apple.keystore.filevault (root); device ownership queries return kIOReturnUnsupportedMode (no SEP LocalPolicy).
+// When aks_fv_verify_user_opts (75) carries an externalized ACM handle (items[4] acm_data, or items[1] with
+// aks_fv_param_s::flags bit 2), it talks to AppleCredentialManager over IOService::callPlatformFunction("performCommandV3")
+// (no link-time kext dependency) and adds kACMCredentialTypePasscodeValidated2 only after cryptographic verification.
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
@@ -1442,12 +1445,36 @@ constexpr uint32_t kFvTypeAccessToken = 1, kFvTypeVerifier = 2;
 constexpr uint32_t kFvOpBindAccessToken = 3, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17;
 constexpr uint32_t kFvFlagUnbound = 1u << 27;
 constexpr uint32_t kFvVerifyOptConsoleDomain = 1u << 1;
+constexpr uint64_t kFvParamFlagAcm = 1ull << 2;  // aks_fv_param_s::flags bit 2: items[1] is a 16-byte ACMHandle
 constexpr uint32_t kFvBlobVersion = 1;
 constexpr size_t kFvUuidBytes = 16, kFvSaltBytes = 16, kFvSrBytes = 8, kFvKeyBytes = 32, kFvMacBytes = 16;
 constexpr size_t kFvIdOff = 16, kFvKidOff = 32, kFvSaltOff = 48, kFvWrappedOff = 64;
 constexpr size_t kFvInnerTagOff = 96, kFvDevTagOff = 112, kFvBlobBytes = 128;
 constexpr size_t kFvParamsBytes = 24;   // sizeof(aks_fv_param_s)
 constexpr size_t kMaxFvDerBytes = 4096;  // AppleKeyStore.framework aks_fv_* DER buffer cap
+
+// AppleCredentialManager in-kernel command ABI ("performCommandV3" via IOService::callPlatformFunction).
+// Wire format and ACMPerformCommandContextV3 layout match AppleMobileFileIntegrity::_ACMKernelTransport and
+// AppleCredentialManager::performCommandExV3 / ProcessRawCommand on macOS 27.3 (acm_fastsim=1).
+constexpr uint32_t kAcmMagic = 0x53435244u;  // "DRCS" little-endian ('D', 'R', 'C', 'S')
+constexpr uint8_t kAcmVersion = 2;
+constexpr uint8_t kAcmCmdAddCredential = 5;
+constexpr uint8_t kAcmCmdContextGetData = 41;
+constexpr uint32_t kAcmCredPasscodeValidated2 = 10;
+constexpr uint32_t kAcmScopeContext = 1;
+constexpr uint32_t kAcmPasscodeValidatedFlagNotSet = 1u << 0;
+constexpr uint32_t kAcmDataPassphrase = 5;
+constexpr uint32_t kAcmDataPassphraseExtractable = 7;
+constexpr int32_t kAcmClientIdPrivileged = -2;  // SEP-equivalent permission bit 59 (0x0800000000000000) in acm_fastsim=1
+constexpr size_t kAcmHandleBytes = 16;
+constexpr size_t kAcmHeaderBytes = 8;
+constexpr size_t kAcmCredHeaderBytes = 32;
+constexpr size_t kAcmPasscodeValidated2DataBytes = 52;
+constexpr size_t kAcmAddCredPasscodeValidated2CmdBytes =
+    kAcmHeaderBytes + kAcmHandleBytes + kAcmCredHeaderBytes + kAcmPasscodeValidated2DataBytes + sizeof(uint32_t);
+constexpr size_t kAcmGetDataCmdBytes =
+    kAcmHeaderBytes + kAcmHandleBytes + sizeof(uint32_t) + 1 + sizeof(uint32_t);
+constexpr size_t kAcmCommandContextV3Bytes = 29;
 constexpr int64_t kFvPbkdf2Iterations = 100000;  // no stock value: the shadow hash's cost, so a verifier is no cheaper to attack
 
 struct DerSlice {
@@ -1476,6 +1503,141 @@ bool parseDerOctetSeq(const uint8_t *p, size_t n, DerSlice *items, size_t count)
 bool validFvParams(const DerSlice &params)
 {
     return params.len <= kFvParamsBytes;
+}
+
+uint64_t fvParamFlags(const DerSlice &params)
+{
+    uint8_t padded[kFvParamsBytes] = {};
+    if (params.len && params.data)
+        memcpy(padded, params.data, params.len <= kFvParamsBytes ? params.len : kFvParamsBytes);
+    return static_cast<uint64_t>(getLe32(padded + 8)) | (static_cast<uint64_t>(getLe32(padded + 12)) << 32);
+}
+
+bool isAllZero(const uint8_t *p, size_t n)
+{
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; ++i)
+        acc |= p[i];
+    return acc == 0;
+}
+
+// Sends one raw ACM command to AppleCredentialManager via IOService::callPlatformFunction("performCommandV3").
+// Returns kIOReturnNotFound if AppleCredentialManager is not registered; otherwise ACM's return code.
+IOReturn acmPerformCommand(uint8_t *cmdBuf, size_t cmdLen, uint8_t *outBuf, size_t outCap, size_t *outLen)
+{
+    if (!cmdBuf || cmdLen < kAcmHeaderBytes || (outCap && !outBuf))
+        return kIOReturnBadArgument;
+    OSDictionary *match = IOService::serviceMatching("AppleCredentialManager");
+    if (!match)
+        return kIOReturnNoMemory;
+    IOService *acm = IOService::copyMatchingService(match);
+    match->release();
+    if (!acm)
+        return kIOReturnNotFound;
+
+    const OSSymbol *sym = OSSymbol::withCString("performCommandV3");
+    IOMemoryDescriptor *inDesc = IOMemoryDescriptor::withAddress(cmdBuf, cmdLen, kIODirectionOut);
+    IOMemoryDescriptor *outDesc =
+        outCap ? IOMemoryDescriptor::withAddress(outBuf, outCap, kIODirectionIn) : nullptr;
+    IOReturn rc = kIOReturnNoMemory;
+    if (sym && inDesc && (!outCap || outDesc)) {
+        // ACMPerformCommandContextV3 (29 bytes, unaligned/packed):
+        //   [0..3]   int32_t  clientId (-2 = privileged kernel / SEP-equivalent in acm_fastsim=1)
+        //   [4..11]  uint64_t owningTask (0 = kernel task)
+        //   [12]     uint8_t  cmdId (cmdBuf[4])
+        //   [13..28] uint8_t  reserved[16] (0)
+        uint8_t ctx[kAcmCommandContextV3Bytes] = {};
+        putLe32(ctx, static_cast<uint32_t>(kAcmClientIdPrivileged));
+        ctx[12] = cmdBuf[4];
+        uint32_t outLen32 = static_cast<uint32_t>(outCap);
+        rc = acm->callPlatformFunction(sym, false, inDesc, outDesc, &outLen32, ctx);
+        if (rc == kIOReturnSuccess && outLen) {
+            if (outLen32 <= outCap)
+                *outLen = outLen32;
+            else
+                rc = kAksError;
+        }
+        wipe(ctx, sizeof(ctx));
+    }
+    if (outDesc)
+        outDesc->release();
+    if (inDesc)
+        inDesc->release();
+    if (sym)
+        sym->release();
+    acm->release();
+    return rc;
+}
+
+// Reads a stored passphrase from an externalized ACM handle (data[7|prop=0], falling back to data[5|prop=0]).
+IOReturn acmFetchPassphrase(const uint8_t handle[kAcmHandleBytes], uint8_t *outBuf, size_t outCap, size_t &outLen)
+{
+    static const uint32_t kSlots[2] = {kAcmDataPassphraseExtractable, kAcmDataPassphrase};
+    uint8_t cmd[kAcmGetDataCmdBytes] = {};
+    putLe32(cmd, kAcmMagic);
+    cmd[4] = kAcmCmdContextGetData;
+    cmd[7] = kAcmVersion;
+    memcpy(cmd + kAcmHeaderBytes, handle, kAcmHandleBytes);
+
+    IOReturn lastRc = kAksError;
+    for (uint32_t slot : kSlots) {
+        putLe32(cmd + kAcmHeaderBytes + kAcmHandleBytes, slot);
+        cmd[kAcmHeaderBytes + kAcmHandleBytes + 4] = 0;  // getSizeOnly = false
+        putLe32(cmd + kAcmHeaderBytes + kAcmHandleBytes + 5, 0);  // paramCount = 0
+        size_t got = 0;
+        lastRc = acmPerformCommand(cmd, sizeof(cmd), outBuf, outCap, &got);
+        if (lastRc == kIOReturnSuccess) {
+            outLen = got;
+            wipe(cmd, sizeof(cmd));
+            return kIOReturnSuccess;
+        }
+        if (lastRc == kIOReturnNotFound) {
+            IOLog("AppleKeyStore: AppleCredentialManager unavailable for passphrase lookup\n");
+            wipe(cmd, sizeof(cmd));
+            return kAksError;
+        }
+    }
+    IOLog("AppleKeyStore: ACM passphrase lookup refused (0x%x)\n", static_cast<unsigned>(lastRc));
+    wipe(cmd, sizeof(cmd));
+    return kAksAuthError;
+}
+
+// Adds kACMCredentialTypePasscodeValidated2 (type 10) to a validated ACM handle after cryptographic verification.
+// AppleCredentialManager overwrites timestamp and domain and mirrors type 10 into the global credential set.
+IOReturn acmAddPasscodeValidated2(const uint8_t handle[kAcmHandleBytes], const uint8_t userUuid[kFvUuidBytes],
+                                  const uint8_t tokenUuid[kFvUuidBytes], bool emptyPasscode)
+{
+    uint8_t cmd[kAcmAddCredPasscodeValidated2CmdBytes] = {};
+    putLe32(cmd, kAcmMagic);
+    cmd[4] = kAcmCmdAddCredential;
+    cmd[7] = kAcmVersion;
+    memcpy(cmd + kAcmHeaderBytes, handle, kAcmHandleBytes);
+
+    // ACMCredential header (32 bytes) at cmd + 24; domain (+4) and timestamp (+16) are filled by ACM itself.
+    uint8_t *cred = cmd + kAcmHeaderBytes + kAcmHandleBytes;
+    putLe32(cred + 0, kAcmCredPasscodeValidated2);
+    putLe32(cred + 28, static_cast<uint32_t>(kAcmPasscodeValidated2DataBytes));
+
+    // ACMCredentialDataPasscodeValidated2 (52 bytes) at cred + 32:
+    //   [+0..+3]   flags (bit 0 = passcode not set; bit 5 = PKI must be 0)
+    //   [+4..+19]  userUUID (from verified verifier blob)
+    //   [+20..+35] tokenUUID (from verified access token blob)
+    //   [+36..+51] reserved / optional volume UUID (zero)
+    uint8_t *payload = cred + kAcmCredHeaderBytes;
+    putLe32(payload + 0, emptyPasscode ? kAcmPasscodeValidatedFlagNotSet : 0u);
+    memcpy(payload + 4, userUuid, kFvUuidBytes);
+    memcpy(payload + 20, tokenUuid, kFvUuidBytes);
+
+    // Trailing ACMScope (4 bytes): kACMScopeContext (1).
+    putLe32(payload + kAcmPasscodeValidated2DataBytes, kAcmScopeContext);
+
+    const IOReturn acmRc = acmPerformCommand(cmd, sizeof(cmd), nullptr, 0, nullptr);
+    wipe(cmd, sizeof(cmd));
+    if (acmRc != kIOReturnSuccess) {
+        IOLog("AppleKeyStore: ACM PasscodeValidated2 add refused (0x%x)\n", static_cast<unsigned>(acmRc));
+        return kAksError;
+    }
+    return kIOReturnSuccess;
 }
 
 size_t encodeDerOctetSeq1(const uint8_t *item, size_t itemLen, uint8_t *out, size_t cap)
@@ -2253,7 +2415,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
     // aks_fv_verify_user_opts (75): scalars (der_addr, der_len, opts);
-    // DER: SEQUENCE { params, passcode, verifier, access_token, acm_data }; struct out: empty SEQUENCE {} (no raw VEK export).
+    // DER: SEQUENCE { params, passcode_or_acm, verifier, access_token, acm_data }; struct out: empty SEQUENCE {} (no raw VEK export).
     IOReturn fvVerify(IOExternalMethodArguments *args) const
     {
         if (!hasCap(kCapFileVault))
@@ -2268,26 +2430,50 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (rc != kIOReturnSuccess)
             return rc;
         DerSlice items[5];
-        uint8_t dev[SHA256_DIGEST_LENGTH], kek[kFvKeyBytes];
-        if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0]) ||
-            items[1].len > kMaxSecretBytes) {
+        uint8_t dev[SHA256_DIGEST_LENGTH] = {}, kek[kFvKeyBytes] = {}, acmSecret[kMaxSecretBytes] = {};
+        if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0])) {
             rc = kIOReturnBadArgument;
-        } else if (items[4].len != 0) {
-            // Only the Secure Enclave can validate an ACM context (matches unlockDevice).
-            rc = kIOReturnNotPermitted;
-        } else if (!deviceKey(dev)) {
-            rc = kAksError;
         } else {
-            rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
-            if (rc == kIOReturnSuccess)
-                rc = fvUnwrapAccessToken(dev, items[3].data, items[3].len, kek, nullptr);
+            const bool secretFromAcm = (fvParamFlags(items[0]) & kFvParamFlagAcm) != 0;
+            const bool hasTargetAcm = items[4].len != 0;
+            const uint8_t *pwData = items[1].data;
+            size_t pwLen = items[1].len;
+            if (hasTargetAcm && (items[4].len != kAcmHandleBytes || isAllZero(items[4].data, kAcmHandleBytes))) {
+                rc = kIOReturnBadArgument;
+            } else if (secretFromAcm) {
+                if (items[1].len != kAcmHandleBytes || isAllZero(items[1].data, kAcmHandleBytes)) {
+                    rc = kIOReturnBadArgument;
+                } else {
+                    rc = acmFetchPassphrase(items[1].data, acmSecret, sizeof(acmSecret), pwLen);
+                    pwData = acmSecret;
+                }
+            } else if (items[1].len > kMaxSecretBytes) {
+                rc = kIOReturnBadArgument;
+            } else {
+                rc = kIOReturnSuccess;
+            }
+
             if (rc == kIOReturnSuccess) {
-                static const uint8_t kEmptySeq[2] = {0x30, 0x00};
-                rc = writeOutput(args, kEmptySeq, sizeof(kEmptySeq));
+                if (!deviceKey(dev)) {
+                    rc = kAksError;
+                } else {
+                    rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, pwData, pwLen, kek);
+                    if (rc == kIOReturnSuccess)
+                        rc = fvUnwrapAccessToken(dev, items[3].data, items[3].len, kek, nullptr);
+                    if (rc == kIOReturnSuccess && hasTargetAcm) {
+                        rc = acmAddPasscodeValidated2(items[4].data, items[2].data + kFvIdOff,
+                                                      items[3].data + kFvIdOff, pwLen == 0);
+                    }
+                    if (rc == kIOReturnSuccess) {
+                        static const uint8_t kEmptySeq[2] = {0x30, 0x00};
+                        rc = writeOutput(args, kEmptySeq, sizeof(kEmptySeq));
+                    }
+                }
             }
         }
         wipe(dev, sizeof(dev));
         wipe(kek, sizeof(kek));
+        wipe(acmSecret, sizeof(acmSecret));
         return rc;
     }
 

@@ -38,6 +38,67 @@ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint
     return true;
 }
 
+// Discrete refresh-rate modes exposed in TimingElements so macOS System Settings -> Displays
+// lists and switches selectable refresh rates cleanly (e.g. 165 / 120 / 90 / 60 Hz on baldur).
+struct RefreshMode {
+    uint32_t timingId = 0;
+    uint32_t score = 0;
+    uint32_t hz = 0;
+};
+
+constexpr unsigned kMaxRefreshModes = 4;
+
+// Build a discrete mode list anchored at bootHz (slot 0 = baseTimingId with the highest score so
+// WindowServer picks bootHz by default). When multiMode is true, lower standard rates (165, 120,
+// 90, 60 Hz) strictly below bootHz are appended so the display never advertises above its panel rate.
+constexpr unsigned buildRefreshModes(uint32_t bootHz, bool multiMode, uint32_t baseTimingId,
+                                     RefreshMode out[kMaxRefreshModes])
+{
+    const uint32_t clampedBoot = (bootHz >= 30 && bootHz <= 240) ? bootHz : 60u;
+    uint32_t rates[kMaxRefreshModes] = {};
+    unsigned count = 0;
+    rates[count++] = clampedBoot;
+    if (multiMode) {
+        constexpr uint32_t kLadder[] = {165u, 120u, 90u, 60u};
+        for (uint32_t hz : kLadder) {
+            if (count >= kMaxRefreshModes)
+                break;
+            if (hz < clampedBoot)
+                rates[count++] = hz;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        out[i].timingId = baseTimingId + i;
+        out[i].score = (count - i) * 1000u;
+        out[i].hz = rates[i];
+    }
+    for (unsigned i = count; i < kMaxRefreshModes; ++i)
+        out[i] = RefreshMode{};
+    return count;
+}
+
+constexpr const RefreshMode *findRefreshModeByTimingId(const RefreshMode *modes, unsigned count, uint32_t timingId)
+{
+    if (!modes)
+        return nullptr;
+    for (unsigned i = 0; i < count; ++i) {
+        if (modes[i].timingId == timingId)
+            return &modes[i];
+    }
+    return nullptr;
+}
+
+constexpr const RefreshMode *findRefreshModeByHz(const RefreshMode *modes, unsigned count, uint32_t hz)
+{
+    if (!modes)
+        return nullptr;
+    for (unsigned i = 0; i < count; ++i) {
+        if (modes[i].hz == hz)
+            return &modes[i];
+    }
+    return nullptr;
+}
+
 // The VBL tick's next absolute deadline. due: the current one (0: none armed), now, period (all mach absolute time).
 //   - none armed: one period from now;
 //   - one still ahead (a swap submitted mid-period calls swap_begin_gated, which re-arms): kept, the phase does not move;

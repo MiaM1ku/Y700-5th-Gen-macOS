@@ -16,6 +16,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSIterator.h>
@@ -40,8 +42,9 @@ volatile int32_t baldur_buttons_stage = 0;
 namespace {
 
 struct Args {
-  uint32_t level;    // baldur-buttons
-  bool baldur;       // baldur-buttons=1: SM8850 TB-323FU (SPMI v8 PON 0x013 + TLMM GPIO 101 Vol Up)
+  uint32_t level;      // baldur-buttons
+  bool baldur;         // baldur-buttons=1: SM8850 TB-323FU (SPMI v8 PON 0x013 + TLMM GPIO 101 Vol Up)
+  bool sleepTrigger;   // baldur-buttons-sleep=1 (with baldur-s2idle=1 / sm8750-sleep=1): short-press Power sleeps macOS
 };
 Args gArgs;
 
@@ -56,6 +59,8 @@ void readArgs()
 {
   gArgs.level = bootArg("baldur-buttons", 0);
   gArgs.baldur = bootArg("baldur-buttons-hw", gArgs.level ? 1 : 0) != 0;
+  const bool s2idleOn = bootArg("baldur-s2idle", 0) == 1u || bootArg("sm8750-sleep", 0) == 1u;
+  gArgs.sleepTrigger = baldurSleepTriggerEnabled(s2idleOn, bootArg("baldur-buttons-sleep", 0));
 }
 
 // Explicit ldr/str, as Sm8750Dwc3 does: every store from a general register.
@@ -175,6 +180,7 @@ class BaldurButtons : public IOService {
   uint32_t fBaldurPwrShortCount = 0;
   bool fBaldurPwrLongSent = false;
   bool fBaldurScreenOff = false;
+  bool fVolumeSwap = false;
   IOService *fBaldurBacklight = nullptr;
   IOService *fBaldurTouch = nullptr;
   // the power key with Sm8750Policy (PowerKey.h)
@@ -200,6 +206,7 @@ class BaldurButtons : public IOService {
 public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn setProperties(OSObject *properties) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
@@ -215,9 +222,12 @@ IOService *BaldurButtons::probe(IOService *provider, SInt32 *score)
 bool BaldurButtons::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: baldur-buttons=%u: power, vol-, vol+ over SPMI, polled every %u ms (%u ms while idle), debounce %u ms, read only",
-       gArgs.level, kPollMs, kIdlePollMs, kDebounceMs);
+  note("start: baldur-buttons=%u: power, vol-, vol+ over SPMI, polled every %u ms (%u ms while idle), debounce %u ms, read only%s",
+       gArgs.level, kPollMs, kIdlePollMs, kDebounceMs,
+       gArgs.sleepTrigger ? "; short-press Power requests system sleep (baldur-buttons-sleep=1)" : "");
   setProperty("baldur-buttons", gArgs.level, 32);
+  setProperty("baldur-buttons-sleep", gArgs.sleepTrigger);
+  setProperty("baldur-volume-swap", false);
   if (!probeKeys() || !publishButtons()) {
     setProperty("baldur-buttons-stage", uint64_t(uint32_t(baldur_buttons_stage)), 32);
     return true;   // stays attached and does nothing more
@@ -444,6 +454,17 @@ void BaldurButtons::pollThread(void *self, wait_result_t)
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
       input->fFilter = Debounce();
       input->fPower.reset();
+      input->fBaldurPwrSince = 0;
+      input->fBaldurPwrLongSent = false;
+      if (input->fBaldurScreenOff) {
+        input->fBaldurScreenOff = false;
+        input->setProperty("baldur-screen-off", false);
+        if (input->fBaldurTouch) {
+          (void)input->fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
+                                                          reinterpret_cast<void *>(uintptr_t(0)),
+                                                          nullptr, nullptr, nullptr);
+        }
+      }
       plan = PollPlan(kIdlePollMs);
       note("wake %u: polling again; the keys are read afresh (a key down now is reported only after it has been up once)",
            input->fSleeps);
@@ -548,34 +569,47 @@ void BaldurButtons::poll()
       fBaldurPwrLongSent = false;
       if (!wasLong && held < kBaldurLongMs) {
         ++fBaldurPwrShortCount;
-        fBaldurScreenOff = !fBaldurScreenOff;
         setProperty("baldur-power-short", uint64_t(fBaldurPwrShortCount), 32);
-        setProperty("baldur-screen-off", fBaldurScreenOff);
-        if (!fBaldurBacklight) {
-          if (OSDictionary *m = IOService::serviceMatching("BaldurBacklight")) {
-            fBaldurBacklight = IOService::copyMatchingService(m);
-            m->release();
+        if (gArgs.sleepTrigger) {
+          if (policy()) {
+            askPolicy(uint32_t(held), uint8_t(down & ~kKeyPower));
+          } else if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            const IOReturn sleepRc = root->receivePowerNotification(kIOPMSleepNow);
+            note("baldur: power key short-press #%u (%llu ms) -> IOPMrootDomain kIOPMSleepNow (%#x)",
+                 fBaldurPwrShortCount, (unsigned long long)held, sleepRc);
+          } else {
+            note("baldur: power key short-press #%u (%llu ms) -> no IOPMrootDomain",
+                 fBaldurPwrShortCount, (unsigned long long)held);
           }
-        }
-        if (!fBaldurTouch) {
-          if (OSDictionary *m = IOService::serviceMatching("BaldurTouchHID")) {
-            fBaldurTouch = IOService::copyMatchingService(m);
-            m->release();
+        } else {
+          fBaldurScreenOff = !fBaldurScreenOff;
+          setProperty("baldur-screen-off", fBaldurScreenOff);
+          if (!fBaldurBacklight) {
+            if (OSDictionary *m = IOService::serviceMatching("BaldurBacklight")) {
+              fBaldurBacklight = IOService::copyMatchingService(m);
+              m->release();
+            }
           }
+          if (!fBaldurTouch) {
+            if (OSDictionary *m = IOService::serviceMatching("BaldurTouchHID")) {
+              fBaldurTouch = IOService::copyMatchingService(m);
+              m->release();
+            }
+          }
+          IOReturn blRc = kIOReturnNotFound, tcRc = kIOReturnNotFound;
+          if (fBaldurBacklight) {
+            blRc = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false,
+                                                          reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 0 : 1)),
+                                                          nullptr, nullptr, reinterpret_cast<void *>(uintptr_t(1)));
+          }
+          if (fBaldurTouch) {
+            tcRc = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
+                                                      reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 1 : 0)),
+                                                      nullptr, nullptr, nullptr);
+          }
+          note("baldur: power key short-press #%u (%llu ms) -> screen %s (bl=%#x touch=%#x)",
+               fBaldurPwrShortCount, (unsigned long long)held, fBaldurScreenOff ? "OFF" : "ON", blRc, tcRc);
         }
-        IOReturn blRc = kIOReturnNotFound, tcRc = kIOReturnNotFound;
-        if (fBaldurBacklight) {
-          blRc = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false,
-                                                        reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 0 : 1)),
-                                                        nullptr, nullptr, reinterpret_cast<void *>(uintptr_t(1)));
-        }
-        if (fBaldurTouch) {
-          tcRc = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
-                                                    reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 1 : 0)),
-                                                    nullptr, nullptr, nullptr);
-        }
-        note("baldur: power key short-press #%u (%llu ms) -> screen %s (bl=%#x touch=%#x)",
-             fBaldurPwrShortCount, (unsigned long long)held, fBaldurScreenOff ? "OFF" : "ON", blRc, tcRc);
       }
     }
     const uint8_t baldurReport = uint8_t((down & ~kKeyPower) | (fBaldurPwrLongSent ? kKeyPower : 0));
@@ -668,17 +702,38 @@ IOReturn BaldurButtons::setPowerState(unsigned long state, IOService *)
   return sm8750power::kAckNow;
 }
 
+IOReturn BaldurButtons::setProperties(OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict) return kIOReturnBadArgument;
+  OSObject *val = dict->getObject("baldur-volume-swap");
+  if (!val) return kIOReturnUnsupported;
+  bool swap = false;
+  if (OSNumber *num = OSDynamicCast(OSNumber, val)) swap = num->unsigned32BitValue() != 0;
+  else if (OSBoolean *b = OSDynamicCast(OSBoolean, val)) swap = b->getValue();
+  else return kIOReturnBadArgument;
+  __atomic_store_n(&fVolumeSwap, swap, __ATOMIC_RELEASE);
+  setProperty("baldur-volume-swap", swap);
+  return kIOReturnSuccess;
+}
+
 void BaldurButtons::send(uint8_t keys)
 {
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(&keys, kButtonsReportBytes, kIODirectionNone);
+  uint8_t wire = keys;
+  if (__atomic_load_n(&fVolumeSwap, __ATOMIC_ACQUIRE)) {
+    const uint8_t up = (keys & kKeyVolumeUp) ? kKeyVolumeDown : 0;
+    const uint8_t dn = (keys & kKeyVolumeDown) ? kKeyVolumeUp : 0;
+    wire = uint8_t((keys & ~(kKeyVolumeUp | kKeyVolumeDown)) | up | dn);
+  }
+  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(&wire, kButtonsReportBytes, kIODirectionNone);
   const IOReturn rc = report ? fButtons->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fReports;
   if (rc == kIOReturnSuccess) fSent = keys;   // else the next sample tries again
   if (rc != kIOReturnSuccess && ++fSendErrors > 5 && fSendErrors % 1000) return;   // a failing report: the first 5, then every 1000th
   if (gArgs.level >= 2 || rc != kIOReturnSuccess)
-    note("report %u: %02x (power %u, vol+ %u, vol- %u) handleReport %#x", fReports, keys, keys & kKeyPower ? 1 : 0,
-         keys & kKeyVolumeUp ? 1 : 0, keys & kKeyVolumeDown ? 1 : 0, rc);
+    note("report %u: %02x (wire %02x: power %u, vol+ %u, vol- %u) handleReport %#x", fReports, keys, wire, wire & kKeyPower ? 1 : 0,
+         wire & kKeyVolumeUp ? 1 : 0, wire & kKeyVolumeDown ? 1 : 0, rc);
 }
 
 // Bring-up: is the thread alive, and who is attached to the buttons' IOHIDInterface (IOHIDEventDriver, and its user clients).

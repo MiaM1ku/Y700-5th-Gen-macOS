@@ -2204,6 +2204,39 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "baldur-metal-gl"
+paths = ["userland/metal/baldur-gl/"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/baldur-gl userland/metal/baldur-gl/tests/baldur_metal_gl_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "baldur-dp-sm8850"
+paths = ["drivers/soc/dp/"]
+run = '''
+python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -I"$OUT" drivers/soc/dp/tests/baldur_dp_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "baldur-usbhost-sleep"
+paths = ["drivers/soc/usb/host/Sm8750UsbHost/BaldurHostSleep.h", "drivers/soc/usb/host/tests/baldur_host_sleep.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/baldur_host_sleep.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "ufs-slot-switch"
+paths = ["drivers/soc/ufs/"]
+run = '''
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/slot_switch_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-sm8850"
 paths = ["drivers/soc/audio/", "drivers/soc/audio-input/", "boards/baldur/board.toml"]
 run = '''

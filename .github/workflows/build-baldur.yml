@@ -207,6 +207,9 @@ jobs:
               root / "build/baldur-fw/userland/sm8750-rotated",
               root / "build/baldur-fw/userland/baldur-osk",
           ]
+          metal_gl = root / "build/baldur-fw/metal-addon/GPUBundles/BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL"
+          if metal_gl.is_file():
+              machos.append(metal_gl)
           missing = [str(p) for p in machos if not p.is_file()]
           if missing:
               raise SystemExit("Missing Mach-O binaries for TrustCache:\n  " + "\n  ".join(missing))
@@ -218,12 +221,15 @@ jobs:
           PY
 
           PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
-          python3 tools/pack-baldur-esp.py
+          python3 tools/pack-baldur-esp.py --ram-gb 16 --output build/esp/baldur-macos-esp-16gb.img
+          python3 tools/pack-baldur-esp.py --ram-gb 12 --output build/esp/baldur-macos-esp-12gb.img
           mkdir -p build/release
-          gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
-          sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
+          gzip -c -1 build/esp/baldur-macos-esp-16gb.img > build/release/baldur-macos-esp-16gb.img.gz
+          gzip -c -1 build/esp/baldur-macos-esp-12gb.img > build/release/baldur-macos-esp-12gb.img.gz
+          cp -f build/release/baldur-macos-esp-16gb.img.gz build/release/baldur-macos-esp.img.gz
+          (cd build/release && sha256sum baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
           cat build/release/SHA256SUMS.txt
-          echo "Local ESP image ready on runner: $(pwd)/build/release/baldur-macos-esp.img.gz"
+          echo "Local dual-RAM ESP images ready on runner under $(pwd)/build/release/"
 
       - name: Upload checksum summary only (no proprietary binaries)
         if: ${{ inputs.build_target != 'kdk-and-preflight' }}

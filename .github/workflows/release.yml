@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.0)'
+        description: 'Release tag (e.g. v0.2.4)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.2.4'
 
 permissions:
   contents: write
@@ -28,6 +28,7 @@ jobs:
 
       - name: Validate board contract and build companion tools
         run: |
+          set -euo pipefail
           python3 tools/check-board-contract.py
           python3 firmware/baldur/validate_memory_map.py
           mkdir -p dist
@@ -35,28 +36,75 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-set-tries1 tools/baldur-set-tries1.c
           gcc -O2 -Wall -Wextra -o dist/baldur-pack-sensors-linux-x86_64 tools/baldur-pack-sensors.c
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/baldur-pack-sensors-android-arm64 tools/baldur-pack-sensors.c
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          (cd dist && rm -f SHA256SUMS-tools.txt && sha256sum * > SHA256SUMS-tools.txt)
+          cat dist/SHA256SUMS-tools.txt
 
       - name: Determine release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Extract single-version release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          tag = sys.argv[1].strip()
+          bare = tag.lstrip("vV")
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+
+          sections = []
+          cur_hdr = None
+          cur_lines = []
+          for line in lines:
+              if line.startswith("## "):
+                  if cur_hdr is not None:
+                      sections.append((cur_hdr, cur_lines))
+                  cur_hdr = line
+                  cur_lines = [line]
+              elif cur_hdr is not None:
+                  cur_lines.append(line)
+          if cur_hdr is not None:
+              sections.append((cur_hdr, cur_lines))
+
+          if not sections:
+              raise SystemExit("CHANGELOG.md contains no '## ' release sections")
+
+          ver_re = re.compile(r"^##\s+\[?v?" + re.escape(bare) + r"\]?(?:\s|$|\()", re.IGNORECASE)
+          chosen = next((body for hdr, body in sections if ver_re.match(hdr)), None)
+          if chosen is None:
+              print(
+                  f"WARN: tag {tag} not found in CHANGELOG.md; falling back to top section: {sections[0][0]}",
+                  file=sys.stderr,
+              )
+              chosen = sections[0][1]
+
+          Path("release_notes.md").write_text("\n".join(chosen).strip() + "\n", encoding="utf-8")
+          print(f"Extracted release_notes.md ({len(chosen)} lines) from: {chosen[0]}")
+          PY
+          cat release_notes.md
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
               --title "Lenovo Y700 5th Gen (baldur) macOS 27.3 — $TAG" \
-              --notes-file CHANGELOG.md
+              --notes-file release_notes.md
           fi

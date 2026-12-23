@@ -200,7 +200,7 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation = 1;
     if (baldurMode) {
-        if (owner != PBM_OWNER) return;
+        if (owner != PBM_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) return;
     } else {
         if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
              !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
@@ -256,7 +256,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
         session.battery.no_vendor = 1;
         sm8750_contract_init(&session.contract);
         sm8750_contract_link(&session.contract, 0);
-        session.port.enable = 0;
+        session.port.enable = ready && portEvents;
     } else {
         baldur_battery_init(&session.battery);
         sm8750_contract_init(&session.contract);
@@ -422,7 +422,7 @@ static void dispatch(const Frame &f, uint64_t now) {
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
-            sm8750_contract_refresh(&c);
+            if (!baldurMode) sm8750_contract_refresh(&c);
             sm8750_port_publish(f.bytes, f.size);
         }
         return;
@@ -807,7 +807,7 @@ static void worker(void *, wait_result_t) {
         }
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
-        if (portEvents && runtime.epoch == session.epoch) {
+        if (!baldurMode && portEvents && runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
@@ -883,7 +883,7 @@ static bool start(IOService *service) {
     runtime.lock = IOLockAlloc();
     if (!runtime.lock) return false;
     uint32_t events = baldurMode ? 0u : 1u;
-    if (!baldurMode) PE_parse_boot_argn("baldur-port-events", &events, sizeof(events));
+    PE_parse_boot_argn("baldur-port-events", &events, sizeof(events));
     portEvents = events != 0;
     PE_parse_boot_argn("baldur-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;

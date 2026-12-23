@@ -176,7 +176,7 @@ public:
 
   void signal(bool high, bool irq = false, uint8_t pin = 3)
   {
-    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 0, 0, 0, 0, 0x16, 0, 1, 0xff};
+    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff};
     wire[14] = pin == 4 ? kMuxUsb3Dp : kMuxDp4;
     wire[20] = uint8_t(pin | (high ? 0x40 : 0) | (irq ? 0x80 : 0));
     const PortEvent event = decodePortEvent(wire.data(), wire.size());
@@ -256,7 +256,7 @@ public:
       CHECK(!auxOpen && !edidBytes && !sleepMask);
       ++probes;
       auxOpen = true;
-      const std::array<uint8_t, kDpReceiverCapBytes> caps{0x14, 0x1e, 0x84, 0, 0, 0, 1}; // HBR3, 4 lanes
+      const std::array<uint8_t, kDpReceiverCapBytes> caps{0x14, 0x14, 0x84, 0, 0, 0, 1}; // HBR2, 4 lanes
       std::copy(caps.begin(), caps.end(), bytes);
       return Aux::Ack;
     }
@@ -298,7 +298,7 @@ public:
   bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
   {
     CHECK(auxOpen && pins.hpd && !swing && !preemphasis && pattern == Pattern::Disabled);
-    CHECK(validDpLink({rate, lanes}) && rate <= kDpHbr2Khz && lanes <= plugPlan(pins).lanes);
+    CHECK(validDpLink({rate, lanes}) && rate <= kSm8750DpMaxRateKhz && lanes <= plugPlan(pins).lanes);
     ++phyAttempts;
     phy = {rate, lanes};
     return true;

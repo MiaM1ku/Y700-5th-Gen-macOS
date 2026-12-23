@@ -52,7 +52,7 @@ def build_seed_files() -> list[tuple[Path, str, int]]:
     def add(src: Path, proj_path: str, mode: int) -> None:
         files.append((src, proj_path, mode))
 
-    # 1. User record plist (SALTED-SHA512-PBKDF2 + DisabledTags;SecureToken)
+    # 1. User record plist (SALTED-SHA512-PBKDF2; eligible for KeyStoreStandIn software SecureToken)
     salt = hashlib.sha256(b"baldur-y700-5th-salt-v1").digest()
     rounds = 100000
     verifier = hashlib.pbkdf2_hmac("sha512", PASSWORD, salt, rounds, 128)
@@ -71,9 +71,11 @@ def build_seed_files() -> list[tuple[Path, str, int]]:
         "passwd": ["********"],
         "authentication_authority": [
             ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
-            ";DisabledTags;SecureToken",
         ],
         "ShadowHashData": [shadow],
+        "_writers_passwd": [USER],
+        "_writers_realname": [USER],
+        "_writers_hint": [USER],
     }
     p_user = SEED_DIR / f"{USER}.plist"
     write_bplist(p_user, user_record, 0o600)
@@ -219,6 +221,54 @@ if [ ! -f /private/var/db/.AppleSetupDone ] || [ ! -f /private/var/db/dslocal/no
     say "seeded user {USER} (id=$(/usr/bin/id {USER} 2>&1 || echo pending))"
 fi
 
+# 2b. Ensure '{USER}' is eligible for KeyStoreStandIn software SecureToken (no legacy DisabledTags;SecureToken)
+#     and auto-provision the first software SecureToken + SRP-RFC5054 shadow hash on unencrypted Data volumes that
+#     have zero APFS cryptographic users (fixes Privacy & Security "Open Anyway" ODErrorCredentialsMethodNotSupported).
+#     Never modifies a customized password (guarded by dscl -authonly).
+ensure_baldur_secure_token() {{
+    _i=0
+    while [ "$_i" -lt 15 ]; do
+        if /usr/bin/dscl . -read /Users/{USER} GeneratedUID >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 1
+        _i=$((_i + 1))
+    done
+    _aa=$(/usr/bin/dscl . -read /Users/{USER} AuthenticationAuthority 2>/dev/null || :)
+    case "$_aa" in
+        *";DisabledTags;SecureToken"*)
+            /usr/bin/dscl . -delete /Users/{USER} AuthenticationAuthority ";DisabledTags;SecureToken" 2>/dev/null || :
+            say "removed legacy DisabledTags;SecureToken from {USER}"
+            ;;
+    esac
+    for _wk in _writers_passwd _writers_realname _writers_hint; do
+        if ! /usr/bin/dscl . -read /Users/{USER} "$_wk" >/dev/null 2>&1; then
+            /usr/bin/dscl . -create /Users/{USER} "$_wk" {USER} 2>/dev/null || :
+        fi
+    done
+    _st=$(/usr/sbin/sysadminctl -secureTokenStatus {USER} 2>&1 || :)
+    case "$_st" in
+        *"DISABLED"*)
+            _cu=$(/usr/sbin/diskutil apfs listUsers /System/Volumes/Data 2>&1 || :)
+            case "$_cu" in
+                *"No cryptographic users"*)
+                    if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
+                        if /usr/bin/dscl . -passwd /Users/{USER} {PASSWORD.decode()} {PASSWORD.decode()} >/dev/null 2>&1 || \
+                           /usr/bin/dscl . -passwd /Users/{USER} {PASSWORD.decode()} >/dev/null 2>&1; then
+                            say "provisioned software SecureToken for {USER} ($(/usr/sbin/sysadminctl -secureTokenStatus {USER} 2>&1 | /usr/bin/tr '\\n' ' '))"
+                        else
+                            say "warn: dscl -passwd SecureToken provisioning failed for {USER}"
+                        fi
+                    else
+                        say "skipping auto SecureToken provisioning: {USER} password is customized"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+}}
+ensure_baldur_secure_token
+
 # Pre-seed ANSI keyboard types (40) so Keyboard Setup Assistant does not pop up for virtual/USB keyboards
 /usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
 
@@ -248,7 +298,12 @@ LOCKED_BEFORE=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindo
 /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 0 2>/dev/null || :
 /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver idleTime -int 0 2>/dev/null || :
 /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
-/usr/sbin/sysadminctl -screenLock off -password baldur >/dev/null 2>&1 || :
+disable_user_screenlock() {{
+    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 0 2>/dev/null || :
+    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0 2>/dev/null || :
+    /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock off -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+}}
+disable_user_screenlock
 if [ "$LOCKED_BEFORE" = "1" ] || [ "$LOCKED_BEFORE" = "true" ]; then
     say "clearing stale autoLoginUserScreenLocked -> restarting loginwindow"
     NEED_LOGIN_RESTART=1
@@ -286,13 +341,17 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         {{
             echo "=== BALDUR DIAG ($1) ==="
             /bin/date
-            /usr/sbin/sysctl hw.memsize kern.bootargs 2>&1
+            /usr/sbin/sysctl hw.memsize kern.baldur_bootargs 2>&1
             echo "--- Firmware & libexec ---"
-            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/BaldurAudio /opt/baldur/libexec 2>&1
+            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/BaldurMetalGL.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
             echo "--- Launchd jobs ---"
             /bin/launchctl list 2>&1 | /usr/bin/grep -E "baldur|baldur" || true
             echo "--- LoginWindow & ScreenLock ---"
             /usr/bin/defaults read /Library/Preferences/com.apple.loginwindow 2>&1 || true
+            /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock status 2>&1 || true
+            /usr/sbin/sysadminctl -secureTokenStatus {USER} 2>&1 || true
+            /usr/bin/dscl . -read /Users/{USER} AuthenticationAuthority 2>&1 || true
+            /usr/sbin/diskutil apfs listUsers /System/Volumes/Data 2>&1 || true
             /bin/ps aux 2>&1 | /usr/bin/grep -iE "loginwindow|LockScreen|ScreenLock|SecurityAgent|WindowServer|CoreAuthUI|baldur-osk|sm8750-rotated|sm8750-wifi" | /usr/bin/grep -v grep || true
             echo "--- IOReg BaldurVkbd ---"
             /usr/sbin/ioreg -r -c BaldurVirtualKbdHID -d 3 2>&1 | /usr/bin/head -n 40
@@ -311,6 +370,19 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -l -r -c Sm8750Wifi -d 1 2>&1 | /usr/bin/grep -v '"sm8750-wifi-scan" =' | /usr/bin/head -n 60
             echo "--- IOReg Sm8750AirLinkController ---"
             /usr/sbin/ioreg -l -r -c Sm8750AirLinkController -d 1 2>&1 | /usr/bin/grep -v '"IOReportLegend" =' | /usr/bin/head -n 50
+            echo "--- CPU Topology, Freq Scaling, Thermal & RTC/LPM ---"
+            /usr/sbin/sysctl hw.ncpu hw.activecpu hw.nperflevels hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu kern.baldur_cpu machdep.baldur_rtc machdep.sm8750_cpuidle machdep.sm8750_sleep machdep.baldur_cpuidle_wfi_holds 2>&1 || true
+            /usr/sbin/ioreg -l -r -c Sm8750Thermal -d 1 2>&1 | /usr/bin/grep -E "baldur-|scmi-|cpu[01]-(name|level-count|boot-mhz|current-mhz|opp-index|min-mhz-seen|max-mhz-seen|ceiling-mhz|fc-set|fc-get|level-changes|max-khz)|tsens-|hottest-|quiet-mC|skin-gear|thermal-throttle-state|adc-" | /usr/bin/head -n 80
+            echo "--- GPU (AGXAccelerator) & Display Refresh ---"
+            /usr/sbin/ioreg -l -r -c AGXAccelerator -d 1 2>&1 | /usr/bin/grep -E "model|MetalPlugin|IOGLBundleName|IOGLESBundleName|BaldurGpu" | /usr/bin/head -n 55
+            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|IOMFBUUID|DisplayPortCount" | /usr/bin/head -n 35
+            echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
+            /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
+            /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true
+            /usr/sbin/ioreg -l -r -c Sm8750Video -d 1 2>&1 | /usr/bin/head -n 60
+            /usr/sbin/ioreg -l -r -c AppleVideoToolboxParavirtualizationDriver -d 1 2>&1 | /usr/bin/head -n 45
+            echo "--- NativeUfs Slot-A Probe (read-only) ---"
+            /opt/baldur/libexec/baldur-osk --probe-slot-a 2>&1 || true
             echo "--- BaldurAudio / CoreAudio ---"
             /usr/sbin/ioreg -l -r -c BaldurAudio -d 1 2>&1 | /usr/bin/head -n 55
             /usr/sbin/ioreg -l -r -c BaldurAudioOutput -d 1 2>&1 | /usr/bin/head -n 45
@@ -343,12 +415,12 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
                     /usr/bin/tail -n 40 "$lf" 2>&1
                 fi
             done
-            echo "--- dmesg (BaldurAudio dedicated trace) ---"
-            /sbin/dmesg 2>&1 | /usr/bin/grep -E "BaldurAudio|Sm8750Audio" | /usr/bin/tail -n 80
+            echo "--- dmesg (Sm8750Video, Sm8750Dp & BaldurAudio dedicated trace) ---"
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Video|Sm8750VideoVT|Sm8750Dp|BaldurAudio|Sm8750Audio" | /usr/bin/tail -n 140
             echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
             /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
-            echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / RAM; Wi-Fi scan spam omitted) ---"
-            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|wcn7860|project image|memory outside|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 260
+            echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / GPU / Thermal / RTC / LPM / DP / Video / RAM; Wi-Fi scan spam omitted) ---"
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
         }} > "$OUT.tmp" 2>&1
         /bin/mv -f "$OUT.tmp" "$OUT" 2>/dev/null || :
         /bin/cp -f "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :
@@ -362,21 +434,30 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/sysctl -w machdep.baldur_diag=FLUSH >/dev/null 2>&1 || :
         fi
     }}
-    /bin/rm -f /tmp/baldur-power-req
-    # Root power-action helper for baldur-osk Power Menu (Restart to Android / Shut Down)
+    /bin/rm -f /tmp/baldur-power-req /tmp/baldur-reboot-now
+    # Root power-action helper for baldur-osk Control Center / Power Menu (instant reboot / shutdown;
+    # never blocked by dump_diag so clicking "Restart to Android" triggers /sbin/reboot within 0.5s).
     (
         while true; do
+            if [ -f /tmp/baldur-reboot-now ]; then
+                /bin/rm -f /tmp/baldur-reboot-now /tmp/baldur-power-req
+                /bin/sync
+                /sbin/reboot
+            fi
             if [ -f /tmp/baldur-power-req ]; then
                 act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
                 /bin/rm -f /tmp/baldur-power-req
                 case "$act" in
-                    reboot)
-                        dump_diag "pre-reboot"
+                    reboot-android|reboot|reboot-now)
+                        /bin/sync
+                        /sbin/reboot
+                        ;;
+                    force-slot-a-reboot)
+                        /opt/baldur/libexec/baldur-osk --force-slot-a >>/tmp/baldur-osk-0.log 2>&1 || :
                         /bin/sync
                         /sbin/reboot
                         ;;
                     shutdown)
-                        dump_diag "pre-shutdown"
                         /bin/sync
                         /sbin/shutdown -h now
                         ;;
@@ -386,11 +467,45 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         done
     ) </dev/null >/dev/null 2>&1 &
     /bin/sleep 20
+    disable_user_screenlock
     dump_diag "t+20s"
     /bin/sleep 25
     dump_diag "t+45s"
     /bin/sleep 45
     dump_diag "t+90s"
+    # Post-boot DP hotplug diag watcher: if HDMI/DP connects or changes state after t+90s,
+    # flush baldur-diag.txt + macos_nvram once more so BaldurDpLastActive & dmesg are always captured.
+    _dp_prev=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
+    _dp_flushes=0
+    while [ "$_dp_flushes" -lt 6 ]; do
+        /bin/sleep 5
+        _dp_cur=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
+        if [ -n "$_dp_cur" ] && [ "$_dp_cur" != "$_dp_prev" ]; then
+            case "$_dp_cur" in
+                *'"BaldurDpState" = "idle"'*)
+                    case "$_dp_cur" in
+                        *'"BaldurDpLastActive"'*)
+                            _dp_prev="$_dp_cur"
+                            _dp_flushes=$((_dp_flushes + 1))
+                            /bin/sleep 2
+                            dump_diag "dp-hotplug-$_dp_flushes"
+                            /bin/sleep 15
+                            ;;
+                        *)
+                            _dp_prev="$_dp_cur"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    _dp_prev="$_dp_cur"
+                    _dp_flushes=$((_dp_flushes + 1))
+                    /bin/sleep 2
+                    dump_diag "dp-hotplug-$_dp_flushes"
+                    /bin/sleep 15
+                    ;;
+            esac
+        fi
+    done
 ) </dev/null >/dev/null 2>&1 &
 """
     p_sh = SEED_DIR / "firstboot.sh"
@@ -527,6 +642,14 @@ def main() -> None:
          "System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources", 0o644),
         (metal / "NativeAdrenoMetal.publish",
          "System/Library/Extensions/NativeAdrenoMetal.publish", 0o644),
+        *((
+            (metal / "BaldurMetalGL.bundle/Contents/Info.plist",
+             "System/Library/Extensions/BaldurMetalGL.bundle/Contents/Info.plist", 0o644),
+            (metal / "BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL",
+             "System/Library/Extensions/BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL", 0o755),
+            (metal / "BaldurMetalGL.bundle/Contents/_CodeSignature/CodeResources",
+             "System/Library/Extensions/BaldurMetalGL.bundle/Contents/_CodeSignature/CodeResources", 0o644),
+        ) if (metal / "BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL").is_file() else ()),
         (FW / "touch/novatek_ts_fw.bin",
          "Library/Firmware/novatek/novatek_ts_fw.bin", 0o644),
         (FW / "userland/sm8750-rotated",
@@ -536,7 +659,6 @@ def main() -> None:
         *((wifi_install / "usr/local/libexec" / b, f"opt/baldur/libexec/{b}", 0o755) for b in wifi_bins),
         *((wifi_fw_dir / f, f"Library/Firmware/WCN7860/{f}", 0o644) for f in wifi_fw_names),
     ]
-
     project_mounts = [
         "System/Library/Extensions",
         "System/Library/LaunchDaemons",
@@ -546,6 +668,10 @@ def main() -> None:
         "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610",
         "opt/baldur",
     ]
+    video_fw = FW / "video/vpu40_2v.mbn"
+    if video_fw.is_file():
+        base_files.append((video_fw, "Library/Firmware/Sm8750Video/vpu40_2v.mbn", 0o644))
+        project_mounts.append("Library/Firmware/Sm8750Video")
     audio_fw = FW / "audio/aw882xx_acf.bin"
     if audio_fw.is_file():
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))

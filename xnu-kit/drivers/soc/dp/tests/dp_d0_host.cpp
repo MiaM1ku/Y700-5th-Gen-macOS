@@ -206,7 +206,13 @@ static void testMalformedEdid()
     CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
   };
   mutate(1, 0x00, Edid::BadHeader);
-  mutate(19, 3, Edid::UnsupportedVersion);
+  mutate(19, 2, Edid::UnsupportedVersion); // EDID 1.2 is rejected; EDID 1.3 and 1.4 are both valid
+  {
+    auto edid13 = good;
+    edid13[19] = 3;
+    seal(edid13.data());
+    CHECK(parseEdid(edid13.data(), edid13.size(), info) == Edid::Ok && info.modeCount >= 1);
+  }
   mutate(8, 0xff, Edid::BadManufacturer);
   mutate(126, 255, Edid::InvalidSize);
   mutate(126, 0, Edid::InvalidSize);

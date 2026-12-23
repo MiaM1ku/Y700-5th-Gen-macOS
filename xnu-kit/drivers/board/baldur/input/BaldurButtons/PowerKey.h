@@ -88,5 +88,13 @@ class PowerKey {
   uint32_t shortPresses_ = 0, longPresses_ = 0;
 };
 
+// Baldur (SM8850) short-press sleep gate: request real macOS s2idle only when both kernel s2idle
+// (baldur-s2idle=1 or sm8750-sleep=1) and baldur-buttons-sleep=1 are enabled; otherwise preserve
+// the backlight-off + touch-mute fallback.
+constexpr bool baldurSleepTriggerEnabled(bool s2idleEnabled, uint32_t buttonsSleepArg)
+{
+  return s2idleEnabled && buttonsSleepArg == 1u;
+}
+
 }  // namespace baldurbuttons
 #endif

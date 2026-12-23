@@ -205,8 +205,8 @@ void testAdmission()
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
   ++info.modes[0].timing.pixelKhz;
   CHECK(dpStreamFits(info.modes[0].timing, fullLink));
-  CHECK(!buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count);
-  CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8).count);
+  CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  CHECK(buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8).count == 1);
 }
 
 enum class Training { Connect, Fallback, Oscillate };
@@ -262,7 +262,7 @@ struct StressSink {
     CHECK(++nativeCalls <= 512);
     if (address == 0) {
       CHECK(size == 16 && ++probeReads == 1 && attempts.empty());
-      const std::array<uint8_t, 16> caps{0x14, 0x1e, 0x84, 0, 0, 0, 1}; // HBR3 sink, TPS2, 4 lanes
+      const std::array<uint8_t, 16> caps{0x14, 0x14, 0x84, 0, 0, 0, 1}; // HBR2 sink, TPS2, 4 lanes
       return readReply(FaultAt::Caps, caps, bytes);
     }
 

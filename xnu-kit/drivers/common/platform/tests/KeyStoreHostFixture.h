@@ -164,15 +164,27 @@ inline void IOLog(const char *format, ...)
 
 class OSObject {
 public:
-    int refs = 1;
+    mutable int refs = 1;
     virtual ~OSObject() = default;
-    void retain() { ++refs; }
-    virtual void release() { if (--refs == 0) delete this; }
+    void retain() const { ++refs; }
+    virtual void release() const { if (--refs == 0) delete this; }
 };
 
 class OSBoolean final : public OSObject {
 public:
-    void release() override {}
+    void release() const override {}
+};
+
+class OSSymbol final : public OSObject {
+public:
+    std::string value;
+    static const OSSymbol *withCString(const char *s)
+    {
+        auto *sym = new OSSymbol;
+        sym->value = s ? s : "";
+        return sym;
+    }
+    const char *getCStringNoCopy() const { return value.c_str(); }
 };
 inline OSBoolean gTrueBoolean;
 constexpr OSObject *kOSBooleanTrue = &gTrueBoolean;
@@ -240,25 +252,44 @@ public:
     }
 };
 
-class OSDictionary : public OSObject {};
+class OSDictionary : public OSObject {
+public:
+    std::string matchClass;
+};
+
+using IODirection = uint32_t;
+constexpr IODirection kIODirectionIn = 0x1;
+constexpr IODirection kIODirectionOut = 0x2;
 
 class IOMemoryDescriptor : public OSObject {
 public:
     uint8_t bytes[512]{};
+    void *extBuf = nullptr;
+    IODirection direction = 0;
     size_t length = sizeof(bytes);
     unsigned prepared = 0, completed = 0;
     IOReturn prepareResult = kIOReturnSuccess;
+    static IOMemoryDescriptor *withAddress(void *address, IOByteCount withLength, IODirection withDirection)
+    {
+        auto *d = new IOMemoryDescriptor;
+        d->extBuf = address;
+        d->length = withLength;
+        d->direction = withDirection;
+        return d;
+    }
     size_t getLength() const { return length; }
     IOReturn prepare() { ++prepared; return prepareResult; }
     IOReturn complete() { ++completed; return kIOReturnSuccess; }
     IOByteCount readBytes(size_t offset, void *dst, size_t n) const
     {
-        std::memcpy(dst, bytes + offset, n);
+        const uint8_t *src = extBuf ? static_cast<const uint8_t *>(extBuf) : bytes;
+        std::memcpy(dst, src + offset, n);
         return n;
     }
     IOByteCount writeBytes(size_t offset, const void *src, size_t n)
     {
-        std::memcpy(bytes + offset, src, n);
+        uint8_t *dst = extBuf ? static_cast<uint8_t *>(extBuf) : bytes;
+        std::memcpy(dst + offset, src, n);
         return n;
     }
 };
@@ -310,10 +341,30 @@ public:
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
 
+inline IOService *gMockAcmService = nullptr;
+
 class IOService : public OSObject {
 public:
     unsigned publications = 0, stops = 0;
     std::vector<std::pair<UInt32, int32_t>> messages;  // interest messages with a 4-byte argument
+    static OSDictionary *serviceMatching(const char *className, OSDictionary *table = nullptr)
+    {
+        auto *d = table ? table : new OSDictionary;
+        d->matchClass = className ? className : "";
+        return d;
+    }
+    static IOService *copyMatchingService(OSDictionary *matching)
+    {
+        if (matching && matching->matchClass == "AppleCredentialManager" && gMockAcmService) {
+            gMockAcmService->retain();
+            return gMockAcmService;
+        }
+        return nullptr;
+    }
+    virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *)
+    {
+        return kIOReturnUnsupportedMode;
+    }
     virtual IOReturn messageClients(UInt32 type, void *argument = nullptr, size_t argSize = 0)
     {
         int32_t value = 0;
@@ -329,8 +380,8 @@ public:
     void setName(const char *) {}
     bool setProperty(const char *, bool) { return true; }
     void registerService() { ++publications; }
-    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) = 0;
-    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) = 0;
+    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupportedMode; }
+    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupportedMode; }
 };
 
 constexpr size_t SHA256_DIGEST_LENGTH = 32;

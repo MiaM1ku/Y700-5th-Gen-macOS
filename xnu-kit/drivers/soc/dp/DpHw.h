@@ -94,4 +94,215 @@ enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kM
 // 8b/10b: a lane carries rate x 8 / 10 of payload.
 constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = 8100;
 
+// ------------------------------------------------------------------------------- SM8850 (kaanapali / baldur) hardware facts
+// Verified against boards/baldur/live-fdt.dtb, tb323fu-linux DTS/patches, and Kaanapali clock/DPU/PHY catalogs.
+namespace baldur {
+
+// DP0 controller (live-fdt.dtb /soc/qcom,dp_display@9ad2000; MDSS hwirq 12, GIC SPI 83).
+// CRITICAL: Never read or write ANY register in [kDpFirst, kDpEnd) unless MDSS GDSC + MDSS_AHB + the block's
+// required DPTX0 clock (AUX for ahb/aux, LINK+LINK_INTF for link, PIXEL0 for p0) are confirmed active, or SM8850 TZ
+// triggers a fatal system reset (900E dump mode).
+constexpr uint64_t kDpAhb = 0x09ad2000ULL, kDpAux = 0x09ad2200ULL, kDpLink = 0x09ad3000ULL,
+                   kDpP0 = 0x09ad4000ULL, kDpP1 = 0x09ad5000ULL, kDpHdcp = 0x09b41000ULL;
+constexpr uint32_t kDpAhbBytes = 0x10c, kDpAuxBytes = 0xc8, kDpLinkBytes = 0xb78, kDpP0Bytes = 0xa0, kDpP1Bytes = 0xa0;
+constexpr uint64_t kDpFirst = kDpAhb, kDpEnd = kDpP1 + kDpP1Bytes;
+constexpr uint32_t kDpMaxPclkKhz = 675000, kDpPhyVersion = 0x800;
+constexpr unsigned kDpMdssHwIrq = 12;
+
+// Additional DP AHB / AUX / Link / P0 register offsets and bitfields (msm dp_reg.h spec).
+constexpr uint32_t kAhbSwResetBit = 1u << 0;
+constexpr uint32_t kAhbPhyResetPll = 1u << 0, kAhbPhyReset = 1u << 2;
+constexpr uint32_t kIntrAuxXferDone = 1u << 3, kIntrWrongAddr = 1u << 6, kIntrTimeout = 1u << 9,
+                   kIntrNackDefer = 1u << 12, kIntrWrongDataCnt = 1u << 15, kIntrI2cNack = 1u << 18,
+                   kIntrI2cDefer = 1u << 21, kIntrPllUnlocked = 1u << 24, kIntrAuxError = 1u << 27;
+constexpr uint32_t kIntrStatus1Events = kIntrAuxXferDone | kIntrWrongAddr | kIntrTimeout | kIntrNackDefer |
+                                        kIntrWrongDataCnt | kIntrI2cNack | kIntrI2cDefer | kIntrAuxError;
+constexpr uint32_t kIntrStatus1AckShift = 1, kIntrStatus1MaskShift = 2;
+constexpr uint32_t kIntr2ReadyForVideo = 1u << 0, kIntr2IdlePatternSent = 1u << 3,
+                   kIntr2FrameEnd = 1u << 6, kIntr2CrcUpdated = 1u << 9;
+
+constexpr uint32_t kAuxCtrlEnable = 1u << 0, kAuxCtrlReset = 1u << 1;
+constexpr uint32_t kAuxDataReg = 0x34;
+constexpr uint32_t kAuxDataRead = 1u << 0, kAuxDataWrite = 0u, kAuxDataShift = 8, kAuxDataIndexShift = 16,
+                   kAuxDataMask = 0x0000ff00u, kAuxDataIndexWrite = 1u << 31;
+constexpr uint32_t kAuxTransI2c = 1u << 8, kAuxTransGo = 1u << 9, kAuxTransNoSendAddr = 1u << 10,
+                   kAuxTransNoSendStop = 1u << 11;
+constexpr uint32_t kAuxPhyIntClear = 0x4c, kAuxPhyIntStatus = 0xbc;
+
+constexpr uint32_t kLinkMvid = 0x10, kLinkNvid = 0x18, kLinkStartHorVer = 0x20, kLinkHsyncVsyncWidthPol = 0x24,
+                   kLinkValidBoundary = 0x30, kLinkValidBoundary2 = 0x34;
+constexpr uint32_t kMainlinkEnable = 1u << 0, kMainlinkReset = 1u << 1, kMainlinkFlushSdePeriph = 3u << 23,
+                   kMainlinkFbBoundarySel = 1u << 25;
+constexpr uint32_t kStateTps1 = 1u << 0, kStateTps2 = 1u << 1, kStateTps3 = 1u << 2, kStateTps4 = 1u << 3,
+                   kStateSendVideo = 1u << 7, kStatePushIdle = 1u << 8;
+constexpr uint32_t kMainlinkReadyForVideo = 1u << 0, kMainlinkReadyTrainShift = 3;
+constexpr uint32_t kCfgSyncAsync = 1u << 0, kCfgStaticDynCn = 1u << 1, kCfgProgressive = 1u << 2,
+                   kCfgLanesShift = 4, kCfgEnhancedFraming = 1u << 6, kCfgBpcShift = 8, kCfgAssr = 1u << 10,
+                   kCfgLsclkDivShift = 13;
+constexpr uint32_t kMisc0SyncClk = 1u << 0, kMisc0BpcShift = 5;
+
+constexpr uint32_t kP0VsyncPeriodF1 = 0x20, kP0VsyncWidthF0 = 0x24, kP0VsyncWidthF1 = 0x28,
+                   kP0DisplayVStartF0 = 0x2c, kP0DisplayVStartF1 = 0x30, kP0DisplayVEndF0 = 0x34,
+                   kP0DisplayVEndF1 = 0x38, kP0ActiveVStartF0 = 0x3c, kP0ActiveVStartF1 = 0x40,
+                   kP0ActiveVEndF0 = 0x44, kP0ActiveVEndF1 = 0x48, kP0ActiveHctl = 0x50,
+                   kP0PolarityCtl = 0x58, kP0TpgVideoConfig = 0x64, kP0DscDto = 0x7c,
+                   kP0AsyncFifoConfig = 0x88;
+constexpr uint32_t kP0IntfWideBus = 1u << 4, kP0TimingEngineDpuEn = 1u << 8,
+                   kP0TpgCheckerboard = 0x100u,
+                   kP0TpgVideoRgb8 = 0x05u; // BPP_8BIT (1) | RGB (4)
+
+// DISPCC (live-fdt.dtb clock-controller@9ba2000, len 0x20000).
+// All DPTX0 CBCRs are +0x10 and RCGs are +0x14 relative to SM8750.
+constexpr uint64_t kDispCc = 0x09ba2000ULL;
+constexpr uint32_t kDispCcBytes = 0x20000;
+constexpr uint32_t kCcPll0Mode = 0x0000, kCcPll0Opmode = 0x0004, kCcPll0LVal = 0x0010,
+                   kCcPll0AlphaVal = 0x0014, kCcPll0UserCtl = 0x0018;
+constexpr uint32_t kCcMdssGdsc = 0x9000, kCcInt2Gdsc = 0xb000, kCcNonGdscAhb = 0xc004;
+constexpr uint32_t kCcMdp = 0x8010, kCcMdpRcg = 0x8164, kCcAhbSwi = 0x80c0, kCcAhb = 0x80c4;
+constexpr uint32_t kCcDpLink = 0x805c, kCcDpRouterLinkIntf = 0x8060, kCcDpLinkIntf = 0x8064,
+                   kCcDpCrypto = 0x8068, kCcDpPixel0 = 0x806c, kCcDpPixel1 = 0x8070, kCcDpAux = 0x8074;
+constexpr uint32_t kCcDpLinkRcg = 0x81fc, kCcDpLinkDiv = 0x8214, kCcDpPixel0Rcg = 0x8218,
+                   kCcDpPixel1Rcg = 0x8230, kCcDpAuxRcg = 0x8248;
+constexpr uint32_t kGdscPwrOn = 1u << 31, kCbcrClkEn = 1u << 0, kCbcrClkOff = 1u << 31;
+constexpr uint32_t kRcgCmdUpdate = 1u << 0, kRcgCmdRootEn = 1u << 1;
+constexpr uint32_t kRcgCfgSrcShift = 8, kRcgCfgModeDualEdge = 2u << 12;
+// DISPCC RCG parent indices (dispcc-kaanapali):
+//   AUX (map 0): 0 = BI_TCXO (19.2 MHz)
+//   LINK (map 8): 0 = BI_TCXO, 1 = DP0_PHY_PLL_LINK_CLK
+//   PIXEL0/1 (map 5): 0 = BI_TCXO, 1 = DP0_PHY_PLL_LINK_CLK, 2 = DP0_PHY_PLL_VCO_DIV_CLK
+constexpr uint32_t kRcgSrcTcxo = 0, kRcgSrcDp0Link = 1, kRcgSrcDp0VcoDiv = 2;
+
+// GCC & TCSR (live-fdt.dtb gcc@100000, tcsr@1fc0000).
+// USB3 PHY CBCRs are +0x04 vs SM8750.
+constexpr uint64_t kGcc = 0x00100000ULL, kTcsr = 0x01fc0000ULL;
+constexpr uint32_t kGccBytes = 0x60000, kTcsrBytes = 0x20000;
+constexpr uint32_t kGccDispAhb = 0x27004, kGccDispSfAxi = 0x27008, kGccDispHfAxi = 0x2701c;
+constexpr uint32_t kGccUsb30Gdsc = 0x39004, kGccUsb3PhyGdsc = 0x50018;
+constexpr uint32_t kGccUsb3PhyAux = 0x39068, kGccUsb3PhyComAux = 0x3906c,
+                   kGccUsb3PhyPipe = 0x39070, kGccUsb3PhyAuxRcg = 0x39078;
+constexpr uint32_t kGccUsb3PhyBcr = 0x50000, kGccUsb3PhyPhyBcr = 0x50004, kGccUsb3DpPhyBcr = 0x50008;
+constexpr uint32_t kTcsrUsb3ClkrefEn = 0x1504c, kTcsrUsb2ClkrefEn = 0x1505c; // abs 0x01fd504c / 0x01fd505c
+
+// QMP USB3/DP Combo PHY v8 (live-fdt.dtb phy@88e8000, len 0x4000; kaanapali_usb3dpphy_cfg).
+constexpr uint64_t kQmp = 0x088e8000ULL;
+constexpr uint32_t kQmpBytes = 0x4000;
+constexpr uint32_t kDpComPhyMode = 0x00, kDpComSwReset = 0x04, kDpComPowerDown = 0x08,
+                   kDpComSwi = 0x0c, kDpComTypec = 0x10, kDpComTypecPwrdn = 0x14, kDpComResetOvrd = 0x1c;
+constexpr uint32_t kDpComSwPwrdn = 1u << 0, kDpComModeUsb3 = 1u << 0, kDpComModeDp = 1u << 1;
+constexpr uint32_t kTypecPortSelectVal = 1u << 0, kTypecPortSelectMux = 1u << 1;
+constexpr uint32_t kQmpPcs = 0x1e00, kQmpPcsStatus1 = 0x14;
+constexpr uint32_t kSerdesBiasEnClkbuflrEn = 0x0dc, kSerdesResetSmCntrl = 0x118;
+constexpr uint32_t kTxEmpPost1Lvl = 0x00c, kTxDrvLvl = 0x014, kTxTransceiverBiasEn = 0x054,
+                   kTxHighzDrvrEn = 0x058, kTxPolInv = 0x05c;
+constexpr uint32_t kDpPhyAuxIntMask = 0x54, kDpPhyTx0Tx1LaneCtl = 0x78, kDpPhyTx2Tx3LaneCtl = 0x9c;
+constexpr uint32_t kDpPhyAuxIntErrMask = 0x1fu; // STOP | DEC | SYNC | ALIGN | REQ
+constexpr uint32_t kDpPhyModeNormal = 0x5cu, kDpPhyModeReverse = 0x4cu;
+
+// MDSS / DPU 13.0 (live-fdt.dtb display-subsystem@9800000, len 0x1c8800; verified in dpu_13_0_kaanapali.h & Opd2515DpuProbe).
+// Panel owns CTL0, INTF1 (DSI0), INTF2 (DSI1), LM0/LM1, VIG0/VIG1 — DP MUST NEVER touch those blocks.
+// External DP SST path uses CTL1, INTF0, LM2 (PINGPONG_2) + DMA0 REC0 for widths <= 2560, and dual-LM
+// LM2 + LM3 + MERGE_3D_1 + DMA0/DMA1 REC0 for widths > 2560 (e.g. 3440x1440 ultrawide or 3840x2160 UHD).
+constexpr uint64_t kMdss = 0x09800000ULL, kMdp = 0x09801000ULL;
+constexpr uint32_t kMdssBytes = 0x1c9000;
+constexpr uint32_t kMdpOff = 0x001000;
+constexpr uint32_t kMdssHwRev = 0x000000, kMdssIntrStatus = 0x000010;
+constexpr uint32_t kMdpTopIntrStatus = kMdpOff + 0x014, kMdpTopIntrClear = kMdpOff + 0x018;
+constexpr uint32_t kMdpTopIntrIntf0Underrun = 1u << 24, kMdpTopIntrIntf0Vsync = 1u << 25;
+constexpr uint32_t kMdpTopDpPhyIntfSel = kMdpOff + 0x460;
+// MDP_DP_PHY_INTF_SEL: INTF0 = DPU_DP_PHY_0 (1 << 0) | PHY0 = INTF0 + 1 (1 << 6) (dpu_hw_top.c / dpu_hwio.h).
+constexpr uint32_t kMdpDpPhyIntfSelDp0 = (1u << 0) | (1u << 6);
+constexpr uint32_t kCtl0 = kMdpOff + 0x1f000, kCtl1 = kMdpOff + 0x20000, kCtlStride = 0x1000;
+constexpr uint32_t kCtlTop = 0x014, kCtlFlush = 0x018, kCtlStart = 0x01c, kCtlMerge3dActive = 0x0e4,
+                   kCtlWbActive = 0x0ec, kCtlDscActive = 0x0f0, kCtlIntfActive = 0x0f4, kCtlCdmActive = 0x0f8,
+                   kCtlFetchActive = 0x0fc, kCtlMerge3dFlush = 0x100,
+                   kCtlIntfFlush = 0x110, kCtlPeriphFlush = 0x128, kCtlPipeActive = 0x12c,
+                   kCtlLayerActive = 0x130, kCtlIntfMaster = 0x134;
+constexpr uint32_t kVig0 = kMdpOff + 0x2b000, kVig0Rec0 = kVig0 + 0x1000; // MDSS +0x2c000 / +0x2d000 (READ-ONLY!)
+constexpr uint32_t kVig1 = kMdpOff + 0x34000, kVig1Rec0 = kVig1 + 0x1000; // MDSS +0x35000 / +0x36000 (READ-ONLY!)
+constexpr uint32_t kDma0 = kMdpOff + 0x97000, kDma0Rec0 = kDma0 + 0x1000; // MDSS +0x98000 / +0x99000
+constexpr uint32_t kDma1 = kMdpOff + 0xa0000, kDma1Rec0 = kDma1 + 0x1000; // MDSS +0xa1000 / +0xa2000
+// DPU 13.0 SSPP CMN registers (relative to SSPP base, dpu_hw_sspp_v13.c & dpu_hw_util.c).
+constexpr uint32_t kSsppCmnClkCtrl = 0x00, kSsppCmnMultiRecOpMode = 0x10, kSsppCmnQosCtrl = 0x28,
+                   kSsppCmnDangerLut = 0x2c, kSsppCmnSafeLut = 0x30, kSsppCmnCreqLut0 = 0x34,
+                   kSsppCmnCreqLut1 = 0x38;
+// DPU 13.0 SSPP REC0 registers (relative to SSPP + 0x1000, dpu_hw_sspp_v13.c).
+constexpr uint32_t kRecSrcFormat = 0x00, kRecUnpackPattern = 0x04, kRecOpMode = 0x08, kRecConstColor = 0x0c,
+                   kRecImgSize = 0x10, kRecSrcSize = 0x14, kRecSrcXy = 0x18, kRecOutSize = 0x1c,
+                   kRecOutXy = 0x20, kRecSwPixExtLr = 0x24, kRecSwPixExtTb = 0x28,
+                   kRecSwPixExtLrOdx = 0x40, kRecSwPixExtTbOdx = 0x44, kRecSrc0Addr = 0x4c,
+                   kRecYStride0 = 0x5c, kRecYStride1 = 0x60, kRecCurrentSrc0Addr = 0x64, kRecCdpCntl = 0x78,
+                   kRecDecimation = 0x98, kRecFetchPipeActive = 0xc8, kRecUbwcErrorStatus = 0xd0;
+constexpr uint32_t kRecOpModePeOverride = 1u << 31;
+constexpr uint32_t kRecCdpPreload64Enable = (1u << 3) | (1u << 0);
+constexpr uint32_t kSsppQosDangerSafeEn = 1u << 0;
+// SM8850 linear QoS LUT defaults (live-fdt.dtb qcom,sde-{danger,safe,qos}-lut-linear).
+constexpr uint32_t kSsppDefaultDangerLut = 0x0000ffffu, kSsppDefaultSafeLut = 0x0000ff00u,
+                   kSsppDefaultCreqLut0 = 0x44556666u, kSsppDefaultCreqLut1 = 0x00112233u;
+// DPU 13.0 PINGPONG blocks (live-fdt.dtb qcom,sde-pp-off, MDSS-relative, len 0x2c).
+// PP0/PP1 belong to the built-in panel (READ-ONLY); PP2/PP3 carry external DP LM2/LM3.
+constexpr uint32_t kPp0 = 0x109000, kPp1 = 0x111000, kPp2 = 0x119000, kPp3 = 0x121000;
+constexpr uint32_t kPpPpbFifoSize = 0x1c;
+constexpr uint32_t kPpbBufMaxLines = 4u;
+constexpr uint32_t kLm0 = kMdpOff + 0x103000, kLm1 = kMdpOff + 0x10b000,
+                   kLm2 = kMdpOff + 0x113000, kLm3 = kMdpOff + 0x11b000,
+                   kLmStride = 0x8000;
+constexpr uint32_t kLmOpMode = 0x00, kLmOutSize = 0x04, kLmBgSrcSel = 0x14, kLmBorder0 = 0x1c, kLmBorder1 = 0x20;
+constexpr uint32_t kLmStage0 = 0x40, kLmStageStride = 0x30, kLmMaxBlendStages = 11;
+constexpr uint32_t kLmBlendOp = 0x00, kLmFgSrcSel = 0x04, kLmConstAlpha = 0x08;
+// DPU >= v12 LM_BLEND0_CONST_ALPHA_V12 packs 10-bit (bg_alpha << 0) | (fg_alpha << 16).
+constexpr uint32_t kLmConstAlphaOpaqueV12 = 0x03ff0000u;
+constexpr uint32_t kLmSrcSelResetV12 = 0x0000c0c0u;
+constexpr uint32_t kLmOpModeSplitRight = 1u << 31;
+constexpr uint32_t kMerge3d1 = kMdpOff + 0x164000; // MDSS +0x165000 (pairs PINGPONG_2 + PINGPONG_3)
+constexpr uint32_t kMerge3dMux = 0x00, kMerge3dMode = 0x04, kMerge3dModeHRowInt = 0x03u;
+constexpr uint32_t kDpuMaxSingleLmWidth = 2560u;
+constexpr uint32_t kIntf0 = kMdpOff + 0x18d000, kIntf1 = kMdpOff + 0x18e000,
+                   kIntf2 = kMdpOff + 0x18f000, kIntf3 = kMdpOff + 0x190000;
+constexpr uint32_t kIntfTimingEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, kIntfVsyncPeriodF0 = 0x00c,
+                   kIntfVsyncWidthF0 = 0x014, kIntfDispVStartF0 = 0x01c, kIntfDispVEndF0 = 0x024,
+                   kIntfActVStartF0 = 0x02c, kIntfActVEndF0 = 0x034, kIntfDispHctl = 0x03c, kIntfActHctl = 0x040,
+                   kIntfBorderColor = 0x044, kIntfUnderflowColor = 0x048, kIntfHsyncSkew = 0x04c,
+                   kIntfPolarityCtl = 0x050, kIntfConfig2 = 0x060, kIntfDispDataHctl = 0x064,
+                   kIntfActDataHctl = 0x068, kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8,
+                   kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0, kIntfProgFetchStart = 0x170,
+                   kIntfTimingAlignCtrl = 0x210, kIntfMux = 0x25c, kIntfUnderrunLineCount = 0x268,
+                   kIntfStatus = 0x26c;
+constexpr uint32_t kIntfCfgActiveHEn = 1u << 29, kIntfCfgActiveVEn = 1u << 30, kIntfCfgProgFetchEn = 1u << 31;
+constexpr uint32_t kIntfCfg2WideBus = 1u << 0, kIntfCfg2DataHctlEn = 1u << 4, kIntfCfg2Dpu13 = 1u << 28;
+constexpr uint32_t kIntfTimingAlignVideo = 0x11u;
+// DPU 13.0 INTF_MUX (+0x25c): bits [3:0] = primary PP, bits [19:16] = secondary/DSC PP (0xf = NONE).
+// Stock msm_drm.ko sde_hw_intf_bind_pingpong_blk preserves [19:16]=0xf on bind and writes 0x000f000f on unbind.
+constexpr uint32_t kIntfMuxMask = 0x000f000fu, kIntfMuxNone = 0x000f000fu, kIntfMuxPp2 = 0x000f0002u;
+constexpr uint64_t kDefaultSplashFb = 0xfc800000ULL;
+constexpr uint32_t kSplashRegionBase = 0xfc800000u, kSplashRegionEnd = 0xff300000u;
+
+// MDSS apps-smmu (live-fdt.dtb apps-smmu@15000000, MDSS unsec SID 0x800 mask 0x2 -> CB3).
+constexpr uint64_t kAppsSmmu = 0x15000000ULL;
+constexpr uint32_t kAppsSmmuBytes = 0x100000u;
+constexpr uint32_t kDisplaySmmuSid = 0x800u;
+constexpr uint32_t kSmmuIdr0 = 0x020, kSmmuIdr1 = 0x024, kSmmuSmrBase = 0x800, kSmmuS2crBase = 0xc00,
+                   kSmmuCbarBase = 0x1000, kSmmuCba2rBase = 0x1800;
+constexpr uint32_t kSmmuCbSctlr = 0x000, kSmmuCbResume = 0x008, kSmmuCbTtbr0Lo = 0x020, kSmmuCbTtbr0Hi = 0x024,
+                   kSmmuCbTcr = 0x030, kSmmuCbFsr = 0x058, kSmmuCbFarLo = 0x060, kSmmuCbFarHi = 0x064,
+                   kSmmuCbTlbiAll = 0x618, kSmmuCbTlbSync = 0x7f0, kSmmuCbTlbStatus = 0x7f4;
+constexpr uint32_t kSmmuSctlrM = 1u << 0, kSmmuSctlrCfcfg = 1u << 7;
+constexpr uint32_t kSmmuFsrFaults = 0xc00001feu, kSmmuFsrSs = 1u << 30;
+
+// MDSS VBIF RT (live-fdt.dtb vbif_phys = 0x09b16000, len 0x2008; clocked under MDSS GDSC + MDSS_AHB).
+// Built-in panel owns VIG0 (XIN 0) and VIG1 (XIN 4) — DP MUST ONLY RMW DMA0 (XIN 1) and DMA1 (XIN 5)!
+constexpr uint64_t kVbif = 0x09b16000ULL;
+constexpr uint32_t kVbifBytes = 0x2008;
+constexpr uint32_t kVbifInRdLimConf0 = 0x0b0, kVbifOutAxiAmemtypeConf0 = 0x160,
+                   kVbifQosRpRemapBase = 0x550, kVbifQosLvlRemapBase = 0x590;
+constexpr uint32_t kVbifDefaultOtRdLimit = 0x28u, kVbifMemtypeNc = 3u;
+constexpr uint32_t kDma0XinId = 1u, kDma1XinId = 5u;
+
+// Type-C SBU switch on baldur (live-fdt.dtb i2c@a94000 / fsa4480_i2c@43, GPIO 52 SDA / 53 SCL).
+constexpr uint64_t kTlmm = 0x0f100000ULL;
+constexpr uint32_t kTlmmStride = 0x1000;
+constexpr uint8_t kFsa4480Addr = 0x43, kFsa4480SubAddr = 0x42;
+constexpr unsigned kFsa4480SdaGpio = 52, kFsa4480SclGpio = 53, kHsPortSelGpio = 30;
+
+}  // namespace baldur
+
 }  // namespace sm8750dp

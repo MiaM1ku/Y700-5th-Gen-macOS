@@ -27,16 +27,56 @@ ESP_MIB = 1024
 ESP_BYTES = ESP_MIB * 1024 * 1024
 
 
+RAM_PROFILES: dict[int, dict[str, object]] = {
+    16: {
+        # 16 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 14 GiB (0x880000000..0xC00000000).
+        # Clean contiguous high-DDR bank above 0x8C0000000 is 13 GiB (0x340000000);
+        # 12.75 GiB (0x330000000) managed window leaves 256 MiB top-down headroom for UEFI DXE.
+        "dts_reg": "<0x8 0xc0000000 0x3 0x40000000>",
+        "dram_size": 0x340000000,
+        "owned_memory_size": 0x330000000,
+        "outside_kept": [(0x8C0000000, 0x40000000), (0xA00000000, 0x200000000)],
+    },
+    12: {
+        # 12 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 10 GiB (0x880000000..0xB00000000).
+        # Clean contiguous high-DDR bank above 0x8C0000000 is 9 GiB (0x240000000);
+        # 8.75 GiB (0x230000000) managed window leaves 256 MiB top-down headroom for UEFI DXE.
+        # Requires matching 12 GB UEFI boot_b (RAM_High_9G @ 0x8C0000000 + 0x240000000).
+        "dts_reg": "<0x8 0xc0000000 0x2 0x40000000>",
+        "dram_size": 0x240000000,
+        "owned_memory_size": 0x230000000,
+        "outside_kept": [(0x8C0000000, 0x40000000), (0xA00000000, 0x100000000)],
+    },
+}
+
+USERLAND_CRITICAL_BOOT_ARGS = (
+    "sm8750-rotate=3",
+    "tu-cb=0",
+    "ci-mps=0",
+    "m2v-msaa=1",
+    "sm8750-wifi-native-boot=1",
+)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernel", type=Path, default=ROOT / "build/xnu/kernelcollection.bin")
     ap.add_argument("--volumes-dir", type=Path, default=ROOT / "build/macos-volumes/volumes")
-    ap.add_argument("--output", type=Path, default=ROOT / "build/esp/baldur-macos-esp.img")
+    ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--ram-gb", type=int, choices=sorted(RAM_PROFILES), default=16,
+                    help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     args = ap.parse_args()
+
+    if args.output is None:
+        default_name = "baldur-macos-esp.img" if args.ram_gb == 16 else f"baldur-macos-esp-{args.ram_gb}gb.img"
+        args.output = ROOT / "build/esp" / default_name
+    else:
+        args.output = args.output.resolve()
+    ram_cfg = RAM_PROFILES[args.ram_gb]
 
     disk_json = args.volumes_dir / "disk.json"
     default_tc = ROOT / "build/baldur-fw/baldur.trustcache"
@@ -57,15 +97,22 @@ def main() -> None:
     out_dir = args.output.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Compile baldur-adt.dts -> baldur-adt.dtb
-    dtb_path = out_dir / "baldur-adt.dtb"
+    # 1. Compile baldur-adt.dts (with target RAM variant memory@8c0000000 span) -> baldur-adt-<N>gb.dtb
+    dts_src = (ROOT / "boards/baldur/baldur-adt.dts").read_text(encoding="utf-8")
+    base_reg = str(RAM_PROFILES[16]["dts_reg"])
+    target_reg = str(ram_cfg["dts_reg"])
+    if base_reg not in dts_src:
+        raise SystemExit(f"Expected {base_reg} in boards/baldur/baldur-adt.dts")
+    dts_variant = out_dir / f"baldur-adt-{args.ram_gb}gb.dts"
+    dts_variant.write_text(dts_src.replace(base_reg, target_reg, 1), encoding="utf-8")
+    dtb_path = out_dir / f"baldur-adt-{args.ram_gb}gb.dtb"
     subprocess.run([
         "docker", "run", "--rm",
-        "-v", f"{ROOT}:/root_proj",
+        "-v", f"{out_dir}:/out",
         "baldur-uefi-build:ubuntu2404",
         "bash", "-c",
         "which dtc >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq device-tree-compiler >/dev/null); "
-        "dtc -q -I dts -O dtb -o /root_proj/build/esp/baldur-adt.dtb /root_proj/boards/baldur/baldur-adt.dts"
+        f"dtc -q -I dts -O dtb -o /out/{dtb_path.name} /out/{dts_variant.name}"
     ], check=True)
 
     # 2. Generate full macOS 27.3 desktop ADT for baldur using xnu-kit
@@ -76,11 +123,14 @@ def main() -> None:
     board = tomllib.loads((ROOT / "boards/baldur/board.toml").read_text(encoding="utf-8"))
     gop = tomllib.loads((ROOT / "boards/baldur/gop.toml").read_text(encoding="utf-8"))
 
-    # Match baldur-adt.dts memory@8c0000000 (13 GiB clean high-DDR bank):
-    # - 12.75 GiB (0x330000000) managed window (leaves 256 MiB headroom for UEFI DXE; requires updated boot_b DarwinBoot)
-    board.setdefault("payload", {})["dram_size"] = "0x340000000"
+    # Match target RAM variant clean high-DDR span above 0x8C0000000:
+    # - 16 GB: 13 GiB (0x340000000) bank, 12.75 GiB (0x330000000) managed window
+    # - 12 GB:  9 GiB (0x240000000) bank,  8.75 GiB (0x230000000) managed window
+    dram_size = int(ram_cfg["dram_size"])
+    owned_size = int(ram_cfg["owned_memory_size"])
+    board.setdefault("payload", {})["dram_size"] = hex(dram_size)
     p_adt = board["payload"].setdefault("adt", {})
-    p_adt["owned_memory_size"] = "0x330000000"
+    p_adt["owned_memory_size"] = hex(owned_size)
     p_adt["root_match_volume_uuid"] = root_uuid
     p_adt["packed_data_ramdisk"] = True
     p_adt["persistent_data"] = True
@@ -107,15 +157,16 @@ def main() -> None:
             "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165 stdio-log=WindowServer"
             + (
                 " project-image=1 gpuprobe=7 iceagx_client=1 baldur-touch=1"
-                " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3 tu-cb=0 ci-mps=0"
+                " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3 tu-cb=0 ci-mps=0 m2v-msaa=1"
                 " baldur-buttons=2 baldur-backlight=2"
                 " baldur-usbhost=1 sm8750-usbhost=6 sm8750-usbhost-a2=1 sm8750-usbhost-smmu=2 sm8750-usbhost-spmi=0 sm8750-usbhost-probe=0 sm8750-usbhost-delay=15"
                 " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-blind=1 sm8750-wifi-l8status=0"
                 " sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1"
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
-                " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1 baldur-cpuidle=1"
-                " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
+                " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
+                " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 sm8750-sleep-max=15 baldur-buttons-sleep=1 sm8750-wifi-sleepoff=0"
+                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3 agx-glbundle=1"
                 if project_image else ""
             )
         ),
@@ -131,9 +182,8 @@ def main() -> None:
         "syscfg-v2-data": "ff" * 24,
         "mac-address-wifi0": "025049414e01",
         "darwinboot-memory-outside": "00" * (16 * 16),
-        "darwinboot-memory-outside-kept": (
-            struct.pack("<QQ", 0x8C0000000, 0x40000000)
-            + struct.pack("<QQ", 0xA00000000, 0x200000000)
+        "darwinboot-memory-outside-kept": b"".join(
+            struct.pack("<QQ", base, size) for base, size in ram_cfg["outside_kept"]
         ).hex(),
     })
     # Extract /chosen child nodes (e.g. asmb) so devicetree.py typed_properties()
@@ -191,7 +241,8 @@ def main() -> None:
         devicetree.node = orig_node
 
     # 3. Stage EFI tree
-    stage_dir = out_dir / "stage"
+    stage_name = f"stage-{args.ram_gb}gb"
+    stage_dir = out_dir / stage_name
     shutil.rmtree(stage_dir, ignore_errors=True)
     payloads_dir = stage_dir / "EFI/UniXNU/Payloads"
     payloads_dir.mkdir(parents=True)
@@ -240,6 +291,14 @@ def main() -> None:
     if args.reset_after:
         boot_args += f" baldur-reset-after={args.reset_after}"
     assert len(boot_args) < 250, f"unixnu.toml boot_args too long ({len(boot_args)} B)"
+    merged_boot_args = boot_args + " " + chosen["string"]["baldur-boot-args"]
+    if project_image:
+        for flag in USERLAND_CRITICAL_BOOT_ARGS:
+            idx = merged_boot_args.find(flag)
+            assert idx >= 0 and idx + len(flag) <= 1023, (
+                f"Userland boot-arg '{flag}' exceeds 1023-byte kern.bootargs clip "
+                f"(end={idx + len(flag) if idx >= 0 else -1}, total={len(merged_boot_args)})"
+            )
 
     unixnu_toml = (
         'version = 1\n'
@@ -278,9 +337,13 @@ def main() -> None:
         f"which mcopy >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq mtools dosfstools >/dev/null); "
         f"rm -f /out/{args.output.name} && truncate -s {ESP_BYTES} /out/{args.output.name} && "
         f"mkfs.vfat -F 32 -S 4096 -s 1 -n MACOS_ESP /out/{args.output.name} >/dev/null && "
-        f"mcopy -s -i /out/{args.output.name} /out/stage/EFI ::/"
+        f"mcopy -s -i /out/{args.output.name} /out/{stage_name}/EFI ::/"
     ], check=True)
-    print(f"READY: {args.output} ({ESP_MIB} MiB, ADT={len(adt_bytes)} B, root={root_uuid}, data={data_uuid})")
+    print(
+        f"READY: {args.output} ({ESP_MIB} MiB, RAM={args.ram_gb}GB, "
+        f"dram={dram_size:#x}, owned={owned_size:#x}, ADT={len(adt_bytes)} B, "
+        f"boot_args={len(merged_boot_args)} B, root={root_uuid}, data={data_uuid})"
+    )
 
 
 if __name__ == "__main__":

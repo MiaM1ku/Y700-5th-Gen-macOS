@@ -104,7 +104,29 @@ static PartitionRange gAllowedDiag;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
 static uint64_t gStoreUnmapFloor;
+// Tightly-scoped LUN 4 GPT-only write gate for Force-Slot-A (armed only during verified Primary/Backup GPT writes).
+static bool gLun4GptWriteArmed = false;
+static baldur_slot::Lun4WriteRanges gLun4GptRanges = {};
 static unsigned storeMode ();
+
+static bool hostLun4GptWriteArm (const baldur_slot::Lun4WriteRanges &ranges)
+{
+#if NATIVE_UFS_DATA_WRITES
+  if (!baldur_slot::lun4WriteRangesValid (ranges)) return false;
+  gLun4GptRanges = ranges;
+  __atomic_store_n (&gLun4GptWriteArmed, true, __ATOMIC_RELEASE);
+  return true;
+#else
+  (void) ranges;
+  return false;
+#endif
+}
+
+static void hostLun4GptWriteDisarm (void)
+{
+  __atomic_store_n (&gLun4GptWriteArmed, false, __ATOMIC_RELEASE);
+  gLun4GptRanges = {};
+}
 
 static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
@@ -112,13 +134,23 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
 {
   *ocs = 15;
   // Check the final UPIU before filling the transfer descriptor or ringing the doorbell. WRITE(10) and UNMAP are the only commands
-  // that change the medium, and both only inside the open store window.
+  // that change the medium: LUN 0 store/diag windows, or LUN 4 GPT header/entries while explicitly armed for Force-Slot-A.
   if (direction == 1 || (slot.ucd[0] == 1 && (slot.ucd[16] == 0x2a || slot.ucd[16] == 0x42))) {
 #if NATIVE_UFS_DATA_WRITES
     const uint8_t *cdb = slot.ucd + 16;
-    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || slot.ucd[2] != 0 || direction != 1 || storeMode () != 2)
+    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || direction != 1) return kIOReturnNotWritable;
+    if (slot.ucd[2] == 4) {
+      const uint64_t lba = (uint32_t (cdb[2]) << 24) | (uint32_t (cdb[3]) << 16) |
+                           (uint32_t (cdb[4]) << 8) | cdb[5];
+      const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
+      const bool armed = __atomic_load_n (&gLun4GptWriteArmed, __ATOMIC_ACQUIRE);
+      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U ||
+          !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
+        return kIOReturnNotWritable;
+      }
+    } else if (slot.ucd[2] != 0 || storeMode () != 2) {
       return kIOReturnNotWritable;
-    if (cdb[0] == 0x42) {
+    } else if (cdb[0] == 0x42) {
       // UNMAP (RootUnmap.h): its blocks are named in the parameter list, which is sent from the slot's data area (never a caller's
       // pages: what is checked here is what the controller sends), and they must lie in the window's page area.
       uint64_t lba = 0;
@@ -436,9 +468,10 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
 {
   if (!value || (opcode != 3 && opcode != 5 && opcode != 6)) return kIOReturnBadArgument;
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
   uint8_t *ucd = slot.ucd;
   ucd[0] = 0x16;                      // QUERY REQUEST
-  ucd[3] = 1;
+  ucd[3] = tag;
   ucd[5] = opcode == 6 ? 0x81 : 0x01; // standard write / read request (header dword 1, byte 1)
   ucd[12] = opcode;
   ucd[13] = idn;
@@ -447,7 +480,7 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
   if (status != kIOReturnSuccess) {
     return status;
   }
-  status = hostResponseHeader (slot, 0x36, 0, 1);
+  status = hostResponseHeader (slot, 0x36, 0, tag);
   if (status != kIOReturnSuccess) return status;
   const uint8_t *rsp = ucd + kRspOffset;
   if (rsp[10] || rsp[11]) return hostProtocolError (4);
@@ -751,8 +784,64 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 #endif
 }
 
-// SYNCHRONIZE CACHE(10) for LUN 0 on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
-static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs)
+// Runtime-safe read-only UFS Query READ ATTRIBUTE using a pooled slot.
+static IOReturn hostQueryReadAttr (uint8_t idn, uint32_t *value)
+{
+  if (!value) return kIOReturnBadArgument;
+  if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  const IOReturn status = hostQueryOn (slot, 0x03, idn, value);
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+// Strictly-scoped LUN 4 GPT-only WRITE(10) (FUA=true) for Force-Slot-A; refused unless gLun4GptWriteArmed covers [lba, blocks].
+static IOReturn hostWriteLun4Gpt4k (uint64_t lba, uint32_t blocks, const void *src)
+{
+#if !NATIVE_UFS_DATA_WRITES
+  (void) lba; (void) blocks; (void) src;
+  return kIOReturnNotWritable;
+#else
+  const bool armed = __atomic_load_n (&gLun4GptWriteArmed, __ATOMIC_ACQUIRE);
+  if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
+  if (!src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 ||
+      !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
+    return kIOReturnNotWritable;
+  }
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  UfsPrd *prd = gSlotPrds[slot.index];
+  const unsigned prds = hostBuildPrds (src, uint64_t (blocks) * 4096, prd);
+  if (!prds && blocks > kDataMax / 4096) {
+    hostSlotGive (slot, pooled);
+    for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
+      const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
+      IOReturn status = hostWriteLun4Gpt4k (lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096);
+      if (status != kIOReturnSuccess) return status;
+    }
+    return kIOReturnSuccess;
+  }
+  gRootDiagnostic.lba = lba;
+  if (!prds) memcpy (slot.data, src, blocks * 4096U);
+  uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  bool live = false;
+  unsigned errors = 0;
+  for (const uint64_t t0 = mach_absolute_time ();;) {
+    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr,
+                          false, &live);
+    if (!hostRetry (status, scsi, live, &errors, t0)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+#endif
+}
+
+// SYNCHRONIZE CACHE(10) for `lun` on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
+static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs, uint8_t lun = 0)
 {
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
@@ -760,20 +849,25 @@ static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTi
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, 0, cdb, 10, 0, 0, timeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
+    status = hostScsiDir (slot, lun, cdb, 10, 0, 0, timeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
   return status;
 }
 
-static IOReturn hostSyncCache (void)
+static IOReturn hostSyncCacheLun (uint8_t lun)
 {
   if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
-  const IOReturn status = hostSyncOn (slot);
+  const IOReturn status = hostSyncOn (slot, kUfsScsiTimeoutUs, lun);
   hostSlotGive (slot, pooled);
   return status;
+}
+
+static IOReturn hostSyncCache (void)
+{
+  return hostSyncCacheLun (0);
 }
 
 // Non-blocking asynchronous READ(10)/WRITE(10) on LUN 0: submitter rings the doorbell and

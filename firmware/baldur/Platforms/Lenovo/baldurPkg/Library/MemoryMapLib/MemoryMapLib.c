@@ -106,6 +106,17 @@ GetMemoryMap (
   OUT EFI_MEMORY_REGION_DESCRIPTOR **MemoryDescriptor,
   OUT UINT8                         *MemoryDescriptorCount)
 {
+#if defined(BALDUR_RAM_GB) && (BALDUR_RAM_GB == 12)
+  // 12 GB TB-323FU physical high DDR ends at 0xB00000000 (2 GiB low + 10 GiB high).
+  // Clamp the high conventional RAM span from 13 GiB (0x340000000) to 9 GiB (0x240000000)
+  // before SEC builds MMU tables and DXE allocates pages top-down.
+  for (UINTN Index = 0; Index < ARRAY_SIZE (gMemoryDescriptor); Index++) {
+    if (gMemoryDescriptor[Index].Address == 0x8C0000000ULL &&
+        gMemoryDescriptor[Index].Length == 0x340000000ULL) {
+      gMemoryDescriptor[Index].Length = 0x240000000ULL;
+    }
+  }
+#endif
   *MemoryDescriptor      = gMemoryDescriptor;
   *MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);
 }

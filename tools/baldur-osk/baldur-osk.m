@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// baldur-osk: iPadOS-style Floating & Docked Liquid Glass Virtual Keyboard
-// for Lenovo Legion Tab Y700 5th Gen (TB-323FU / baldur) running native macOS 27.3.
+// baldur-osk: Liquid Glass Tablet Desktop UX Suite for Lenovo Legion Tab Y700 5th Gen
+// (TB-323FU / baldur) running native macOS 27.3.
 //
-// Features (inspired by OPPO Pad Mini OPDTouchControl Keyboard):
-//   - Native macOS behind-window Liquid Glass blur (NSVisualEffectView + specular rim + sheen)
-//   - Compact Floating Mode (bottom-right, draggable anywhere) <-> Full-Width Docked Mode (one tap)
-//   - Top terminal & quick-action bar: Cmd, Dock/Float, fn (Esc/Tab/Arrows/F-keys), ^C, ^D, ^L, ^R, Esc, Home, End
-//   - iPadOS Key Flicks: swipe down on any letter key to type its top-left number/symbol (1-0, @#$&*()'"+-/!?)
-//   - 100% native Apple SF Symbols (zero emoji/box glyphs), bright iOS blue Return & mode accent
-//   - Zero-TCC HID key injection via BaldurVirtualKbdHID (0x1af4:0x4b42, Feature Report ID 7)
-//   - Menu bar status item with Show/Hide, Floating/Docked, and Global HiDPI Scale (100%-250%, default 200%)
+// Features (inspired by OPPO Pad Mini OPDTouchControl & OPDUnlock):
+//   - Liquid Glass Control Center popover (Direct Touch / Virtual Trackpad / Virtual Keyboard /
+//     Touch Unlock / Tracking & Scroll Sliders / Gestures / Auto-Rotate & Lock / 0/90/180/270 deg /
+//     Dynamic Volume Keys / Rotation Fade / External Keyboard Auto-Hide / Refresh Rate & HiDPI)
+//   - Liquid Glass Touch Lock Screen (4-digit PIN + 9-dot pattern gesture + OpenDirectory system password)
+//   - Liquid Glass Rotation HUD pill + Dynamic Volume Keys (0/90/180/270 deg orientation alignment)
+//   - Floating & Docked Liquid Glass Virtual Keyboard with iPadOS key flicks & zero-TCC HID injection
+//   - Physical USB & Bluetooth keyboard detection: auto-hides OSK & suppresses auto-popup while
+//     attached (excluding BaldurVirtualKbdHID 0x0627:0x0001, BaldurVkbdCtrlHID 0x1af4:0x4b42,
+//     BaldurButtonsHID 0x1af4:0x5042, and gaming-mouse macro endpoints), with manual reveal anytime.
+//   - 0% idle CPU design: all NSVisualEffectViews deactivated when hidden; transient windows torn down.
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
@@ -17,6 +20,7 @@
 #import <CoreServices/CoreServices.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hidsystem/ev_keymap.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <notify.h>
@@ -24,39 +28,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-static void oskLog(const char *fmt, ...) {
-    char path[64];
-    snprintf(path, sizeof(path), "/tmp/baldur-osk-%u.log", (unsigned)getuid());
-    FILE *fp = fopen(path, "a");
-    if (!fp) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(fp, fmt, ap);
-    fprintf(fp, "\n");
-    va_end(ap);
-    fclose(fp);
-}
-
-// Strictly Non-Activating Panel (NEVER steals key focus from password sheets / text fields!)
-@interface BaldurNonActivatingPanel : NSPanel
-@end
-@implementation BaldurNonActivatingPanel {
-    int _evtLogCount;
-}
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
-- (void)sendEvent:(NSEvent *)event {
-    NSEventType t = event.type;
-    if (_evtLogCount < 30 &&
-        (t == NSEventTypeDirectTouch || t == NSEventTypeLeftMouseDown || t == NSEventTypeLeftMouseUp ||
-         t == NSEventTypeGesture || t == NSEventTypeBeginGesture || t == NSEventTypeEndGesture)) {
-        _evtLogCount++;
-        oskLog("PanelEvt #%d type=%lu pt=(%.1f,%.1f)", _evtLogCount, (unsigned long)t,
-               event.locationInWindow.x, event.locationInWindow.y);
-    }
-    [super sendEvent:event];
-}
-@end
+#import "BaldurOskCore.h"
+#import "BaldurGlassCommon.h"
+#import "BaldurTrackpadOverlay.h"
+#import "BaldurLockScreen.h"
+#import "BaldurControlCenter.h"
 
 // -----------------------------------------------------------------------------
 // USB HID Modifier & Key Constants
@@ -106,76 +82,7 @@ typedef struct {
     uint8_t repeatable;
 } KeySpec;
 
-// -----------------------------------------------------------------------------
-// Global HiDPI Display Scale Helper (100%-250%, default 200% on 1904x3040 panel)
-// -----------------------------------------------------------------------------
-static CGDirectDisplayID baldurBuiltinDisplay(void) {
-    CGDirectDisplayID ids[8];
-    uint32_t count = 0;
-    if (CGGetActiveDisplayList(8, ids, &count) != kCGErrorSuccess || count == 0) {
-        return CGMainDisplayID();
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        if (CGDisplayIsBuiltin(ids[i])) return ids[i];
-    }
-    return ids[0];
-}
-
-static BOOL baldurApplyDisplayScalePercent(int pct) {
-    if (pct < 100 || pct > 250) return NO;
-    CGDirectDisplayID d = baldurBuiltinDisplay();
-    if (!d) return NO;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return NO;
-    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    BOOL landscape = (cw > ch);
-    CGDisplayModeRelease(cur);
-
-    double shortTarget = 1904.0 * 100.0 / (double)pct;
-    double longTarget  = 3040.0 * 100.0 / (double)pct;
-    double tw = landscape ? longTarget : shortTarget;
-    double th = landscape ? shortTarget : longTarget;
-
-    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
-    if (!modes) return NO;
-
-    CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
-    BOOL wantNative1x = (pct <= 105);
-    CFIndex cnt = CFArrayGetCount(modes);
-    for (CFIndex i = 0; i < cnt; ++i) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
-        size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (wantNative1x) {
-            if (pw != w) continue;
-        } else {
-            if (pw < w * 2) continue;
-        }
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - tw) + fabs((double)h - th);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            best = m;
-        }
-    }
-    BOOL ok = NO;
-    if (best && bestDiff < 40.0) {
-        size_t bw = CGDisplayModeGetWidth(best), bh = CGDisplayModeGetHeight(best);
-        if (bw == cw && bh == ch) {
-            ok = YES;
-        } else {
-            CGDisplayConfigRef cfg = NULL;
-            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-                CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-                ok = (CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess);
-            }
-        }
-    }
-    CFRelease(modes);
-    return ok;
-}
+// Display & HiDPI helpers live in BaldurGlassCommon.h
 
 // -----------------------------------------------------------------------------
 // Zero-TCC Kernel HID Bridge (BaldurVkbdCtrlHID 0x1af4:0x4b42, UsagePage 0xFF00, Feature ID 7)
@@ -494,23 +401,7 @@ typedef struct {
     KeySpec spec;
 } DrawnKey;
 
-// -----------------------------------------------------------------------------
-// Native SF Symbol Helper
-// -----------------------------------------------------------------------------
-static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight weight, NSColor *tint) {
-    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
-    if (!img) return nil;
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight];
-    img = [img imageWithSymbolConfiguration:cfg];
-    if (!tint) return img;
-    NSImage *tinted = [[NSImage alloc] initWithSize:img.size];
-    [tinted lockFocus];
-    [img drawAtPoint:NSZeroPoint fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-    [tint set];
-    NSRectFillUsingOperation(NSMakeRect(0, 0, img.size.width, img.size.height), NSCompositingOperationSourceAtop);
-    [tinted unlockFocus];
-    return tinted;
-}
+// Native SF Symbol helper lives in BaldurGlassCommon.h
 
 // -----------------------------------------------------------------------------
 // Liquid Glass Keyboard Keyplane View (NSView over NSVisualEffectView)
@@ -1184,7 +1075,229 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 @end
 
 // -----------------------------------------------------------------------------
-// Liquid Glass Volume OSD & Rotation HUD
+// Physical USB / Bluetooth External Keyboard Monitor (IOHIDManager)
+// Excludes BaldurVirtualKbdHID (0x0627:0x0001), BaldurVkbdCtrlHID (0x1af4:0x4b42),
+// BaldurButtonsHID (0x1af4:0x5042), styluses, and composite mouse macro endpoints.
+// -----------------------------------------------------------------------------
+@interface BaldurExtKbdMonitor : NSObject
+@property (nonatomic, readonly) BOOL externalKeyboardConnected;
+@property (nonatomic, readonly, copy) NSString *externalKeyboardName;
+@property (nonatomic, copy) void (^onStateChanged)(BOOL connected, NSString *name);
+- (void)start;
+- (void)scheduleRescan;
+@end
+
+@implementation BaldurExtKbdMonitor {
+    IOHIDManagerRef _mgr;
+    BOOL _connected;
+    NSString *_name;
+    uint64_t _rescanGen;
+}
+
+- (BOOL)externalKeyboardConnected { return _connected; }
+- (NSString *)externalKeyboardName { return _name; }
+
+static uint32_t baldurHidUIntProp(IOHIDDeviceRef dev, CFStringRef key) {
+    CFTypeRef v = IOHIDDeviceGetProperty(dev, key);
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return 0;
+    int64_t n = 0;
+    CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n);
+    return (n > 0) ? (uint32_t)n : 0u;
+}
+
+static int baldurHidBootProtocol(IOHIDDeviceRef dev) {
+    CFTypeRef v = IOHIDDeviceGetProperty(dev, CFSTR("BootProtocol"));
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int n = -1;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n)) return n;
+    }
+    io_service_t svc = IOHIDDeviceGetService(dev);
+    if (svc != IO_OBJECT_NULL) {
+        CFTypeRef bp = IORegistryEntrySearchCFProperty(svc, kIOServicePlane, CFSTR("bInterfaceProtocol"),
+                                                       kCFAllocatorDefault,
+                                                       kIORegistryIterateRecursively | kIORegistryIterateParents);
+        if (bp) {
+            int n = -1;
+            if (CFGetTypeID(bp) == CFNumberGetTypeID()) {
+                CFNumberGetValue((CFNumberRef)bp, kCFNumberIntType, &n);
+            }
+            CFRelease(bp);
+            return n;
+        }
+    }
+    return -1;
+}
+
+static NSString *baldurHidStrProp(IOHIDDeviceRef dev, CFStringRef key) {
+    CFTypeRef v = IOHIDDeviceGetProperty(dev, key);
+    if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return nil;
+    return (__bridge NSString *)v;
+}
+
+static void onExtKbdMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender; (void)dev;
+    [(__bridge BaldurExtKbdMonitor *)ctx scheduleRescan];
+}
+
+static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender; (void)dev;
+    [(__bridge BaldurExtKbdMonitor *)ctx scheduleRescan];
+}
+
+// 250ms coalesced debounce so composite gaming mice (e.g. MCHOSE A7 V2 Pro) finish
+// registering both keyboard & mouse siblings on the same LocationID before classification.
+- (void)scheduleRescan {
+    uint64_t gen = ++_rescanGen;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurExtKbdMonitor *s = weakSelf;
+        if (!s || s->_rescanGen != gen) return;
+        [s rescan];
+    });
+}
+
+- (void)rescan {
+    if (!_mgr) return;
+    CFSetRef set = IOHIDManagerCopyDevices(_mgr);
+    NSMutableSet<NSNumber *> *mouseLocations = [NSMutableSet set];
+    NSMutableArray *allDevs = [NSMutableArray array];
+
+    if (set) {
+        CFIndex n = CFSetGetCount(set);
+        if (n > 0) {
+            const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
+            if (vals) {
+                CFSetGetValues(set, vals);
+                for (CFIndex i = 0; i < n; ++i) {
+                    IOHIDDeviceRef d = (IOHIDDeviceRef)vals[i];
+                    [allDevs addObject:(__bridge id)d];
+                    uint32_t up = baldurHidUIntProp(d, CFSTR(kIOHIDPrimaryUsagePageKey));
+                    uint32_t us = baldurHidUIntProp(d, CFSTR(kIOHIDPrimaryUsageKey));
+                    if (up == kBaldurHidPageGenericDesktop && us == kBaldurHidUsageMouse) {
+                        uint32_t loc = baldurHidUIntProp(d, CFSTR(kIOHIDLocationIDKey));
+                        if (loc != 0) [mouseLocations addObject:@(loc)];
+                    }
+                }
+                free(vals);
+            }
+        }
+        CFRelease(set);
+    }
+
+    BOOL found = NO;
+    NSString *foundName = nil;
+    for (id obj in allDevs) {
+        IOHIDDeviceRef d = (__bridge IOHIDDeviceRef)obj;
+        uint32_t up = baldurHidUIntProp(d, CFSTR(kIOHIDPrimaryUsagePageKey));
+        uint32_t us = baldurHidUIntProp(d, CFSTR(kIOHIDPrimaryUsageKey));
+        if (up != kBaldurHidPageGenericDesktop || us != kBaldurHidUsageKeyboard) continue;
+
+        uint32_t loc = baldurHidUIntProp(d, CFSTR(kIOHIDLocationIDKey));
+        NSString *transport = baldurHidStrProp(d, CFSTR(kIOHIDTransportKey));
+        NSString *product   = baldurHidStrProp(d, CFSTR(kIOHIDProductKey));
+        NSString *serial    = baldurHidStrProp(d, CFSTR(kIOHIDSerialNumberKey));
+
+        BaldurHidKeyboardInfo info;
+        memset(&info, 0, sizeof(info));
+        info.vendorId = baldurHidUIntProp(d, CFSTR(kIOHIDVendorIDKey));
+        info.productId = baldurHidUIntProp(d, CFSTR(kIOHIDProductIDKey));
+        info.primaryUsagePage = up;
+        info.primaryUsage = us;
+        info.bootProtocol = baldurHidBootProtocol(d);
+        info.hasMouseSiblingOnSameLocation = (loc != 0 && [mouseLocations containsObject:@(loc)]) ? true : false;
+        info.transport = transport ? transport.UTF8String : NULL;
+        info.product   = product   ? product.UTF8String   : NULL;
+        info.serial    = serial    ? serial.UTF8String    : NULL;
+
+        if (baldur_is_physical_external_keyboard(&info)) {
+            found = YES;
+            foundName = product.length ? product : @"External Keyboard";
+            break;
+        }
+    }
+
+    BOOL changed = (found != _connected) || (found && ![foundName isEqualToString:_name]);
+    _connected = found;
+    _name = found ? [foundName copy] : nil;
+    if (changed) {
+        oskLog("BaldurExtKbdMonitor: connected=%d name=%s", (int)_connected,
+               _name ? _name.UTF8String : "none");
+        if (self.onStateChanged) self.onStateChanged(_connected, _name);
+    }
+}
+
+- (void)start {
+    _mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!_mgr) return;
+    NSArray *matching = @[
+        @{ @(kIOHIDDeviceUsagePageKey): @(kBaldurHidPageGenericDesktop),
+           @(kIOHIDDeviceUsageKey):     @(kBaldurHidUsageKeyboard) },
+        @{ @(kIOHIDDeviceUsagePageKey): @(kBaldurHidPageGenericDesktop),
+           @(kIOHIDDeviceUsageKey):     @(kBaldurHidUsageMouse) },
+    ];
+    IOHIDManagerSetDeviceMatchingMultiple(_mgr, (__bridge CFArrayRef)matching);
+    IOHIDManagerRegisterDeviceMatchingCallback(_mgr, onExtKbdMatched, (__bridge void *)self);
+    IOHIDManagerRegisterDeviceRemovalCallback(_mgr, onExtKbdRemoved, (__bridge void *)self);
+    IOHIDManagerScheduleWithRunLoop(_mgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOHIDManagerOpen(_mgr, kIOHIDOptionsTypeNone);
+    [self rescan];
+}
+@end
+
+// -----------------------------------------------------------------------------
+// On-Demand Dynamic Volume Key Swap Event Tap (enabled ONLY at 180°/270° if
+// BaldurButtons kernel property baldur-volume-swap is unsupported -> 0% idle CPU)
+// -----------------------------------------------------------------------------
+static const int64_t kBaldurVolSwapTag = 0x42414C44LL;
+
+static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType type,
+                                           CGEventRef event, void *refcon) {
+    CFMachPortRef *tapSlot = (CFMachPortRef *)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (tapSlot && *tapSlot) CGEventTapEnable(*tapSlot, true);
+        return event;
+    }
+    if ((int)type != NX_SYSDEFINED || !event) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kBaldurVolSwapTag) {
+        return event;
+    }
+    @autoreleasepool {
+        NSEvent *ne = [NSEvent eventWithCGEvent:event];
+        if (!ne || ne.type != NSEventTypeSystemDefined || ne.subtype != 8) return event;
+        NSInteger d1 = ne.data1;
+        int keyCode = (int)((d1 & 0xFFFF0000) >> 16);
+        int swappedCode = -1;
+        if (keyCode == NX_KEYTYPE_SOUND_UP) swappedCode = NX_KEYTYPE_SOUND_DOWN;
+        else if (keyCode == NX_KEYTYPE_SOUND_DOWN) swappedCode = NX_KEYTYPE_SOUND_UP;
+        if (swappedCode < 0) return event;
+
+        NSInteger newD1 = (d1 & 0x0000FFFF) | ((NSInteger)swappedCode << 16);
+        NSEvent *rep = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                          location:ne.locationInWindow
+                                     modifierFlags:ne.modifierFlags
+                                         timestamp:ne.timestamp
+                                      windowNumber:ne.windowNumber
+                                           context:nil
+                                           subtype:ne.subtype
+                                             data1:newD1
+                                             data2:ne.data2];
+        CGEventRef cg = rep.CGEvent;
+        if (cg) {
+            CGEventRef copy = CGEventCreateCopy(cg);
+            if (copy) {
+                CGEventSetIntegerValueField(copy, kCGEventSourceUserData, kBaldurVolSwapTag);
+                CGEventTapPostEvent(proxy, copy);
+                CFRelease(copy);
+                return NULL;
+            }
+        }
+    }
+    return event;
+}
+
+// -----------------------------------------------------------------------------
+// Liquid Glass Volume OSD & OPPO-Style Capsule Rotation HUD
 // -----------------------------------------------------------------------------
 @interface BaldurVolOsdView : NSView
 @property (nonatomic, assign) int levelPct;
@@ -1196,21 +1309,17 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:16.0 yRadius:16.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.90] setFill];
-    [bg fill];
-    [[NSColor colorWithWhite:1.0 alpha:0.20] setStroke];
-    bg.lineWidth = 1.0;
-    [bg stroke];
+    baldurDrawGlassCard(b, 22.0, 0.72, 0.24);
 
     NSString *sym = (_levelPct <= 0) ? @"speaker.slash.fill" : (_levelPct < 40 ? @"speaker.wave.1.fill" : @"speaker.wave.3.fill");
-    NSImage *icon = baldurSymbolImage(sym, 20.0, NSFontWeightMedium, [NSColor whiteColor]);
+    NSImage *icon = baldurSymbolImage(sym, 19.0, NSFontWeightMedium, [NSColor whiteColor]);
     if (icon) {
         NSSize isz = icon.size;
-        [icon drawInRect:NSMakeRect(16.0, round((b.size.height - isz.height) * 0.5) - 6.0, isz.width, isz.height)];
+        [icon drawInRect:NSMakeRect(16.0, round((b.size.height - isz.height) * 0.5), isz.width, isz.height)
+                fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
 
-    CGFloat barX = 48.0, barW = b.size.width - 64.0, barY = 20.0, barH = 8.0;
+    CGFloat barX = 48.0, barW = b.size.width - 64.0, barY = 18.0, barH = 8.0;
     NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(barX, barY, barW, barH) xRadius:4.0 yRadius:4.0];
     [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
     [track fill];
@@ -1218,19 +1327,20 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     CGFloat fillW = barW * MAX(0.0, MIN(1.0, (CGFloat)_levelPct / 100.0));
     if (fillW > 1.0) {
         NSBezierPath *fill = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(barX, barY, fillW, barH) xRadius:4.0 yRadius:4.0];
-        [[NSColor colorWithSRGBRed:0.24 green:0.64 blue:1.00 alpha:0.96] setFill];
+        [baldurAccentBlue() setFill];
         [fill fill];
     }
 
     NSString *sub = _subtitle ?: [NSString stringWithFormat:@"音量 %d%%", _levelPct];
     NSDictionary *sa = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.82],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.84],
     };
     [sub drawAtPoint:NSMakePoint(barX, barY + barH + 6.0) withAttributes:sa];
 }
 @end
 
+// OPPO Pad Mini Liquid Glass Rotation HUD Capsule (330x62, 40x40 white circle + blue symbol)
 @interface BaldurRotHudView : NSView
 @property (nonatomic, copy) NSString *symbolName;
 @property (nonatomic, copy) NSString *titleText;
@@ -1242,72 +1352,106 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:18.0 yRadius:18.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.90] setFill];
-    [bg fill];
-    [[NSColor colorWithWhite:1.0 alpha:0.22] setStroke];
-    bg.lineWidth = 1.0;
-    [bg stroke];
+    baldurDrawGlassCard(b, b.size.height * 0.5, 0.56, 0.28);
 
-    NSImage *icon = baldurSymbolImage(_symbolName ?: @"rectangle.landscape.rotate", 22.0, NSFontWeightMedium,
-                                      [NSColor colorWithSRGBRed:0.35 green:0.72 blue:1.00 alpha:1.0]);
-    CGFloat tx = 18.0;
+    // Crisp 40x40 white circular badge with iOS blue SF Symbol
+    CGFloat badgeD = 40.0;
+    NSRect badgeR = NSMakeRect(12.0, round((b.size.height - badgeD) * 0.5), badgeD, badgeD);
+    NSBezierPath *bp = [NSBezierPath bezierPathWithOvalInRect:badgeR];
+    [[NSColor whiteColor] setFill];
+    [bp fill];
+
+    NSImage *icon = baldurSymbolImage(_symbolName ?: @"rectangle.portrait.rotate", 18.0, NSFontWeightSemibold,
+                                      baldurAccentBlue());
     if (icon) {
         NSSize isz = icon.size;
-        [icon drawInRect:NSMakeRect(16.0, round((b.size.height - isz.height) * 0.5), isz.width, isz.height)];
-        tx = 16.0 + isz.width + 12.0;
+        [icon drawInRect:NSMakeRect(round(NSMidX(badgeR) - isz.width * 0.5),
+                                    round(NSMidY(badgeR) - isz.height * 0.5),
+                                    isz.width, isz.height)
+                fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
+
+    CGFloat tx = NSMaxX(badgeR) + 12.0;
     NSDictionary *ta = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
+        NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: [NSColor whiteColor],
     };
     NSDictionary *sa = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.74],
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.80],
     };
     [_titleText ?: @"" drawAtPoint:NSMakePoint(tx, 12.0) withAttributes:ta];
-    [_subtitleText ?: @"" drawAtPoint:NSMakePoint(tx, 31.0) withAttributes:sa];
+    [_subtitleText ?: @"" drawAtPoint:NSMakePoint(tx, 33.0) withAttributes:sa];
 }
 @end
 
 // -----------------------------------------------------------------------------
-// App Controller
+// App Controller (Liquid Glass Control Center + OSK + Lock Screen + HUD + Vol)
 // -----------------------------------------------------------------------------
-@interface BaldurOskApp : NSObject <NSApplicationDelegate>
+@interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
 @end
 
 @implementation BaldurOskApp {
     BaldurHidKbd *_hid;
+    BaldurExtKbdMonitor *_extKbdMonitor;
+    BaldurUnlockStore *_unlockStore;
+    BaldurLockScreenController *_lockScreen;
+    BaldurUnlockSetupController *_unlockSetup;
+    BaldurControlCenterController *_controlCenter;
+    BaldurTrackpadOverlayController *_trackpadOverlay;
+
     NSPanel *_kbdPanel;
     NSVisualEffectView *_kbdGlass;
     BaldurGlassKeyView *_kbdView;
     NSPanel *_pillPanel;
+    NSVisualEffectView *_pillGlass;
+
     dispatch_queue_t _axQueue;
     volatile int32_t _axBusy;
+
     NSPanel *_volPanel;
+    NSVisualEffectView *_volGlass;
     BaldurVolOsdView *_volView;
     NSTimer *_volHideTimer;
+
     NSPanel *_rotHudPanel;
+    NSVisualEffectView *_rotHudGlass;
     BaldurRotHudView *_rotHudView;
     NSTimer *_rotHudTimer;
+
+    NSWindow *_rotFadeWin;
     NSStatusItem *_statusItem;
-    NSMenuItem *_autoRotateItem;
-    NSMenuItem *_autoPopupItem;
+
     BOOL _visible;
     BOOL _docked;
+    BOOL _trackpadMode;
     BOOL _rotLocked;
     BOOL _autoPopupEnabled;
+    BOOL _hideOskOnExternalKbd;
+    BOOL _dynamicVolumeKeys;
+    BOOL _rotationFadeAnim;
     BOOL _autoShown;
     BOOL _userDismissedThisFocus;
     int _nonTextTicks;
     NSString *_lastTextFocusSig;
     int _axTrustedLogged;
     BOOL _displayAsleep;
+    BOOL _systemScreenLocked;
+    BOOL _wasSecureInput;
     NSTimeInterval _lastWakeTime;
     int _lastRotDeg;
     CGFloat _floatW, _floatH;
     int _targetScalePct;
-    BOOL _applyingScale;
+    int _targetRefreshHz;
+    BOOL _applyingDisplayMode;
+
+    double _trackingSpeed;
+    double _scrollSpeed;
+    BOOL _naturalScroll;
+    BOOL _tapToClick;
+    BOOL _twoFingerRightClick;
+    BOOL _tapDrag;
+
     uint32_t _lastPowerShort;
     BOOL _pwrInitDone;
     uint32_t _lastVolUp;
@@ -1315,6 +1459,9 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     BOOL _volInitDone;
     int _volPct;
     io_service_t _buttonsSvc;
+    BOOL _kernelVolSwapActive;
+    CFMachPortRef _volSwapTap;
+    CFRunLoopSourceRef _volSwapTapSrc;
 }
 
 - (BOOL)readRotationLockedPref {
@@ -1337,21 +1484,138 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     CFPreferencesSetAppValue(CFSTR("Locked"), locked ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("org.baldur.sm8750-rotated"));
     CFPreferencesAppSynchronize(CFSTR("org.baldur.sm8750-rotated"));
     notify_post("org.baldur.sm8750-rotated.prefs");
-    [self updateAutoRotateMenuItem];
+    [self refreshControlCenter];
 }
 
-- (void)updateAutoRotateMenuItem {
-    if (!_autoRotateItem) return;
-    _autoRotateItem.title = _rotLocked ? @"自动旋转：已锁定（点击解锁）" : @"自动旋转：已开启（点击锁定方向）";
-    _autoRotateItem.state = _rotLocked ? NSControlStateValueOff : NSControlStateValueOn;
+- (void)updateStatusBarIcon {
+    if (!_statusItem.button) return;
+    NSString *sym = _trackpadMode ? @"rectangle.and.hand.point.up.left.filled" : @"hand.point.up.left.fill";
+    NSImage *icon = baldurSymbolImage(sym, 14.0, NSFontWeightMedium, nil);
+    if (icon) {
+        icon.template = YES;
+        _statusItem.button.image = icon;
+    } else {
+        _statusItem.button.title = @"\xE2\x8C\xA8";
+    }
 }
 
-- (void)showRotationHud:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol {
+- (BaldurControlCenterState *)snapshotControlCenterState {
+    BaldurControlCenterState *st = [[BaldurControlCenterState alloc] init];
+    st.trackpadMode = _trackpadMode;
+    st.oskVisible = _visible;
+    st.oskDocked = _docked;
+    st.autoPopupEnabled = _autoPopupEnabled;
+    st.hideOskOnExternalKbd = _hideOskOnExternalKbd;
+    st.externalKbdConnected = _extKbdMonitor.externalKeyboardConnected;
+    st.externalKbdName = _extKbdMonitor.externalKeyboardName;
+
+    st.unlockEnabled = _unlockStore.enabled;
+    st.unlockConfigured = _unlockStore.hasConfiguredUnlock;
+    st.unlockSubtitle = [_unlockStore summarySubtitle];
+
+    st.trackingSpeed = _trackingSpeed;
+    st.scrollSpeed = _scrollSpeed;
+    st.naturalScroll = _naturalScroll;
+    st.tapToClick = _tapToClick;
+    st.twoFingerRightClick = _twoFingerRightClick;
+    st.tapDrag = _tapDrag;
+
+    st.rotationLocked = _rotLocked;
+    st.currentRotDeg = _lastRotDeg;
+    st.dynamicVolumeKeys = _dynamicVolumeKeys;
+    st.rotationFadeAnim = _rotationFadeAnim;
+
+    st.currentRefreshHz = (int)llround(baldurCurrentRefreshRateHz());
+    st.supportedRefreshRates = baldurSupportedRefreshRates();
+    st.currentScalePct = _targetScalePct;
+    return st;
+}
+
+- (void)refreshControlCenter {
+    if (_controlCenter.visible) {
+        [_controlCenter refreshState:[self snapshotControlCenterState]];
+    }
+}
+
+- (void)statusBarClicked:(id)sender {
+    (void)sender;
+    if (_lockScreen.locked) return;
+    _rotLocked = [self readRotationLockedPref];
+    _lastRotDeg = baldurCurrentDisplayRotationDeg();
+    [_controlCenter toggleFromStatusButton:_statusItem.button withState:[self snapshotControlCenterState]];
+}
+
+// -----------------------------------------------------------------------------
+// Dynamic Volume Keys Alignment (0/90 -> normal, 180/270 -> swapped)
+// Tries kernel BaldurButtons property first, falls back to on-demand CGEventTap.
+// -----------------------------------------------------------------------------
+- (void)disableVolumeSwapTap {
+    if (_volSwapTap) {
+        CGEventTapEnable(_volSwapTap, false);
+        if (_volSwapTapSrc) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), _volSwapTapSrc, kCFRunLoopCommonModes);
+            CFRelease(_volSwapTapSrc);
+            _volSwapTapSrc = NULL;
+        }
+        CFMachPortInvalidate(_volSwapTap);
+        CFRelease(_volSwapTap);
+        _volSwapTap = NULL;
+    }
+}
+
+- (void)enableVolumeSwapTap {
+    if (_volSwapTap) {
+        CGEventTapEnable(_volSwapTap, true);
+        return;
+    }
+    CGEventMask mask = CGEventMaskBit(NX_SYSDEFINED);
+    _volSwapTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                   mask, baldurVolSwapTapCallback, &_volSwapTap);
+    if (_volSwapTap) {
+        _volSwapTapSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _volSwapTap, 0);
+        if (_volSwapTapSrc) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), _volSwapTapSrc, kCFRunLoopCommonModes);
+            CGEventTapEnable(_volSwapTap, true);
+            oskLog("baldur-osk: Dynamic Volume Key CGEventTap enabled (rot=%d)", _lastRotDeg);
+        }
+    }
+}
+
+- (void)syncDynamicVolumeKeys {
     if (getuid() == 0) return;
+    BOOL wantSwap = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
+
+    if (!_buttonsSvc) {
+        _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
+    }
+    _kernelVolSwapActive = NO;
+    if (_buttonsSvc) {
+        NSNumber *val = @(wantSwap ? 1 : 0);
+        IOReturn rc = IORegistryEntrySetCFProperty(_buttonsSvc, CFSTR("baldur-volume-swap"), (__bridge CFNumberRef)val);
+        if (rc == kIOReturnSuccess) {
+            _kernelVolSwapActive = YES;
+        }
+    }
+
+    if (_kernelVolSwapActive || !wantSwap) {
+        [self disableVolumeSwapTap];
+    } else {
+        [self enableVolumeSwapTap];
+    }
+    oskLog("baldur-osk: syncDynamicVolumeKeys rot=%d dyn=%d wantSwap=%d kernel=%d tap=%d",
+           _lastRotDeg, (int)_dynamicVolumeKeys, (int)wantSwap, (int)_kernelVolSwapActive, (int)(_volSwapTap != NULL));
+}
+
+// -----------------------------------------------------------------------------
+// Liquid Glass Rotation HUD (bottom-center capsule, 0% idle CPU when closed)
+// -----------------------------------------------------------------------------
+- (void)showRotationHud:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol {
+    if (getuid() == 0 || _lockScreen.locked) return;
     if (!_rotHudPanel) {
         NSVisualEffectView *rg = nil;
-        _rotHudPanel = [self makeGlassPanel:NSMakeRect(0, 0, 310, 58) cornerRadius:18.0 glassOut:&rg];
-        _rotHudPanel.level = NSPopUpMenuWindowLevel + 1;
+        _rotHudPanel = baldurMakeGlassPanel(NSMakeRect(0, 0, 330, 62), 31.0, NO, &rg);
+        _rotHudGlass = rg;
+        _rotHudPanel.level = NSPopUpMenuWindowLevel + 2;
         _rotHudView = [[BaldurRotHudView alloc] initWithFrame:rg.bounds];
         _rotHudView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [rg addSubview:_rotHudView];
@@ -1360,68 +1624,105 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     _rotHudView.titleText = title;
     _rotHudView.subtitleText = subtitle;
     [_rotHudView setNeedsDisplay:YES];
-    NSScreen *scr = [NSScreen mainScreen];
+
+    NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = 310.0, h = 58.0;
+    CGFloat w = MIN(336.0, vf.size.width - 28.0), h = 62.0;
+    // Bottom-center pill above Dock matching OPPO Pad Mini Liquid Glass HUD
     [_rotHudPanel setFrame:NSMakeRect(round(vf.origin.x + (vf.size.width - w) * 0.5),
-                                      round(NSMaxY(vf) - h - 42.0), w, h)
+                                      round(vf.origin.y + 42.0), w, h)
                    display:YES];
+    _rotHudGlass.state = NSVisualEffectStateActive;
     _rotHudPanel.alphaValue = 0.0;
     [_rotHudPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.18;
+        ctx.duration = 0.16;
         self->_rotHudPanel.animator.alphaValue = 1.0;
     } completionHandler:nil];
+
     [_rotHudTimer invalidate];
     __weak typeof(self) weakSelf = self;
     _rotHudTimer = [NSTimer scheduledTimerWithTimeInterval:1.8 repeats:NO block:^(NSTimer *t) {
         (void)t;
         BaldurOskApp *s = weakSelf;
-        if (!s) return;
+        if (!s || !s->_rotHudPanel) return;
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-            ctx.duration = 0.25;
+            ctx.duration = 0.24;
             s->_rotHudPanel.animator.alphaValue = 0.0;
         } completionHandler:^{
-            if (s->_rotHudPanel.alphaValue < 0.05) [s->_rotHudPanel orderOut:nil];
+            if (s->_rotHudPanel.alphaValue < 0.05) {
+                s->_rotHudGlass.state = NSVisualEffectStateInactive;
+                [s->_rotHudPanel orderOut:nil];
+            }
         }];
     }];
 }
 
-- (void)toggleAutoRotate:(id)sender {
-    (void)sender;
-    BOOL nextLocked = !_rotLocked;
-    [self writeRotationLockedPref:nextLocked];
-    if (nextLocked) {
-        [self showRotationHud:@"方向已锁定"
-                     subtitle:@"重力感应自动旋屏已暂停"
-                       symbol:@"lock.rotation"];
-    } else {
-        [self showRotationHud:@"自动旋转已开启"
-                     subtitle:@"6 轴 IMU 四向自动旋屏已恢复"
-                       symbol:@"rectangle.landscape.rotate"];
-    }
-}
-
-- (void)manualRotateItem:(NSMenuItem *)sender {
-    int deg = (int)sender.tag;
+// Transient dark fade veil during manual screen rotation (NO NSVisualEffectView, destroyed after ~380ms)
+- (void)performRotationToDeg:(int)deg {
     if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
     [self writeRotationLockedPref:YES];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:@"/opt/baldur/libexec/sm8750-rotated"];
-        t.arguments = @[ @"--set", [NSString stringWithFormat:@"%d", deg], @"--touch" ];
-        [t launchAndReturnError:nil];
-    });
+
+    void (^launchRotate)(void) = ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSTask *t = [[NSTask alloc] init];
+            t.executableURL = [NSURL fileURLWithPath:@"/opt/baldur/libexec/sm8750-rotated"];
+            t.arguments = @[ @"--set", [NSString stringWithFormat:@"%d", deg], @"--touch" ];
+            [t launchAndReturnError:nil];
+        });
+    };
+
+    if (!_rotationFadeAnim) {
+        launchRotate();
+        return;
+    }
+
+    NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+    NSRect frame = scr ? scr.frame : NSMakeRect(0, 0, 952, 1520);
+    if (!_rotFadeWin) {
+        _rotFadeWin = [[NSWindow alloc] initWithContentRect:frame
+                                                  styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+        _rotFadeWin.opaque = NO;
+        _rotFadeWin.backgroundColor = [NSColor colorWithWhite:0.02 alpha:0.90];
+        _rotFadeWin.ignoresMouseEvents = YES;
+        _rotFadeWin.hasShadow = NO;
+        _rotFadeWin.level = CGShieldingWindowLevel() + 1;
+        _rotFadeWin.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                                       | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    } else {
+        [_rotFadeWin setFrame:frame display:YES];
+    }
+
+    _rotFadeWin.alphaValue = 0.0;
+    [_rotFadeWin orderFrontRegardless];
+    __weak typeof(self) weakSelf = self;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.10;
+        self->_rotFadeWin.animator.alphaValue = 1.0;
+    } completionHandler:^{
+        launchRotate();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(260 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            BaldurOskApp *s = weakSelf;
+            if (!s || !s->_rotFadeWin) return;
+            NSScreen *ns = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+            if (ns) [s->_rotFadeWin setFrame:ns.frame display:YES];
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx2) {
+                ctx2.duration = 0.18;
+                s->_rotFadeWin.animator.alphaValue = 0.0;
+            } completionHandler:^{
+                [s->_rotFadeWin orderOut:nil];
+                s->_rotFadeWin = nil;
+            }];
+        });
+    }];
 }
 
 - (void)requestRootPowerAction:(NSString *)cmd {
     oskLog("baldur-osk: requesting root power action=%s", cmd.UTF8String);
     [cmd writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
-
-- (void)restartToAndroid:(id)sender {
-    (void)sender;
-    [self requestRootPowerAction:@"reboot"];
 }
 
 - (void)wakeDisplayIfAsleep {
@@ -1436,17 +1737,352 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     }
 }
 
-- (void)toggleAutoPopup:(id)sender {
-    (void)sender;
+// -----------------------------------------------------------------------------
+// Trackpad & Gesture Preferences Sync (macOS global defaults + Virtual Trackpad)
+// -----------------------------------------------------------------------------
+- (void)syncTrackpadPrefsToSystem {
+    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scaling"),
+                          (__bridge CFNumberRef)@(_trackingSpeed),
+                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scrolling"),
+                          (__bridge CFNumberRef)@(_scrollSpeed),
+                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSetValue(CFSTR("com.apple.swipescrolldirection"),
+                          _naturalScroll ? kCFBooleanTrue : kCFBooleanFalse,
+                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+
+    CFPreferencesSetAppValue(CFSTR("Clicking"), _tapToClick ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR("com.apple.AppleMultitouchTrackpad"));
+    CFPreferencesSetAppValue(CFSTR("TrackpadRightClick"), _twoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR("com.apple.AppleMultitouchTrackpad"));
+    CFPreferencesSetAppValue(CFSTR("Dragging"), _tapDrag ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR("com.apple.AppleMultitouchTrackpad"));
+    CFPreferencesAppSynchronize(CFSTR("com.apple.AppleMultitouchTrackpad"));
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setDouble:_trackingSpeed forKey:@"BaldurTrackpadSpeed"];
+    [ud setDouble:_scrollSpeed forKey:@"BaldurTrackpadScrollSpeed"];
+    [ud setBool:_naturalScroll forKey:@"BaldurNaturalScroll"];
+    [ud setBool:_tapToClick forKey:@"BaldurTapToClick"];
+    [ud setBool:_twoFingerRightClick forKey:@"BaldurTwoFingerRight"];
+    [ud setBool:_tapDrag forKey:@"BaldurTapDrag"];
+
+    _trackpadOverlay.trackingGain = _trackingSpeed;
+    _trackpadOverlay.scrollGain = _scrollSpeed;
+    _trackpadOverlay.naturalScroll = _naturalScroll;
+    _trackpadOverlay.tapToClick = _tapToClick;
+    _trackpadOverlay.twoFingerRightClick = _twoFingerRightClick;
+    _trackpadOverlay.tapDrag = _tapDrag;
+    [_trackpadOverlay syncSettings];
+}
+
+// -----------------------------------------------------------------------------
+// BaldurControlCenterDelegate Implementation
+// -----------------------------------------------------------------------------
+- (void)ccSelectDirectTouch:(BOOL)directTouch {
+    _trackpadMode = !directTouch;
+    [[NSUserDefaults standardUserDefaults] setBool:_trackpadMode forKey:@"BaldurTrackpadMode"];
+    if (_trackpadMode) [_trackpadOverlay show];
+    else [_trackpadOverlay hide];
+    [self updateStatusBarIcon];
+    [self refreshControlCenter];
+    [self showRotationHud:(_trackpadMode ? @"已切换至虚拟触控板" : @"已切换至直触模式")
+                 subtitle:(_trackpadMode ? @"单指移动指针 · 双指滚动与右键" : @"原生多点直触已启用")
+                   symbol:(_trackpadMode ? @"rectangle.and.hand.point.up.left.filled" : @"hand.point.up.left.fill")];
+}
+
+- (void)ccToggleKeyboardManual {
+    [_controlCenter hide];
+    if (_visible) {
+        [self userDismissKeyboard];
+    } else {
+        // Manual reveal ALWAYS works even when a physical external keyboard is attached!
+        _autoShown = NO;
+        [self showKeyboard];
+    }
+}
+
+- (void)ccToggleKeyboardDockMode {
+    [self toggleDockMode:nil];
+    [self refreshControlCenter];
+}
+
+- (void)ccToggleAutoPopup {
     _autoPopupEnabled = !_autoPopupEnabled;
     [[NSUserDefaults standardUserDefaults] setBool:_autoPopupEnabled forKey:@"BaldurOskAutoPopup"];
-    if (_autoPopupItem) _autoPopupItem.state = _autoPopupEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     if (!_autoPopupEnabled && _autoShown) {
         _autoShown = NO;
         [self hideKeyboard];
     }
+    [self refreshControlCenter];
 }
 
+- (void)ccToggleHideOskOnExternalKbd {
+    _hideOskOnExternalKbd = !_hideOskOnExternalKbd;
+    [[NSUserDefaults standardUserDefaults] setBool:_hideOskOnExternalKbd forKey:@"BaldurHideOskOnExtKbd"];
+    [self applyExternalKeyboardPolicy:NO];
+    [self refreshControlCenter];
+}
+
+- (void)ccToggleUnlockEnabled {
+    if (!_unlockStore.hasConfiguredUnlock) {
+        [self ccOpenUnlockSetup];
+        return;
+    }
+    _unlockStore.enabled = !_unlockStore.enabled;
+    [_unlockStore save];
+    [self refreshControlCenter];
+}
+
+- (void)ccTriggerLockNow {
+    [_controlCenter hide];
+    [_unlockSetup close];
+    if (_visible) [self hideKeyboard];
+    if (_pillPanel.isVisible) {
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+    }
+    if (_trackpadOverlay.visible) [_trackpadOverlay hide];
+    [_lockScreen lockNow];
+}
+
+- (void)ccOpenUnlockSetup {
+    [_controlCenter hide];
+    [_unlockSetup show];
+}
+
+- (void)ccSetTrackingSpeed:(double)speed {
+    _trackingSpeed = MAX(0.40, MIN(2.20, speed));
+    [self syncTrackpadPrefsToSystem];
+}
+
+- (void)ccSetScrollSpeed:(double)speed {
+    _scrollSpeed = MAX(0.30, MIN(2.00, speed));
+    [self syncTrackpadPrefsToSystem];
+}
+
+- (void)ccToggleNaturalScroll {
+    _naturalScroll = !_naturalScroll;
+    [self syncTrackpadPrefsToSystem];
+    [self refreshControlCenter];
+}
+
+- (void)ccToggleTapToClick {
+    _tapToClick = !_tapToClick;
+    [self syncTrackpadPrefsToSystem];
+    [self refreshControlCenter];
+}
+
+- (void)ccToggleTwoFingerRightClick {
+    _twoFingerRightClick = !_twoFingerRightClick;
+    [self syncTrackpadPrefsToSystem];
+    [self refreshControlCenter];
+}
+
+- (void)ccToggleTapDrag {
+    _tapDrag = !_tapDrag;
+    [self syncTrackpadPrefsToSystem];
+    [self refreshControlCenter];
+}
+
+- (void)ccSetRotationLocked:(BOOL)locked {
+    if (_rotLocked == locked) return;
+    [self writeRotationLockedPref:locked];
+    if (locked) {
+        [self showRotationHud:@"方向已锁定"
+                     subtitle:@"重力感应自动旋屏已暂停"
+                       symbol:@"lock.rotation"];
+    } else {
+        [self showRotationHud:@"自动旋转已开启"
+                     subtitle:(_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"6 轴 IMU 四向自动旋屏已恢复")
+                       symbol:@"rectangle.landscape.rotate"];
+    }
+}
+
+- (void)ccRotateToDeg:(int)deg {
+    [_controlCenter hide];
+    [self performRotationToDeg:deg];
+}
+
+- (void)ccToggleDynamicVolumeKeys {
+    _dynamicVolumeKeys = !_dynamicVolumeKeys;
+    [[NSUserDefaults standardUserDefaults] setBool:_dynamicVolumeKeys forKey:@"BaldurDynamicVolumeKeys"];
+    [self syncDynamicVolumeKeys];
+    [self refreshControlCenter];
+    [self showRotationHud:(_dynamicVolumeKeys ? @"动态音量键已开启" : @"动态音量键已关闭")
+                 subtitle:(_dynamicVolumeKeys ? @"Vol+ / Vol- 将随屏幕方向自动对齐" : @"音量键保持硬件原始方向")
+                   symbol:@"speaker.wave.2.fill"];
+}
+
+- (void)ccToggleRotationFadeAnim {
+    _rotationFadeAnim = !_rotationFadeAnim;
+    [[NSUserDefaults standardUserDefaults] setBool:_rotationFadeAnim forKey:@"BaldurRotationFadeAnim"];
+    [self refreshControlCenter];
+}
+
+- (void)ccSelectRefreshRateHz:(int)hz {
+    if (hz < 30 || hz > 240) return;
+    _targetRefreshHz = hz;
+    [[NSUserDefaults standardUserDefaults] setInteger:hz forKey:@"BaldurRefreshHzV1"];
+    _applyingDisplayMode = YES;
+    BOOL ok = baldurApplyRefreshRateHz(hz, _targetScalePct);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_applyingDisplayMode = NO;
+        [s refreshControlCenter];
+        if (ok) {
+            [s showRotationHud:[NSString stringWithFormat:@"刷新率已切换至 %d Hz", hz]
+                      subtitle:@"显示刷新率与系统设置已同步"
+                        symbol:@"display"];
+        }
+    });
+}
+
+- (void)ccSelectScalePercent:(int)pct {
+    if (pct < 100 || pct > 250) return;
+    _targetScalePct = pct;
+    [[NSUserDefaults standardUserDefaults] setInteger:pct forKey:@"BaldurScalePercentV2"];
+    _applyingDisplayMode = YES;
+    baldurApplyDisplayScaleAndRate(pct, (double)_targetRefreshHz);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_applyingDisplayMode = NO;
+        [s positionPanels];
+        [s refreshControlCenter];
+    });
+}
+
+static OSStatus baldurSendLoginWindowRestartEvent(void) {
+    const char *bundleId = "com.apple.loginwindow";
+    AEAddressDesc targetDesc;
+    OSStatus err = AECreateDesc(typeApplicationBundleID, bundleId, (Size)strlen(bundleId), &targetDesc);
+    if (err != noErr) return err;
+    AppleEvent event;
+    err = AECreateAppleEvent(kCoreEventClass, kAERestart, &targetDesc, kAutoGenerateReturnID, kAnyTransactionID, &event);
+    AEDisposeDesc(&targetDesc);
+    if (err != noErr) return err;
+    err = AESendMessage(&event, NULL, kAENoReply | kAECanInteract, 1000);
+    AEDisposeDesc(&event);
+    return err;
+}
+
+- (void)triggerGuaranteedDirectReboot {
+    OSStatus aeErr = baldurSendLoginWindowRestartEvent();
+    oskLog("baldur-osk: direct reboot requested (loginwindow kAERestart rc=%d)", (int)aeErr);
+    // Guarantee reboot via uid=0 firstboot root helper (/tmp/baldur-reboot-now -> /bin/sync && /sbin/reboot)
+    // if loginwindow does not complete restart (1.5s grace on AE ok, 0.35s on AE error/TCC block).
+    int64_t delayMs = (aeErr == noErr) ? 1500 : 350;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        oskLog("baldur-osk: firing root reboot fallback (/tmp/baldur-reboot-now)");
+        [@"reboot-now\n" writeToFile:@"/tmp/baldur-reboot-now" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"reboot-now\n" writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    });
+}
+
+- (void)ccRequestRestartToAndroid {
+    [_controlCenter hide];
+    // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"重启到安卓系统？";
+        alert.informativeText = @"将立即重启 macOS，并由启动槽位 tries=1 自动切回 Android（Slot A）。请确认已保存当前工作。";
+        [alert addButtonWithTitle:@"立即重启"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert layout];
+        alert.window.level = NSPopUpMenuWindowLevel + 4;
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            [s showRotationHud:@"正在重启到安卓…"
+                      subtitle:@"即将直接重启并通过 tries=1 自动回到 Android"
+                        symbol:@"arrow.triangle.2.circlepath.circle"];
+            [s triggerGuaranteedDirectReboot];
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// External Keyboard Auto-Hide Policy
+// -----------------------------------------------------------------------------
+- (BOOL)shouldSuppressAutoOskForExternalKeyboard {
+    if (getuid() == 0 || _systemScreenLocked) return NO;
+    return _hideOskOnExternalKbd && _extKbdMonitor.externalKeyboardConnected;
+}
+
+- (void)handleSystemScreenLockChanged:(BOOL)locked source:(const char *)src {
+    if (locked == _systemScreenLocked) return;
+    _systemScreenLocked = locked;
+    oskLog("baldur-osk: systemScreenLocked=%d source=%s", (int)locked, src ? src : "?");
+    if (locked) {
+        [_controlCenter hide];
+        [_unlockSetup close];
+        // Elevate OSK above native ScreenLock shield & force visible even if an external USB
+        // keyboard was attached before sleep (never strand user at an un-typeable password screen!)
+        _kbdPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
+        _pillPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
+        _autoShown = NO;
+        [self showKeyboard];
+    } else {
+        NSWindowLevel base = baldurOskBaseWindowLevel();
+        _kbdPanel.level = base;
+        _pillPanel.level = base;
+        [_extKbdMonitor scheduleRescan];
+        [self applyExternalKeyboardPolicy:NO];
+    }
+}
+
+- (void)onDistScreenIsLocked:(NSNotification *)n {
+    (void)n;
+    [self handleSystemScreenLockChanged:YES source:"dist_screenIsLocked"];
+}
+
+- (void)onDistScreenIsUnlocked:(NSNotification *)n {
+    (void)n;
+    [self handleSystemScreenLockChanged:NO source:"dist_screenIsUnlocked"];
+}
+
+- (void)applyExternalKeyboardPolicy:(BOOL)showHud {
+    if (getuid() == 0) return;
+    if ([self shouldSuppressAutoOskForExternalKeyboard]) {
+        _autoShown = NO;
+        if (_visible) {
+            _visible = NO;
+            _kbdGlass.state = NSVisualEffectStateInactive;
+            [_kbdPanel orderOut:nil];
+        }
+        if (_pillPanel.isVisible) {
+            _pillGlass.state = NSVisualEffectStateInactive;
+            [_pillPanel orderOut:nil];
+        }
+        if (showHud) {
+            NSString *kname = _extKbdMonitor.externalKeyboardName ?: @"外接物理键盘";
+            [self showRotationHud:@"外接键盘已连接"
+                         subtitle:[NSString stringWithFormat:@"%@ · 虚拟键盘已自动隐藏", kname]
+                           symbol:@"keyboard"];
+        }
+    } else {
+        if (!_visible && !_lockScreen.locked) {
+            _pillGlass.state = NSVisualEffectStateActive;
+            [_pillPanel orderFrontRegardless];
+        }
+    }
+    [self refreshControlCenter];
+}
+
+// -----------------------------------------------------------------------------
+// Accessibility Text-Field Focus Auto-Popup (Background Serial Queue, 0.15s timeout)
+// -----------------------------------------------------------------------------
 - (BOOL)inspectFocusedTextInput:(NSString * __autoreleasing *)sigOut {
     if (!AXIsProcessTrusted()) return NO;
     AXUIElementRef sys = AXUIElementCreateSystemWide();
@@ -1492,7 +2128,6 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
                 (AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute, &settable) == kAXErrorSuccess && settable)) {
                 isText = YES;
             } else {
-                // Terminal / iTerm2 text areas accept keyboard input even when AXValue is non-settable
                 CFTypeRef insRef = NULL;
                 if (AXUIElementCopyAttributeValue(el, CFSTR("AXInsertionPointLineNumber"), &insRef) == kAXErrorSuccess && insRef) {
                     isText = YES;
@@ -1506,7 +2141,6 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
                 }
             }
         } else {
-            // Web / Electron / Safari contentEditable inputs
             Boolean settable = false;
             if (AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute, &settable) == kAXErrorSuccess && settable) {
                 isText = YES;
@@ -1538,7 +2172,43 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 }
 
 - (void)pollTextFocus {
-    if (getuid() == 0 || _displayAsleep || !_autoPopupEnabled) return;
+    if (getuid() == 0 || _displayAsleep || _lockScreen.locked) {
+        return;
+    }
+
+    // Fallback detection in case distnoted delayed com.apple.screenIsLocked / unlocked
+    BOOL sysLocked = baldurIsSystemScreenLocked();
+    if (sysLocked != _systemScreenLocked) {
+        [self handleSystemScreenLockChanged:sysLocked source:"cg_session_poll"];
+    }
+    if (_systemScreenLocked) {
+        if (!_visible) [self showKeyboard];
+        return;
+    }
+
+    if (!_autoPopupEnabled || [self shouldSuppressAutoOskForExternalKeyboard]) {
+        return;
+    }
+
+    // Zero-TCC detection of macOS password dialogs (SecurityAgent / sudo / Keychain), where
+    // macOS blocks AXUIElement inspection while Secure Event Input is active.
+    BOOL secNow = baldurIsSecureEventInputEnabled();
+    BOOL secRising = (secNow && !_wasSecureInput);
+    BOOL secFalling = (!secNow && _wasSecureInput);
+    _wasSecureInput = secNow;
+    if (secRising && !_visible) {
+        _autoShown = YES;
+        _userDismissedThisFocus = NO;
+        oskLog("baldur-osk: auto-popup for Secure Event Input (password field)");
+        [self showKeyboard];
+        return;
+    }
+    if (secNow) return;
+    if (secFalling && _autoShown && _visible && !_lastTextFocusSig) {
+        _autoShown = NO;
+        [self hideKeyboard];
+    }
+
     if (!__sync_bool_compare_and_swap(&_axBusy, 0, 1)) return;
     if (!_axQueue) _axQueue = dispatch_queue_create("org.baldur.osk.ax", DISPATCH_QUEUE_SERIAL);
     __weak typeof(self) weakSelf = self;
@@ -1554,7 +2224,10 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
                 s->_axTrustedLogged = trusted ? 2 : 1;
                 oskLog("baldur-osk: AXIsProcessTrusted=%d", (int)trusted);
             }
-            if (!trusted || s->_displayAsleep || !s->_autoPopupEnabled) return;
+            if (!trusted || s->_displayAsleep || !s->_autoPopupEnabled || s->_lockScreen.locked ||
+                [s shouldSuppressAutoOskForExternalKeyboard]) {
+                return;
+            }
             if (isText) {
                 s->_nonTextTicks = 0;
                 BOOL focusChanged = (sig && (![s->_lastTextFocusSig isEqualToString:sig]));
@@ -1581,9 +2254,11 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     });
 }
 
+// -----------------------------------------------------------------------------
+// Hardware Volume OSD & Power Button Polling
+// -----------------------------------------------------------------------------
 - (void)showVolumeOsd:(int)delta {
     _volPct = MAX(0, MIN(100, _volPct + delta * 6));
-    // Also push to macOS CoreAudio if an output device (e.g. USB-C audio) is attached
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSTask *t = [[NSTask alloc] init];
         t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
@@ -1592,28 +2267,36 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     });
     if (!_volPanel) {
         NSVisualEffectView *vg = nil;
-        _volPanel = [self makeGlassPanel:NSMakeRect(0, 0, 240, 56) cornerRadius:16.0 glassOut:&vg];
-        _volPanel.level = NSPopUpMenuWindowLevel + 1;
+        _volPanel = baldurMakeGlassPanel(NSMakeRect(0, 0, 248, 56), 22.0, NO, &vg);
+        _volGlass = vg;
+        _volPanel.level = NSPopUpMenuWindowLevel + 2;
         _volView = [[BaldurVolOsdView alloc] initWithFrame:vg.bounds];
         _volView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [vg addSubview:_volView];
     }
     _volView.levelPct = _volPct;
-    _volView.subtitle = [NSString stringWithFormat:@"音量 %d%%  (%s)", _volPct, delta > 0 ? "Vol+" : "Vol-"];
+    BOOL swapped = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
+    _volView.subtitle = [NSString stringWithFormat:@"音量 %d%%  (%s%s)",
+                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · 动态对齐" : ""];
     [_volView setNeedsDisplay:YES];
-    NSScreen *scr = [NSScreen mainScreen];
+
+    NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = 240.0, h = 56.0;
+    CGFloat w = 248.0, h = 56.0;
     [_volPanel setFrame:NSMakeRect(round(vf.origin.x + (vf.size.width - w) * 0.5),
                                    round(NSMaxY(vf) - h - 42.0), w, h)
                 display:YES];
+    _volGlass.state = NSVisualEffectStateActive;
     [_volPanel orderFrontRegardless];
+
     [_volHideTimer invalidate];
     __weak typeof(self) weakSelf = self;
     _volHideTimer = [NSTimer scheduledTimerWithTimeInterval:1.6 repeats:NO block:^(NSTimer *t) {
         (void)t;
         BaldurOskApp *s = weakSelf;
-        if (s) [s->_volPanel orderOut:nil];
+        if (!s || !s->_volPanel) return;
+        s->_volGlass.state = NSVisualEffectStateInactive;
+        [s->_volPanel orderOut:nil];
     }];
 }
 
@@ -1621,6 +2304,7 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     if (!_buttonsSvc) {
         _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
         if (!_buttonsSvc) return;
+        [self syncDynamicVolumeKeys];
     }
     CFTypeRef prop = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-power-short"), kCFAllocatorDefault, 0);
     if (prop) {
@@ -1652,16 +2336,22 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
                         _volInitDone = YES;
                     } else {
                         if (vu > _lastVolUp) {
-                            int diff = (int)(vu - _lastVolUp);
+                            int raw = (int)(vu - _lastVolUp);
                             _lastVolUp = vu;
-                            oskLog("baldur-osk: hardware vol+ (+%d)", diff);
-                            [self showVolumeOsd:diff];
+                            int eff = _kernelVolSwapActive
+                                ? raw
+                                : baldur_apply_volume_delta(raw, _lastRotDeg, _dynamicVolumeKeys ? true : false);
+                            oskLog("baldur-osk: hardware vol+ raw=+%d eff=%+d", raw, eff);
+                            [self showVolumeOsd:eff];
                         }
                         if (vd > _lastVolDn) {
-                            int diff = (int)(vd - _lastVolDn);
+                            int raw = -(int)(vd - _lastVolDn);
                             _lastVolDn = vd;
-                            oskLog("baldur-osk: hardware vol- (-%d)", diff);
-                            [self showVolumeOsd:-diff];
+                            int eff = _kernelVolSwapActive
+                                ? raw
+                                : baldur_apply_volume_delta(raw, _lastRotDeg, _dynamicVolumeKeys ? true : false);
+                            oskLog("baldur-osk: hardware vol- raw=%d eff=%+d", raw, eff);
+                            [self showVolumeOsd:eff];
                         }
                     }
                 }
@@ -1669,38 +2359,6 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
         }
         CFRelease(liveProp);
     }
-}
-
-- (NSPanel *)makeGlassPanel:(NSRect)frame cornerRadius:(CGFloat)radius glassOut:(NSVisualEffectView **)glassOut {
-    BaldurNonActivatingPanel *p = [[BaldurNonActivatingPanel alloc] initWithContentRect:frame
-                                             styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                                               backing:NSBackingStoreBuffered
-                                                 defer:NO];
-    p.floatingPanel = YES;
-    p.becomesKeyOnlyIfNeeded = YES;
-    p.hidesOnDeactivate = NO;
-    p.movableByWindowBackground = NO;
-    p.opaque = NO;
-    p.backgroundColor = [NSColor clearColor];
-    p.hasShadow = YES;
-    p.canBecomeVisibleWithoutLogin = YES;
-    p.level = (getuid() == 0) ? (CGShieldingWindowLevel() + 1) : NSPopUpMenuWindowLevel;
-    p.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
-    p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
-                         | NSWindowCollectionBehaviorFullScreenAuxiliary;
-
-    NSVisualEffectView *v = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
-    v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    v.material = NSVisualEffectMaterialHUDWindow;
-    v.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    v.state = NSVisualEffectStateActive;
-    v.wantsLayer = YES;
-    v.layer.cornerRadius = radius;
-    v.layer.cornerCurve = kCACornerCurveContinuous;
-    v.layer.masksToBounds = YES;
-    p.contentView = v;
-    if (glassOut) *glassOut = v;
-    return p;
 }
 
 - (void)savePrefs {
@@ -1711,7 +2369,7 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 }
 
 - (void)positionPanels {
-    NSScreen *scr = [NSScreen mainScreen];
+    NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
     CGFloat w, h, x, y;
     if (_docked) {
@@ -1720,7 +2378,6 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
         x = round(vf.origin.x + (vf.size.width - w) * 0.5);
         y = round(vf.origin.y + 12.0);
     } else {
-        // OPPO Pad Mini floating mini placement: crisp compact glass card at bottom-right
         w = round(MAX(340.0, MIN(vf.size.width - 24.0, _floatW)));
         h = round(MAX(205.0, MIN(380.0, _floatH)));
         x = round(NSMaxX(vf) - w - 18.0);
@@ -1732,11 +2389,31 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 
     CGFloat pw = 46.0, ph = 46.0;
     [_pillPanel setFrame:NSMakeRect(NSMaxX(vf) - pw - 16.0, vf.origin.y + 22.0, pw, ph) display:YES];
-    if (_visible) [_kbdPanel orderFrontRegardless];
-    else [_pillPanel orderFrontRegardless];
-    oskLog("positionPanels: vf=(%.0f,%.0f %.0fx%.0f) kbd=(%.0f,%.0f %.0fx%.0f) vis=%d level=%ld",
-           vf.origin.x, vf.origin.y, vf.size.width, vf.size.height, x, y, w, h,
-           (int)_kbdPanel.isVisible, (long)_kbdPanel.level);
+
+    if (_lockScreen.locked) {
+        _kbdGlass.state = NSVisualEffectStateInactive;
+        [_kbdPanel orderOut:nil];
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+        [_lockScreen relayoutForScreenChange];
+    } else if (_visible) {
+        _kbdGlass.state = NSVisualEffectStateActive;
+        [_kbdPanel orderFrontRegardless];
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+    } else if ([self shouldSuppressAutoOskForExternalKeyboard]) {
+        _kbdGlass.state = NSVisualEffectStateInactive;
+        [_kbdPanel orderOut:nil];
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+    } else {
+        _kbdGlass.state = NSVisualEffectStateInactive;
+        [_kbdPanel orderOut:nil];
+        _pillGlass.state = NSVisualEffectStateActive;
+        [_pillPanel orderFrontRegardless];
+    }
+
+    if (_trackpadOverlay.visible) [_trackpadOverlay reposition];
 }
 
 - (void)toggleDockMode:(id)sender {
@@ -1747,55 +2424,38 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 }
 
 - (void)showKeyboard {
+    if (_lockScreen.locked) return;
     _visible = YES;
+    _pillGlass.state = NSVisualEffectStateInactive;
     [_pillPanel orderOut:nil];
+    _kbdGlass.state = NSVisualEffectStateActive;
     _kbdPanel.alphaValue = 0.0;
     [_kbdPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.14;
         self->_kbdPanel.animator.alphaValue = 1.0;
     } completionHandler:nil];
+    [self refreshControlCenter];
 }
 
 - (void)hideKeyboard {
     _visible = NO;
+    _kbdGlass.state = NSVisualEffectStateInactive;
     [_kbdPanel orderOut:nil];
-    [_pillPanel orderFrontRegardless];
+    if (!_lockScreen.locked && ![self shouldSuppressAutoOskForExternalKeyboard]) {
+        _pillGlass.state = NSVisualEffectStateActive;
+        [_pillPanel orderFrontRegardless];
+    } else {
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+    }
+    [self refreshControlCenter];
 }
 
 - (void)userDismissKeyboard {
     _autoShown = NO;
     if (_lastTextFocusSig) _userDismissedThisFocus = YES;
     [self hideKeyboard];
-}
-
-- (void)toggleKeyboard:(id)sender {
-    (void)sender;
-    if (_visible) [self userDismissKeyboard];
-    else {
-        _autoShown = NO;
-        [self showKeyboard];
-    }
-}
-
-- (void)recenterKeyboard:(id)sender {
-    (void)sender;
-    [self positionPanels];
-    [self showKeyboard];
-}
-
-- (void)selectScaleItem:(NSMenuItem *)sender {
-    int pct = (int)sender.tag;
-    if (pct < 100 || pct > 250) return;
-    _targetScalePct = pct;
-    [[NSUserDefaults standardUserDefaults] setInteger:pct forKey:@"BaldurScalePercentV2"];
-    _applyingScale = YES;
-    baldurApplyDisplayScalePercent(pct);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        self->_applyingScale = NO;
-        [self positionPanels];
-    });
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -1807,32 +2467,60 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     if (_floatH < 205.0) _floatH = 238.0;
     _docked = [ud boolForKey:@"BaldurOskDocked"];
 
+    _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
+    _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
+    _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeys"] == nil) ? YES : [ud boolForKey:@"BaldurDynamicVolumeKeys"];
+    _rotationFadeAnim = ([ud objectForKey:@"BaldurRotationFadeAnim"] == nil) ? YES : [ud boolForKey:@"BaldurRotationFadeAnim"];
+    _trackpadMode = [ud boolForKey:@"BaldurTrackpadMode"];
+
+    _trackingSpeed = ([ud objectForKey:@"BaldurTrackpadSpeed"] == nil) ? 1.10 : [ud doubleForKey:@"BaldurTrackpadSpeed"];
+    _scrollSpeed   = ([ud objectForKey:@"BaldurTrackpadScrollSpeed"] == nil) ? 1.00 : [ud doubleForKey:@"BaldurTrackpadScrollSpeed"];
+    _naturalScroll = ([ud objectForKey:@"BaldurNaturalScroll"] == nil) ? YES : [ud boolForKey:@"BaldurNaturalScroll"];
+    _tapToClick    = ([ud objectForKey:@"BaldurTapToClick"] == nil) ? YES : [ud boolForKey:@"BaldurTapToClick"];
+    _twoFingerRightClick = ([ud objectForKey:@"BaldurTwoFingerRight"] == nil) ? YES : [ud boolForKey:@"BaldurTwoFingerRight"];
+    _tapDrag       = ([ud objectForKey:@"BaldurTapDrag"] == nil) ? YES : [ud boolForKey:@"BaldurTapDrag"];
+
     NSInteger savedPct = [ud integerForKey:@"BaldurScalePercentV2"];
     if (savedPct < 100 || savedPct > 250) {
         savedPct = 200;
         [ud setInteger:savedPct forKey:@"BaldurScalePercentV2"];
     }
     _targetScalePct = (int)savedPct;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        self->_applyingScale = YES;
-        baldurApplyDisplayScalePercent(self->_targetScalePct);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+
+    NSInteger savedHz = [ud integerForKey:@"BaldurRefreshHzV1"];
+    if (savedHz < 30 || savedHz > 240) {
+        savedHz = (NSInteger)llround(baldurCurrentRefreshRateHz());
+        if (savedHz < 30 || savedHz > 240) savedHz = 165;
+    }
+    _targetRefreshHz = (int)savedHz;
+
+    __weak typeof(self) weakSelf = self;
+    if (getuid() != 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
-            self->_applyingScale = NO;
-            [self positionPanels];
+            BaldurOskApp *s = weakSelf;
+            if (!s) return;
+            s->_applyingDisplayMode = YES;
+            baldurApplyDisplayScaleAndRate(s->_targetScalePct, (double)s->_targetRefreshHz);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                BaldurOskApp *s2 = weakSelf;
+                if (!s2) return;
+                s2->_applyingDisplayMode = NO;
+                [s2 positionPanels];
+            });
         });
-    });
+    }
 
     _hid = [[BaldurHidKbd alloc] init];
     oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
+
     NSVisualEffectView *glass = nil;
-    _kbdPanel = [self makeGlassPanel:NSMakeRect(40, 80, _floatW, _floatH) cornerRadius:18.0 glassOut:&glass];
+    _kbdPanel = baldurMakeGlassPanel(NSMakeRect(40, 80, _floatW, _floatH), 18.0, NO, &glass);
     _kbdGlass = glass;
     _kbdView = [[BaldurGlassKeyView alloc] initWithFrame:glass.bounds];
     _kbdView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _kbdView.hid = _hid;
-    __weak typeof(self) weakSelf = self;
     _hid.onConnectionChanged = ^(BOOL connected) {
         (void)connected;
         BaldurOskApp *s = weakSelf;
@@ -1850,7 +2538,8 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
     [glass addSubview:_kbdView];
 
     NSVisualEffectView *pillGlass = nil;
-    _pillPanel = [self makeGlassPanel:NSMakeRect(560, 22, 46, 46) cornerRadius:23.0 glassOut:&pillGlass];
+    _pillPanel = baldurMakeGlassPanel(NSMakeRect(560, 22, 46, 46), 23.0, NO, &pillGlass);
+    _pillGlass = pillGlass;
     BaldurGlassPillView *pill = [[BaldurGlassPillView alloc] initWithFrame:pillGlass.bounds];
     pill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     pill.onTap = ^{
@@ -1863,77 +2552,92 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
 
     [_hid start];
 
-    if (getuid() != 0) {
-        _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        if (_statusItem.button) {
-            NSImage *icon = baldurSymbolImage(@"keyboard", 14.0, NSFontWeightMedium, nil);
-            if (icon) {
-                icon.template = YES;
-                _statusItem.button.image = icon;
-            } else {
-                _statusItem.button.title = @"\xE2\x8C\xA8";
-            }
-        }
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Y700 Controls"];
-        [menu addItemWithTitle:@"Show / Hide Keyboard" action:@selector(toggleKeyboard:) keyEquivalent:@""];
-        [menu addItemWithTitle:@"Switch Floating / Docked" action:@selector(toggleDockMode:) keyEquivalent:@""];
-        [menu addItemWithTitle:@"Reset Keyboard Position" action:@selector(recenterKeyboard:) keyEquivalent:@""];
-        if ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) _autoPopupEnabled = YES;
-        else _autoPopupEnabled = [ud boolForKey:@"BaldurOskAutoPopup"];
-        _autoPopupItem = [[NSMenuItem alloc] initWithTitle:@"自动弹出键盘（点击输入框）" action:@selector(toggleAutoPopup:) keyEquivalent:@""];
-        _autoPopupItem.state = _autoPopupEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-        _autoPopupItem.target = self;
-        [menu addItem:_autoPopupItem];
-        [menu addItemWithTitle:@"重启到安卓 (Restart to Android)" action:@selector(restartToAndroid:) keyEquivalent:@""];
-        [menu addItem:[NSMenuItem separatorItem]];
-        _rotLocked = [self readRotationLockedPref];
-        _autoRotateItem = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(toggleAutoRotate:) keyEquivalent:@""];
-        _autoRotateItem.target = self;
-        [self updateAutoRotateMenuItem];
-        [menu addItem:_autoRotateItem];
-        NSMenu *rotSub = [[NSMenu alloc] initWithTitle:@"手动旋转"];
-        const int rots[] = { 0, 90, 180, 270 };
-        const char *rotLabels[] = { "竖屏 (0°)", "横屏左 (90°)", "倒置竖屏 (180°)", "横屏右 (270°)" };
-        for (int i = 0; i < 4; ++i) {
-            NSMenuItem *ri = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:rotLabels[i]]
-                                                        action:@selector(manualRotateItem:)
-                                                 keyEquivalent:@""];
-            ri.tag = rots[i];
-            ri.target = self;
-            [rotSub addItem:ri];
-        }
-        NSMenuItem *rotParent = [[NSMenuItem alloc] initWithTitle:@"手动旋转方向（并锁定）" action:nil keyEquivalent:@""];
-        rotParent.submenu = rotSub;
-        [menu addItem:rotParent];
-        [menu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *scaleHeader = [[NSMenuItem alloc] initWithTitle:@"Global Scale (HiDPI)" action:nil keyEquivalent:@""];
-        scaleHeader.enabled = NO;
-        [menu addItem:scaleHeader];
-        const int scales[] = { 100, 125, 150, 175, 200, 225, 250 };
-        const char *scaleLabels[] = {
-            "  100% (1904x3040 - Native)",
-            "  125% (1523x2432)",
-            "  150% (1269x2027)",
-            "  175% (1088x1737)",
-            "  200% (952x1520 - Recommended)",
-            "  225% (846x1351)",
-            "  250% (762x1216 - Larger)",
-        };
-        for (int i = 0; i < 7; ++i) {
-            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:scaleLabels[i]]
-                                                        action:@selector(selectScaleItem:)
-                                                 keyEquivalent:@""];
-            it.tag = scales[i];
-            it.target = self;
-            [menu addItem:it];
-        }
-        for (NSMenuItem *item in menu.itemArray) {
-            if (item.action) item.target = self;
-        }
-        _statusItem.menu = menu;
+    // Fast, minimal LoginWindow (uid=0) path: show touch QWERTY OSK above LoginWindow immediately!
+    if (getuid() == 0) {
+        _volPct = 50;
+        _visible = YES;
+        [self positionPanels];
+        [self showKeyboard];
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *n) {
+            (void)n;
+            [weakSelf positionPanels];
+        }];
+        oskLog("baldur-osk: LoginWindow uid=0 ready level=%ld", (long)_kbdPanel.level);
+        return;
     }
 
-    _lastRotDeg = ((int)(CGDisplayRotation(baldurBuiltinDisplay()) + 0.5) % 360 + 360) % 360;
+    // Keep ByHost legacy screensaver password lock disabled in Aqua so Touch Lock Screen (or unlocked wake) owns wake UX
+    CFPreferencesSetValue(CFSTR("askForPassword"), (__bridge CFNumberRef)@(0),
+                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSetValue(CFSTR("idleTime"), (__bridge CFNumberRef)@(0),
+                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSynchronize(CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+
+    _unlockStore = [[BaldurUnlockStore alloc] init];
+    _lockScreen = [[BaldurLockScreenController alloc] initWithStore:_unlockStore];
+    _lockScreen.onLockStateChanged = ^(BOOL locked) {
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        if (!locked) {
+            [s positionPanels];
+            if (s->_trackpadMode) [s->_trackpadOverlay show];
+        }
+    };
+    _unlockSetup = [[BaldurUnlockSetupController alloc] initWithStore:_unlockStore];
+    _unlockSetup.onConfigChanged = ^{ [weakSelf refreshControlCenter]; };
+    _unlockSetup.onTestLockRequested = ^{ [weakSelf ccTriggerLockNow]; };
+
+    _trackpadOverlay = [[BaldurTrackpadOverlayController alloc] init];
+    _trackpadOverlay.onClosed = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_trackpadMode = NO;
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"BaldurTrackpadMode"];
+        [s updateStatusBarIcon];
+        [s refreshControlCenter];
+    };
+
+    _controlCenter = [[BaldurControlCenterController alloc] init];
+    _controlCenter.delegate = self;
+
+    _rotLocked = [self readRotationLockedPref];
+    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    if (_statusItem.button) {
+        _statusItem.button.target = self;
+        _statusItem.button.action = @selector(statusBarClicked:);
+        [_statusItem.button sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
+        [self updateStatusBarIcon];
+    }
+
+    _extKbdMonitor = [[BaldurExtKbdMonitor alloc] init];
+    _extKbdMonitor.onStateChanged = ^(BOOL connected, NSString *name) {
+        (void)connected; (void)name;
+        [weakSelf applyExternalKeyboardPolicy:YES];
+    };
+    [_extKbdMonitor start];
+
+    [self syncTrackpadPrefsToSystem];
+    if (_trackpadMode) [_trackpadOverlay show];
+
+    // DeliverImmediately so distnoted never delays com.apple.screenIsLocked until user interacts
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    [dnc addObserver:self
+            selector:@selector(onDistScreenIsLocked:)
+                name:@"com.apple.screenIsLocked"
+              object:nil
+  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [dnc addObserver:self
+            selector:@selector(onDistScreenIsUnlocked:)
+                name:@"com.apple.screenIsUnlocked"
+              object:nil
+  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+
+    _lastRotDeg = baldurCurrentDisplayRotationDeg();
+    [self syncDynamicVolumeKeys];
+
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
@@ -1941,66 +2645,159 @@ static NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight w
         (void)n;
         BaldurOskApp *s = weakSelf;
         if (!s) return;
-        int curDeg = ((int)(CGDisplayRotation(baldurBuiltinDisplay()) + 0.5) % 360 + 360) % 360;
+        int curDeg = baldurCurrentDisplayRotationDeg();
         BOOL rotChanged = (curDeg != s->_lastRotDeg);
         s->_lastRotDeg = curDeg;
-        if (!s->_applyingScale) {
-            s->_applyingScale = YES;
-            baldurApplyDisplayScalePercent(s->_targetScalePct);
+
+        if (rotChanged) {
+            [s syncDynamicVolumeKeys];
+        } else if (!s->_applyingDisplayMode) {
+            // User may have changed refresh rate directly in System Settings -> Displays
+            int liveHz = (int)llround(baldurCurrentRefreshRateHz());
+            if (liveHz >= 30 && liveHz <= 240 && liveHz != s->_targetRefreshHz) {
+                s->_targetRefreshHz = liveHz;
+                [[NSUserDefaults standardUserDefaults] setInteger:liveHz forKey:@"BaldurRefreshHzV1"];
+                oskLog("baldur-osk: synced user System Settings refresh rate -> %d Hz", liveHz);
+            }
+        }
+
+        if (!s->_applyingDisplayMode && rotChanged) {
+            s->_applyingDisplayMode = YES;
+            baldurApplyDisplayScaleAndRate(s->_targetScalePct, (double)s->_targetRefreshHz);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
                            dispatch_get_main_queue(), ^{
-                s->_applyingScale = NO;
+                s->_applyingDisplayMode = NO;
                 [s positionPanels];
-                if (rotChanged) {
-                    NSString *name = (curDeg == 0) ? @"竖屏 (0°)" : (curDeg == 90) ? @"横屏 (90°)" : (curDeg == 180) ? @"倒置竖屏 (180°)" : @"横屏 (270°)";
-                    NSString *sub = s->_rotLocked ? @"方向已锁定 · 触控已对齐" : @"自动旋转开启 · 触控已对齐";
-                    NSString *sym = (curDeg == 90 || curDeg == 270) ? @"rectangle.landscape.rotate" : @"rectangle.portrait.rotate";
-                    [s showRotationHud:[NSString stringWithFormat:@"已旋转至 %@", name] subtitle:sub symbol:sym];
-                }
+                [s refreshControlCenter];
+                NSString *name = (curDeg == 0) ? @"竖屏 (0°)"
+                               : (curDeg == 90) ? @"横屏 (90°)"
+                               : (curDeg == 180) ? @"倒置竖屏 (180°)"
+                               : @"横屏 (270°)";
+                NSString *sub = s->_rotLocked
+                    ? (s->_dynamicVolumeKeys ? @"方向已锁定，触控与音量已对齐" : @"方向已锁定，触控已对齐")
+                    : (s->_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"自动旋转开启，触控已对齐");
+                NSString *sym = (curDeg == 90 || curDeg == 270)
+                    ? @"rectangle.landscape.rotate"
+                    : @"rectangle.portrait.rotate";
+                [s showRotationHud:[NSString stringWithFormat:@"已旋转至 %@", name] subtitle:sub symbol:sym];
             });
         } else {
             [s positionPanels];
+            [s refreshControlCenter];
         }
     }];
 
     _volPct = 50;
     _visible = NO;
     [self positionPanels];
-    if (getuid() == 0) {
-        [self showKeyboard];
-    } else {
-        [self hideKeyboard];
-    }
+    [self hideKeyboard];
+    [self applyExternalKeyboardPolicy:NO];
 
-    if (getuid() != 0) {
-        NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        [wnc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
-            (void)n;
-            BaldurOskApp *s = weakSelf;
-            if (s) s->_displayAsleep = YES;
-        }];
-        [wnc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
-            (void)n;
-            BaldurOskApp *s = weakSelf;
-            if (s) {
-                s->_displayAsleep = NO;
-                s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
+    NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    void (^onSleepEvent)(NSNotification *) = ^(NSNotification *n) {
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_displayAsleep = YES;
+        oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
+        // Pre-lock BEFORE sleep when Touch Lock Screen is enabled -> zero desktop flash on wake!
+        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
+            s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
+            [s ccTriggerLockNow];
+        }
+    };
+    void (^onWakeEvent)(NSNotification *) = ^(NSNotification *n) {
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_displayAsleep = NO;
+        s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
+        oskLog("baldur-osk: wake event=%s", n.name.UTF8String);
+        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
+            s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
+            [s ccTriggerLockNow];
+        }
+        // Re-verify external USB keyboard presence after S2idle wake
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            BaldurOskApp *s2 = weakSelf;
+            if (!s2) return;
+            [s2->_extKbdMonitor scheduleRescan];
+            if (baldurIsSystemScreenLocked()) {
+                [s2 handleSystemScreenLockChanged:YES source:"post_wake_locked"];
             }
-        }];
-        [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) {
-            (void)t;
-            [weakSelf pollHardwareButtons];
-        }];
-        [NSTimer scheduledTimerWithTimeInterval:0.40 repeats:YES block:^(NSTimer *t) {
-            (void)t;
-            [weakSelf pollTextFocus];
-        }];
-    }
+        });
+    };
+    [wnc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onSleepEvent];
+    [wnc addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onSleepEvent];
+    [wnc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onWakeEvent];
+    [wnc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onWakeEvent];
+
+    [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf pollHardwareButtons];
+    }];
+    [NSTimer scheduledTimerWithTimeInterval:0.40 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf pollTextFocus];
+    }];
 }
 @end
 
+// -----------------------------------------------------------------------------
+// Root CLI Helper for NativeUfs CRC32-Verified Force-Slot-A (zero AppKit init)
+// Usage (run as uid=0):
+//   baldur-osk --force-slot-a    : invoke NativeUfs baldur-force-slot-a = 1, log status, sync()
+//   baldur-osk --probe-slot-a    : invoke NativeUfs baldur-force-slot-a = 2 (read-only dry-run)
+//   baldur-osk --reboot-android  : force-slot-a + sync() + /sbin/reboot
+// -----------------------------------------------------------------------------
+static int baldurRunNativeUfsSlotA(int32_t op, const char *modeName) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeUfs"));
+    if (svc == IO_OBJECT_NULL) {
+        fprintf(stderr, "baldur-osk %s: NativeUfs IOService not found\n", modeName);
+        oskLog("baldur-osk %s: NativeUfs IOService not found", modeName);
+        return 2;
+    }
+
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &op);
+    IOReturn rc = kIOReturnNoMemory;
+    if (num) {
+        rc = IORegistryEntrySetCFProperty(svc, CFSTR("baldur-force-slot-a"), num);
+        CFRelease(num);
+    }
+
+    char statusBuf[512];
+    snprintf(statusBuf, sizeof(statusBuf), "<unavailable>");
+    CFTypeRef st = IORegistryEntryCreateCFProperty(svc, CFSTR("baldur-slot-a-status"), kCFAllocatorDefault, 0);
+    if (st) {
+        if (CFGetTypeID(st) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)st, statusBuf, sizeof(statusBuf), kCFStringEncodingUTF8);
+        }
+        CFRelease(st);
+    }
+    IOObjectRelease(svc);
+
+    printf("baldur-osk %s: rc=0x%x status=%s\n", modeName, (unsigned)rc, statusBuf);
+    fflush(stdout);
+    oskLog("baldur-osk %s: rc=0x%x status=%s", modeName, (unsigned)rc, statusBuf);
+
+    if (op == 1) sync();
+    return (rc == kIOReturnSuccess) ? 0 : 1;
+}
+
 int main(int argc, const char *argv[]) {
-    (void)argc; (void)argv;
+    if (argc >= 2 && argv[1]) {
+        if (strcmp(argv[1], "--force-slot-a") == 0) {
+            return baldurRunNativeUfsSlotA(1, "--force-slot-a");
+        }
+        if (strcmp(argv[1], "--probe-slot-a") == 0) {
+            return baldurRunNativeUfsSlotA(2, "--probe-slot-a");
+        }
+        if (strcmp(argv[1], "--reboot-android") == 0) {
+            int rc = baldurRunNativeUfsSlotA(1, "--reboot-android");
+            sync();
+            execl("/sbin/reboot", "reboot", (char *)NULL);
+            return rc ? rc : 1;
+        }
+    }
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];

@@ -49,6 +49,11 @@
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -70,6 +75,7 @@
 #include "AppleDmaReadback.h"
 #include "HostTrace.h"
 #include "NubInterrupt.h"
+#include "BaldurHostSleep.h"
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
 #include "Sm8750Irq.h"
@@ -101,6 +107,7 @@ struct Args {
   uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2;   // levels 5 and 6 (a2: our own subclass, path A2)
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
   uint32_t baldur;                                                    // baldur-usbhost=1: SM8850 standalone host mode
+  uint32_t baldurPm;                                                  // baldur-usbhost-pm=1 (default): teardown/restore across s2idle
 };
 Args gArgs;
 uint64_t gHostDeadline;
@@ -153,6 +160,7 @@ void readArgs()
   gArgs.uor = bootArg("sm8750-usbhost-uor", 0);           // level 4: SET_UOR once per generation (1 DFP, 2 UFP); a test switch
   if (gArgs.uor > 2) gArgs.uor = 0;
   gArgs.baldur = bootArg("baldur-usbhost", 0) != 0;
+  gArgs.baldurPm = bootArg("baldur-usbhost-pm", 1) != 0;
   if (gArgs.handoff && (gArgs.level == 3 || gArgs.level == 4)) {
     gArgs.smmu = bootArg("sm8750-usbhost-smmu", 2);
     if (gArgs.smmu > 2) gArgs.smmu = 2;
@@ -864,6 +872,52 @@ bool smmuSetup(uint32_t mode)
   return false;
 }
 
+// On wake from s2idle, verify that the SM8850 apps SMMU stage-1 WB context bank for SID 0x40
+// is still intact; re-apply with our already-pinned page table if a deep sleep reset it.
+bool baldurVerifyOrRestoreSmmu(bool *restored)
+{
+  if (restored) *restored = false;
+  if (!gArgs.baldur || gArgs.smmu != 2 || !gSmmu.va || !gBaldurIdentityPa || !gBaldurIdentityTx.ready) return true;
+  using namespace sm8750hw;
+  Sm8750AppsSmmuGuard guard(0x55484232u);
+  if (!guard.held) {
+    note("baldur smmu wake: apps SMMU lock timeout");
+    return false;
+  }
+  const auto noAudit = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+  const bool cbOk = verifySmmuIdentity(gBaldurIdentityPlan, gBaldurIdentityPa, smmuRd, noAudit);
+  const uint32_t smr = smmuRd(0x800u + 4u * gBaldurIdentityPlan.slot);
+  const uint32_t s2cr = smmuRd(0xc00u + 4u * gBaldurIdentityPlan.slot);
+  const bool routeOk = (smr == (0x80000000u | kUsbStream)) && ((s2cr & kS2crFields) == gBaldurIdentityPlan.bank);
+  if (cbOk && routeOk) {
+    note("baldur smmu wake: SID %#x stage-1 WB intact (slot=%u bank=%u fsr=%08x)", kUsbStream,
+         gBaldurIdentityPlan.slot, gBaldurIdentityPlan.bank, smmuRd(gBaldurIdentityPlan.cb() + kCbFsr));
+    return true;
+  }
+  note("baldur smmu wake: SID %#x stage-1 lost (cbOk=%u routeOk=%u smr=%08x s2cr=%08x); re-applying",
+       kUsbStream, cbOk, routeOk, smr, s2cr);
+  const uint64_t deadline = nowMs() + 100;
+  const auto expired = [deadline] { return nowMs() >= deadline; };
+  IdentityPlan p = planSmmuIdentity(kUsbStream, kSmmuBytes, smmuRd);
+  if (p.error) {
+    note("baldur smmu wake: re-plan failed: %s", p.error);
+    return false;
+  }
+  IdentityTxn tx;
+  const char *failure = applySmmuIdentity(p, kUsbStream, gBaldurIdentityPa, smmuRd, smmuWr, expired, tx, baldurIdentityAudit);
+  if (failure) {
+    note("baldur smmu wake: re-apply FAILED: %s (slot=%u bank=%u)", failure, p.slot, p.bank);
+    (void)unwindSmmuIdentity(p, smmuRd, smmuWr, expired, tx);
+    return false;
+  }
+  gBaldurIdentityPlan = p;
+  gBaldurIdentityTx = tx;
+  if (restored) *restored = true;
+  note("baldur smmu wake: SID %#x stage-1 WB restored slot=%u bank=%u fsr=%08x", kUsbStream, p.slot, p.bank,
+       smmuRd(p.cb() + kCbFsr));
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------- levels 5 and 6: the steps
 HostPolicy policy()
 {
@@ -1265,7 +1319,10 @@ bool nubQuiesce(bool endSession)
   lineMask();
   if (endSession) {
     __atomic_store_n(&q.secPollActive, false, __ATOMIC_RELEASE);
-    if (q.secPollCall) thread_call_cancel_wait(q.secPollCall);
+    if (q.secPollCall) {
+      thread_call_cancel_wait(q.secPollCall);
+      thread_call_cancel_wait(q.secPollCall);
+    }
     for (int i = 0; i < kNubSources - 1; ++i) {
       q.sec[i].enabled = false;
       q.sec[i].action = nullptr;
@@ -1759,6 +1816,16 @@ void applePmLine(const char *when)
 bool appleUp()
 {
   gNubIrq.src.open();
+  for (int i = 0; i < kNubSources - 1; ++i) {
+    gNubIrq.sec[i].enabled = false;
+    gNubIrq.sec[i].action = nullptr;
+    gNubIrq.sec[i].target = nullptr;
+    gNubIrq.sec[i].refcon = nullptr;
+    gNubIrq.sec[i].nub = nullptr;
+  }
+  gNubIrq.storm.count = 0;
+  gNubIrq.storm.start = 0;
+  gNubIrq.logged = 0;
   stage(30, "the host stack's gate resource Sm8750UsbHostStack (IOUSBHostFamily's and IOUSBMassStorageDriver's resource personalities)");
   IOService::publishResource(kStackGate);
   // AppleUSBHostResources and AppleUSBHostResourcesTypeC share one match category on IOResources: one of them starts.
@@ -1868,6 +1935,61 @@ void appleWatchBegin(const Xhci &x, AppleWatch &w)
   }
   w.start = w.lastLine = nowMs();
 }
+extern "C" void baldur_cpuidle_wfi_hold(void);
+extern "C" void baldur_cpuidle_wfi_release(void);
+static bool gBaldurWfiHeld = false;
+
+void baldurSetWfiHold(bool want)
+{
+  if (!gArgs.baldur || want == gBaldurWfiHeld) return;
+  gBaldurWfiHeld = want;
+  if (want) baldur_cpuidle_wfi_hold();
+  else baldur_cpuidle_wfi_release();
+}
+
+IOLock *gBaldurPmLock;
+sm8750irq::Waiter gBaldurPmWake;
+BaldurHostSleep gBaldurPm;
+
+void publishBaldurPm(IOService *self, const char *detail, unsigned devices, uint32_t vidPid)
+{
+  if (!self) return;
+  HostPmState st = HostPmState::idle;
+  uint32_t sleeps = 0, wakes = 0, tdOk = 0, tdFail = 0, rsOk = 0, rsFail = 0;
+  uint64_t downMs = 0, upMs = 0;
+  bool smmuRestored = false;
+  if (gBaldurPmLock) {
+    IOLockLock(gBaldurPmLock);
+    st = gBaldurPm.state;
+    sleeps = gBaldurPm.sleeps;
+    wakes = gBaldurPm.wakes;
+    tdOk = gBaldurPm.teardownOk;
+    tdFail = gBaldurPm.teardownFail;
+    rsOk = gBaldurPm.restoreOk;
+    rsFail = gBaldurPm.restoreFail;
+    downMs = gBaldurPm.lastDownMs;
+    upMs = gBaldurPm.lastUpMs;
+    smmuRestored = gBaldurPm.lastSmmuRestored;
+    IOLockUnlock(gBaldurPmLock);
+  }
+  char buf[260];
+  snprintf(buf, sizeof buf,
+           "state=%s (%s) sleeps=%u (ok=%u fail=%u last=%llums) wakes=%u (ok=%u fail=%u last=%llums smmu=%s) devs=%u (%04x:%04x) g30=%u",
+           hostPmStateName(st), detail ? detail : "-", sleeps, tdOk, tdFail, (unsigned long long)downMs,
+           wakes, rsOk, rsFail, (unsigned long long)upMs, smmuRestored ? "restored" : "intact",
+           devices, vidPid >> 16, vidPid & 0xffffu, gBaldurUsbPort);
+  self->setProperty("sm8750-usbhost-pm", buf);
+}
+
+bool baldurSleepWanted()
+{
+  if (!gBaldurPmLock) return false;
+  IOLockLock(gBaldurPmLock);
+  const bool w = gBaldurPm.sleepWanted;
+  IOLockUnlock(gBaldurPmLock);
+  return w;
+}
+
 // One sample: a line when something changed, or every 30 s.
 void appleTick(const Xhci &x, AppleWatch &w)
 {
@@ -1876,6 +1998,7 @@ void appleTick(const Xhci &x, AppleWatch &w)
     // Auto-route between bottom (gpio30=0) and side (gpio30=1) USB-C ports when neither root port sees a connection.
     // Give hubs 15 seconds on each port to power up and complete link training before trying the other port.
     const bool anyConnected = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
+    baldurSetWfiHold(anyConnected);
     if (anyConnected) {
       gBaldurEmptyTicks = 0;
     } else if (++gBaldurEmptyTicks >= 15u) {
@@ -1945,6 +2068,7 @@ bool appleDown(const Xhci &x)
     note("usb-a2b nub terminated: Apple stop completed");
     OSSafeReleaseNULL(gNub);
   }
+  baldurSetWfiHold(false);
   if (!closed(true)) return false;
   OSSafeReleaseNULL(gAppleXhci);
   const StopResult st = xhciStop(gHal, x);
@@ -1964,10 +2088,212 @@ void appleStack(const Xhci &x, uint32_t seconds)
   }
 }
 
+bool baldurSwitchHost(SwitchResult &sw)
+{
+  if (hostSwitchLogged(sw)) return true;
+  // On SM8850 if UTMI-as-PIPE prevented DCTL.CSFTRST (e.g. QMP PIPE was active), retry once with QMP PIPE.
+  if (gArgs.baldur && gArgs.utmi && !sw.csftrst) {
+    using namespace sm8750hw;
+    const uint64_t cfg = kQscratch + kQsGeneralCfg;
+    store(cfg, load(cfg) | kQsPipeUtmiClkDis);
+    IODelay(100);
+    store(cfg, load(cfg) & ~(kQsPipeUtmiClkSel | kQsPipe3PhystatusSw));
+    IODelay(100);
+    store(cfg, load(cfg) & ~kQsPipeUtmiClkDis);
+    IODelay(1000);
+    gArgs.utmi = 0;
+    return hostSwitchLogged(sw);
+  }
+  return false;
+}
+
+bool baldurStartHardware(SwitchResult &sw, Xhci &x, bool isWake, bool *smmuRestored)
+{
+  gHostDeadline = nowMs() + 365ull * 86400ull * 1000ull;
+  if (isWake && !baldurVerifyOrRestoreSmmu(smmuRestored)) return false;
+  baldurPrepHostPhy();
+  if (!baldurSwitchHost(sw)) return false;
+  x = readCaps(gHal);
+  if (!x.sane) {
+    stage(-11, "the capability words are not an xHCI's");
+    return false;
+  }
+  if (gArgs.probe) {
+    Probe pr;
+    const bool ok = xhciProbe(pr);
+    note("baldur %s probe: %s", isWake ? "wake" : "boot", ok ? "PASS" : pr.running ? "FAIL" : "not reached");
+    if (pr.running) {
+      const StopResult st = xhciStop(gHal, pr.x);
+      note("xHCI stop before %s: halted and reset: USBSTS %08x: %s", gArgs.a2 ? "our subclass of Apple's driver" : "Apple's driver",
+           st.usbsts, st.ok ? "ok" : st.why);
+    }
+  }
+  baldurSetWfiHold(true);
+  if (!appleUp()) {
+    (void)appleDown(x);
+    return false;
+  }
+  return true;
+}
+
+void baldurAppleLoop(Xhci &x, SwitchResult &sw)
+{
+  AppleWatch w;
+  bool watchReady = false;
+  unsigned lastWakeDevs = ~0u;
+  IOLockLock(gBaldurPmLock);
+  const bool startedRunning = (gBaldurPm.state == HostPmState::running);
+  IOLockUnlock(gBaldurPmLock);
+  if (startedRunning) {
+    appleWatchBegin(x, w);
+    watchReady = true;
+    publishBaldurPm(gSelfService, "boot-up", w.last.devices, w.last.vidPid);
+  }
+  while (nowMs() < gHostDeadline) {
+    const uint32_t seen = gBaldurPmWake.now();
+    // If an earlier timed-out appleTerminate thread has since completed, finish releasing the old nub.
+    if (gNub && __atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) == 1u) {
+      IOLockLock(gBaldurPmLock);
+      const bool wasStuck = (gBaldurPm.state == HostPmState::stuck);
+      IOLockUnlock(gBaldurPmLock);
+      if (wasStuck) {
+        note("baldur pm: late nub termination finished; releasing old nub");
+        OSSafeReleaseNULL(gNub);
+        (void)nubQuiesce(true);
+        OSSafeReleaseNULL(gAppleXhci);
+        (void)xhciStop(gHal, x);
+        IOLockLock(gBaldurPmLock);
+        gBaldurPm.resolveStuck(true);
+        IOLockUnlock(gBaldurPmLock);
+      }
+    }
+    IOLockLock(gBaldurPmLock);
+    const HostPmStep step = gBaldurPm.nextStep();
+    IOLockUnlock(gBaldurPmLock);
+    if (step == HostPmStep::teardown) {
+      const uint64_t t0 = nowMs();
+      note("baldur pm: system will sleep -> tearing down xHCI host session cleanly");
+      const bool downOk = appleDown(x);
+      const uint64_t downMs = nowMs() - t0;
+      const bool nubGone = (gNub == nullptr);
+      IOLockLock(gBaldurPmLock);
+      void *ref = gBaldurPm.finishTeardown(downOk, downMs, nubGone);
+      const uint32_t sleepNo = gBaldurPm.sleeps;
+      IOLockUnlock(gBaldurPmLock);
+      watchReady = false;
+      publishBaldurPm(gSelfService, downOk ? "asleep" : "teardown-warn", 0, 0);
+      note("baldur pm: sleep #%u teardown %s in %llu ms (nub=%s); acknowledging sleep",
+           sleepNo, downOk ? "ok" : "WARN", (unsigned long long)downMs, nubGone ? "gone" : "held");
+      if (ref) acknowledgeSleepWakeNotification(ref);
+      continue;
+    }
+    if (step == HostPmStep::restore) {
+      const uint64_t t0 = nowMs();
+      note("baldur pm: system woke -> restoring SM8850 USB host (SMMU + PHY + DWC3 + %s)", controllerClass());
+      gBaldurEmptyTicks = 0;
+      bool smmuRestored = false;
+      const bool upOk = baldurStartHardware(sw, x, true, &smmuRestored);
+      const uint64_t upMs = nowMs() - t0;
+      IOLockLock(gBaldurPmLock);
+      void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored);
+      const uint32_t wakeNo = gBaldurPm.wakes, retriesLeft = gBaldurPm.retriesLeft;
+      IOLockUnlock(gBaldurPmLock);
+      if (ref) acknowledgeSleepWakeNotification(ref);
+      if (upOk) {
+        appleWatchBegin(x, w);
+        watchReady = true;
+        lastWakeDevs = w.last.devices;
+        publishBaldurPm(gSelfService, "restored", w.last.devices, w.last.vidPid);
+        note("baldur pm: wake #%u restored in %llu ms (%s attached, g30=%u, smmu=%s)",
+             wakeNo, (unsigned long long)upMs, controllerClass(), gBaldurUsbPort, smmuRestored ? "restored" : "intact");
+      } else {
+        watchReady = false;
+        publishBaldurPm(gSelfService, "restore-failed", 0, 0);
+        note("baldur pm: wake #%u restore FAILED after %llu ms (retries left %u)",
+             wakeNo, (unsigned long long)upMs, retriesLeft);
+      }
+      continue;
+    }
+    if (step == HostPmStep::retryWait) {
+      gBaldurPmWake.wait(seen, 2000);
+      IOLockLock(gBaldurPmLock);
+      const bool doRetry = gBaldurPm.beginRetry();
+      IOLockUnlock(gBaldurPmLock);
+      if (doRetry) {
+        const uint64_t t0 = nowMs();
+        note("baldur pm: retrying SM8850 USB host restore");
+        gBaldurEmptyTicks = 0;
+        bool smmuRestored = false;
+        const bool upOk = baldurStartHardware(sw, x, true, &smmuRestored);
+        const uint64_t upMs = nowMs() - t0;
+        IOLockLock(gBaldurPmLock);
+        void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored);
+        const uint32_t wakeNo = gBaldurPm.wakes;
+        IOLockUnlock(gBaldurPmLock);
+        if (ref) acknowledgeSleepWakeNotification(ref);
+        if (upOk) {
+          appleWatchBegin(x, w);
+          watchReady = true;
+          lastWakeDevs = w.last.devices;
+          publishBaldurPm(gSelfService, "retry-ok", w.last.devices, w.last.vidPid);
+          note("baldur pm: wake #%u retry restored in %llu ms", wakeNo, (unsigned long long)upMs);
+        } else {
+          publishBaldurPm(gSelfService, "retry-failed", 0, 0);
+        }
+      }
+      continue;
+    }
+    if (step == HostPmStep::park) {
+      gBaldurPmWake.wait(seen, 60000);
+      continue;
+    }
+    // HostPmStep::poll
+    gBaldurPmWake.wait(seen, gArgs.period);
+    if (baldurSleepWanted()) continue;
+    if (watchReady) {
+      appleTick(x, w);
+      if (w.last.devices != lastWakeDevs) {
+        lastWakeDevs = w.last.devices;
+        publishBaldurPm(gSelfService, "live", w.last.devices, w.last.vidPid);
+      }
+    }
+  }
+}
+
 // Levels 5 and 6 after the survey: one host session; *line gets its one-line summary (the sm8750-usbhost-host property).
 void hostSession(char *line, size_t size)
 {
   const uint32_t session = gArgs.back;
+  if (gArgs.baldur && gArgs.level == 6 && !session && gArgs.baldurPm && gBaldurPmLock) {
+    for (;;) {
+      const uint32_t seen = gBaldurPmWake.now();
+      IOLockLock(gBaldurPmLock);
+      const bool okStart = gBaldurPm.beginStart();
+      IOLockUnlock(gBaldurPmLock);
+      if (okStart) break;
+      publishBaldurPm(gSelfService, "waiting-wake", 0, 0);
+      gBaldurPmWake.wait(seen, 60000);
+    }
+    SwitchResult sw;
+    Xhci x;
+    const bool upOk = baldurStartHardware(sw, x, false, nullptr);
+    IOLockLock(gBaldurPmLock);
+    void *ref = gBaldurPm.finishStart(upOk);
+    const bool wantSleep = gBaldurPm.sleepWanted;
+    IOLockUnlock(gBaldurPmLock);
+    if (ref) acknowledgeSleepWakeNotification(ref);
+    if (!upOk && !wantSleep) {
+      publishBaldurPm(gSelfService, "boot-failed", 0, 0);
+      snprintf(line, size, "baldur boot start FAILED (%s)", sw.ok ? "xHCI/Apple attach failed" : sw.why);
+      return;
+    }
+    baldurAppleLoop(x, sw);
+    uint32_t vidPid = 0;
+    const unsigned devices = usbDevices(&vidPid);
+    snprintf(line, size, "baldur host ended | %s %s | USB devices %u (last %04x:%04x)",
+             controllerClass(), gAppleXhci ? "attached" : "not attached", devices, vidPid >> 16, vidPid & 0xffff);
+    return;
+  }
   if (gArgs.baldur && !session) {
     gHostDeadline = nowMs() + 365ull * 86400ull * 1000ull;
     baldurPrepHostPhy();
@@ -1975,28 +2301,10 @@ void hostSession(char *line, size_t size)
     gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
   }
   SwitchResult sw;
-  if (!hostSwitchLogged(sw)) {
-    // On SM8850 if UTMI-as-PIPE prevented DCTL.CSFTRST (e.g. QMP PIPE was active), retry once with QMP PIPE.
-    if (gArgs.baldur && gArgs.utmi && !sw.csftrst) {
-      using namespace sm8750hw;
-      const uint64_t cfg = kQscratch + kQsGeneralCfg;
-      store(cfg, load(cfg) | kQsPipeUtmiClkDis);
-      IODelay(100);
-      store(cfg, load(cfg) & ~(kQsPipeUtmiClkSel | kQsPipe3PhystatusSw));
-      IODelay(100);
-      store(cfg, load(cfg) & ~kQsPipeUtmiClkDis);
-      IODelay(1000);
-      gArgs.utmi = 0;
-      if (!hostSwitchLogged(sw)) {
-        snprintf(line, size, "switch FAILED (%s)", sw.why);
-        if (gArgs.back && sw.stores) hostEnd(nullptr, sw, true);
-        return;
-      }
-    } else {
-      snprintf(line, size, "switch FAILED (%s)", sw.why);
-      if (gArgs.back && sw.stores) hostEnd(nullptr, sw, true);
-      return;
-    }
+  if (!baldurSwitchHost(sw)) {
+    snprintf(line, size, "switch FAILED (%s)", sw.why);
+    if (gArgs.back && sw.stores) hostEnd(nullptr, sw, true);
+    return;
   }
   if (gArgs.level == 5) {
     Probe pr;
@@ -2567,8 +2875,11 @@ void portManager(IOService *self)
 // ------------------------------------------------------------------------------------------------------------ the service
 class Sm8750UsbHost : public IOService {
   OSDeclareDefaultStructors(Sm8750UsbHost)
+  IONotifier *fSleepNotifier = nullptr;
   void run();
   static void thread(void *self, wait_result_t);
+  static IOReturn sleepWakeEntry(void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument,
+                                 vm_size_t argSize);
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
@@ -2578,6 +2889,34 @@ class Sm8750UsbHost : public IOService {
 };
 
 OSDefineMetaClassAndStructors(Sm8750UsbHost, IOService)
+
+IOReturn Sm8750UsbHost::sleepWakeEntry(void *, void *, UInt32 messageType, IOService *, void *messageArgument, vm_size_t)
+{
+  if (!gBaldurPmLock) return kIOReturnSuccess;
+  auto *pmNote = static_cast<IOPowerStateChangeNotification *>(messageArgument);
+  HostPmCallbackAction act;
+  switch (messageType) {
+    case kIOMessageSystemWillSleep: {
+      IOLockLock(gBaldurPmLock);
+      act = gBaldurPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr);
+      IOLockUnlock(gBaldurPmLock);
+      if (act.needAck && pmNote) pmNote->returnValue = BaldurHostSleep::kSleepAckUs;
+      break;
+    }
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn: {
+      IOLockLock(gBaldurPmLock);
+      act = gBaldurPm.onWake();
+      IOLockUnlock(gBaldurPmLock);
+      break;
+    }
+    default:
+      return kIOReturnSuccess;
+  }
+  if (act.staleRef) acknowledgeSleepWakeNotification(act.staleRef);
+  if (act.kickWorker) gBaldurPmWake.kick();
+  return kIOReturnSuccess;
+}
 
 // The platform's halt/restart and panic actions (IOPlatformActions.cpp; the property's number is the priority): an orderly halt or
 // restart, or a panic, during a loan is marked in the trace before the reset, so the next boot tells them from a reset of its own.
@@ -2671,6 +3010,21 @@ bool Sm8750UsbHost::start(IOService *provider)
     setProperty(kHaltRestartAction, 1000, 32);
     registerService();   // installs the two actions; the status item finds the published trace by matching
   } else if (gArgs.baldur && gArgs.level >= 5) {
+    if (gArgs.level == 6 && !gArgs.back && gArgs.baldurPm) {
+      gBaldurPmLock = IOLockAlloc();
+      if (gBaldurPmLock) {
+        fSleepNotifier = registerSleepWakeInterest(&Sm8750UsbHost::sleepWakeEntry, this);
+        if (!fSleepNotifier) {
+          IOLockFree(gBaldurPmLock);
+          gBaldurPmLock = nullptr;
+        }
+      }
+      note("baldur pm: sleep/wake recovery %s (baldur-usbhost-pm=%u)",
+           fSleepNotifier ? "armed (teardown on WillSleep, restore on HasPoweredOn)" : "unavailable", gArgs.baldurPm);
+      publishBaldurPm(this, fSleepNotifier ? "armed" : "unavailable", 0, 0);
+    } else if (gArgs.level == 6 && !gArgs.back) {
+      setProperty("sm8750-usbhost-pm", "disabled (baldur-usbhost-pm=0)");
+    }
     registerService();
   }
   thread_t t = nullptr;

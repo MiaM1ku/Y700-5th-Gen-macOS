@@ -156,6 +156,9 @@ public:
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
 static volatile SInt32 agx_opens, agx_reads;
+static volatile SInt32 agx_open_refused, agx_method_refused, agx_gl_reads;
+static volatile uint32_t agx_glbundle_on, agx_last_refused_type, agx_last_refused_method, agx_last_refused_err;
+static char agx_last_refused_proc[20];
 static bool agx_set(OSDictionary * dictionary, const char * key, const char * value);
 
 bool
@@ -164,6 +167,7 @@ AGXAccelerator::start(IOService * provider)
 	OSString * plugin, * pluginClass;
 	const OSMetaClass * base = getMetaClass()->getSuperClass();
 	const OSSymbol * kext = base != NULL ? base->getKmodName() : NULL;
+	uint32_t glbundle = 0;
 
 	/* (the kernel's __TEXT has ~4 KB to spare in the collection's hole: these lines are kept short) */
 	if (!IOAccelerator::start(provider)) {
@@ -171,13 +175,27 @@ AGXAccelerator::start(IOService * provider)
 	}
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	setProperty("model", "Qualcomm Adreno 840");
+	(void)PE_parse_boot_argn("agx-glbundle", &glbundle, sizeof(glbundle));
+	if (glbundle != 0) {
+		/* agx-glbundle=1 routes through BaldurMetalGL (OpenGL-over-Metal shim over NativeAdrenoMetal);
+		 * agx-glbundle=2 exposes AppleMetalOpenGLRenderer directly on raw NativeAdrenoMetal (debug). */
+		if (glbundle == 1u) {
+			setProperty("MetalPluginName", "BaldurMetalGL");
+			setProperty("MetalPluginClassName", "BaldurMetalGLDevice");
+		}
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+		setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+		__atomic_store_n(&agx_glbundle_on, glbundle, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&agx_glbundle_on, 0u, __ATOMIC_RELEASE);
+	}
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
-	IOLog("agx: started on %s: plugin %s / %s, render server %s, super %s (%s, %u B)\n", provider->getName(),
+	IOLog("agx: started on %s: plugin %s / %s, glbundle=%u, render server %s, super %s (%s, %u B)\n", provider->getName(),
 	    plugin != NULL ? plugin->getCStringNoCopy() : "?", pluginClass != NULL ? pluginClass->getCStringNoCopy() : "?",
-	    kRenderServer, base != NULL ? base->getClassName() : "?", kext != NULL ? kext->getCStringNoCopy() : "?",
-	    base != NULL ? base->getClassSize() : 0);
+	    glbundle, kRenderServer, base != NULL ? base->getClassName() : "?",
+	    kext != NULL ? kext->getCStringNoCopy() : "?", base != NULL ? base->getClassSize() : 0);
 	return true;
 }
 
@@ -2198,19 +2216,27 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 		IOReturn r;
 
 		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
-			return manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
-		}
-		/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
-		if (method < 1 || method > kAGXMethods) {
-			return kIOReturnUnsupported;
-		}
-		if (inSize != agx_in[method] || *outSize != agx_out[method] || (agx_in[method] != 0 && in == NULL) ||
+			r = manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
+		} else if (method < 1 || method > kAGXMethods) {
+			/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
+			r = kIOReturnUnsupported;
+		} else if (inSize != agx_in[method] || *outSize != agx_out[method] || (agx_in[method] != 0 && in == NULL) ||
 		    (agx_out[method] != 0 && out == NULL)) {
-			return kIOReturnBadArgument;
+			r = kIOReturnBadArgument;
+		} else {
+			r = live(method, in, out);
+			if (r == kIOReturnSuccess) {
+				*outSize = agx_out[method];
+			}
 		}
-		r = live(method, in, out);
-		if (r == kIOReturnSuccess) {
-			*outSize = agx_out[method];
+		if (r != kIOReturnSuccess && r != kIOReturnTimeout && r != kIOReturnNotReady && task_ != kernel_task) {
+			SInt32 n = OSIncrementAtomic(&agx_method_refused);
+			__atomic_store_n(&agx_last_refused_method, method, __ATOMIC_RELEASE);
+			__atomic_store_n(&agx_last_refused_err, static_cast<uint32_t>(r), __ATOMIC_RELEASE);
+			if (n < 32) {
+				IOLog("agx: %s: live method %u failed (%#x, in=%u out=%u)\n",
+				    name_, method, static_cast<unsigned>(r), inSize, *outSize);
+			}
 		}
 		return r;
 	}
@@ -3795,8 +3821,20 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 			OSSafeReleaseNULL(uc);
 		}
 	}
-	if (OSIncrementAtomic(&agx_opens) < 24) {
+	const SInt32 openIdx = OSIncrementAtomic(&agx_opens);
+	const bool logRefused = (made == NULL && owningTask != kernel_task);
+	SInt32 refIdx = 0;
+	if (logRefused) {
+		refIdx = OSIncrementAtomic(&agx_open_refused);
+		__atomic_store_n(&agx_last_refused_type, static_cast<uint32_t>(type), __ATOMIC_RELEASE);
 		proc_selfname(name, sizeof(name));
+		memcpy(agx_last_refused_proc, name, sizeof(agx_last_refused_proc));
+		agx_last_refused_proc[sizeof(agx_last_refused_proc) - 1] = '\0';
+	}
+	if (openIdx < 24 || (logRefused && refIdx < 64)) {
+		if (name[0] == '\0') {
+			proc_selfname(name, sizeof(name));
+		}
 		IOLog("agx: %s opens type %#x: %s%s\n", name, (unsigned)type, made == NULL ? (!listed ? "refused (not on iceagx_clients)" : r == kIOReturnBusy ? "refused (no GPU space)" :
 		    "refused") : uc->isLive() ? "ABI v2 client" : "ABI v2 client (skeleton)",
 		    agx_is_render_server(name, sizeof(name)) ? " [render server]" : "");
@@ -3822,6 +3860,14 @@ agx_note_read(const char * key)
 	int route;
 
 	if (key == NULL) {
+		return NULL;
+	}
+	if (strcmp(key, "IOGLBundleName") == 0 || strcmp(key, "IOGLESBundleName") == 0) {
+		if (OSIncrementAtomic(&agx_gl_reads) < 24) {
+			proc_selfname(name, sizeof(name));
+			IOLog("agx: %s reads %s (glbundle=%u)\n", name, key,
+			    __atomic_load_n(&agx_glbundle_on, __ATOMIC_ACQUIRE));
+		}
 		return NULL;
 	}
 	plugin = strcmp(key, "MetalPluginName") == 0;
@@ -3920,6 +3966,15 @@ agx_attach_baldur_diag(OSDictionary * table)
 	agx_set_u32(table, "BaldurGpuLlcc", diag.llccOn);
 	agx_set_u32(table, "BaldurGpuGxOn", diag.gxOn);
 	agx_set_u32(table, "BaldurGpuOpens", static_cast<uint32_t>(agx_opens));
+	agx_set_u32(table, "BaldurGpuGlBundle", __atomic_load_n(&agx_glbundle_on, __ATOMIC_ACQUIRE));
+	agx_set_u32(table, "BaldurGpuOpenRefused", static_cast<uint32_t>(agx_open_refused));
+	agx_set_u32(table, "BaldurGpuLastRefusedType", __atomic_load_n(&agx_last_refused_type, __ATOMIC_ACQUIRE));
+	if (agx_last_refused_proc[0] != '\0') {
+		agx_set(table, "BaldurGpuLastRefusedProc", agx_last_refused_proc);
+	}
+	agx_set_u32(table, "BaldurGpuMethodRefused", static_cast<uint32_t>(agx_method_refused));
+	agx_set_u32(table, "BaldurGpuLastRefusedMethod", __atomic_load_n(&agx_last_refused_method, __ATOMIC_ACQUIRE));
+	agx_set_u32(table, "BaldurGpuLastRefusedErr", __atomic_load_n(&agx_last_refused_err, __ATOMIC_ACQUIRE));
 }
 
 /* the whole table (IORegistryEntryCreateCFProperties): publish live SM8850 telemetry and route agx-nmv2 processes */
