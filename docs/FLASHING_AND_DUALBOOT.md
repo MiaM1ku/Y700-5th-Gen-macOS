@@ -54,14 +54,18 @@ adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nv
 
 > **说明**：仓库中的 `tools/partition-baldur.py` 仅作为高级用户在 Recovery / Linux 环境下的自动规划参考脚本，普通用户直接使用 **紫罗兰工具箱** 或 **LTBox** 图形化分区即可。
 
-### 步骤 3：备份 `boot_a`、写入 `boot_b`（UEFI）与 `macos` 系统盘
+### 步骤 3：按本机内存版本下载镜像，备份 `boot_a`，写入 `boot_b`（UEFI）与 `macos` 系统盘
 
-> **注意**：严禁覆盖 `boot_a`。写入 `boot_b` 前，先核对 Release 包中的 `SHA256SUMS.txt` 并备份本机当前 `boot_a`。
+> **重要（12GB / 16GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包并核对 `SHA256SUMS.txt`：
+> - **12GB RAM（12+256）**：`boot-baldur-uefi-v4-12gb.zip`（解压得 `boot-baldur-uefi-v4-12gb.img`）+ `baldur-macos-esp-12gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
+> - **16GB RAM（16+512）**：`boot-baldur-uefi-v4-16gb.zip`（解压得 `boot-baldur-uefi-v4-16gb.img`）+ `baldur-macos-esp-16gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
+>
+> 严禁覆盖 `boot_a`，写入 `boot_b` 前必须先备份本机当前 `boot_a`。
 
-1. 在 Windows PowerShell 中校验下载文件的 SHA-256（CMD 可改用 `certutil -hashfile <文件名> SHA256`）：
+1. 解压对应内存版本的 UEFI 压缩包，在 Windows PowerShell 中校验 SHA-256（CMD 可改用 `certutil -hashfile <文件名> SHA256`；12GB 机型请将下方 `16gb` 替换为 `12gb`）：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 boot-baldur-uefi-v4.img, baldur-macos-disk.img.gz, baldur-macos-esp.img.gz, baldur-set-tries1
+Get-FileHash -Algorithm SHA256 boot-baldur-uefi-v4-16gb.img, baldur-macos-disk.img.gz, baldur-macos-esp-16gb.img.gz, baldur-set-tries1
 ```
 
 2. 在 Android Root 下将本机现役 `boot_a` 备份到电脑保存：
@@ -72,11 +76,12 @@ adb pull /data/local/tmp/boot_a_backup.img boot_a_backup.img
 adb shell "su -c 'rm -f /data/local/tmp/boot_a_backup.img'"
 ```
 
-3. 将匹配本机底包的 SM8850 UEFI 镜像（`boot-baldur-uefi-v4.img`）写入 **`boot_b`**：
+3. 将对应内存版本的 SM8850 UEFI 镜像写入 **`boot_b`**（16GB 用 `boot-baldur-uefi-v4-16gb.img`，12GB 用 `boot-baldur-uefi-v4-12gb.img`）：
 
 ```bat
-adb push boot-baldur-uefi-v4.img /data/local/tmp/
-adb shell "su -c 'dd if=/data/local/tmp/boot-baldur-uefi-v4.img of=/dev/block/by-name/boot_b bs=4M && sync && rm -f /data/local/tmp/boot-baldur-uefi-v4.img'"
+:: 16GB 机型示例（12GB 机型请将文件名替换为 boot-baldur-uefi-v4-12gb.img）
+adb push boot-baldur-uefi-v4-16gb.img /data/local/tmp/boot-baldur-uefi.img
+adb shell "su -c 'dd if=/data/local/tmp/boot-baldur-uefi.img of=/dev/block/by-name/boot_b bs=4M && sync && rm -f /data/local/tmp/boot-baldur-uefi.img'"
 ```
 
 4. 清零初始化 `macos_nvram`（首次装机建议执行一次）：
@@ -105,10 +110,11 @@ adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1'"
 
 ## 二、日常更新 `macos_esp` 与一键切入 macOS
 
-从 Release 下载（或本地编译生成）最新版 `baldur-macos-esp.img.gz`，先校验 SHA-256，确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），然后在 Windows CMD 中执行：
+前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），先校验 SHA-256，确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），然后在 Windows CMD 中执行：
 
 ```bat
-adb push baldur-macos-esp.img.gz /data/local/tmp/ && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+:: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
+adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
 ```
 
 命令说明：

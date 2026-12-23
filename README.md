@@ -24,7 +24,7 @@
 | 子系统 / 功能 | 硬件芯片 / 总线 | 当前状态 | 实机表现与说明 |
 | --- | --- | :---: | --- |
 | **CPU / SMP 多核与调频温控** | Qualcomm SM8850 (8 核 Oryon) | ✅ 可用 | 8 核全频运行（6×Perf 最高 3.63 GHz + 2×Prime 最高 4.61 GHz，PDP SCMI 动态调频 + 55 路 TSENS 温控）；**7-Zip (`7zz b`) 全频实测单核 7,492 MIPS（@ 4.39 GHz）/ 多核 42,452 MIPS（@ 3.68 GHz）**（Apple M2–M3 级别） |
-| **内存 (RAM)** | 16 GiB LPDDR5X | ✅ 可用 | 实机已验证 **12.5 GB 可用**（XNU 窗口 `12.75 GiB` = `0x330000000`，位于高地址干净 13 GiB DDR 区域 `0x8C0000000..0xC00000000`；低 3 GiB 为高通 TZ/ADSP/Modem/帧缓冲保留区，需同步更新 `boot_b`） |
+| **内存 (RAM)** | 12 GiB / 16 GiB LPDDR5X | ✅ 可用 | 16GB 版实机已验证 **12.5 GB 可用**（XNU 窗口 `12.75 GiB` = `0x330000000`，位于高地址干净 13 GiB DDR 区域 `0x8C0000000..0xC00000000`）；另提供 **12GB 专用 UEFI + ESP 适配包**（XNU 窗口 `8.75 GiB` = `0x230000000`）；低 3 GiB 为高通 TZ/ADSP/Modem/帧缓冲保留区，**12GB / 16GB 机型必须严格按内存版本对应刷写 `boot_b` 与 `macos_esp`** |
 | **内置存储 (UFS 4.1)** | Qualcomm UFSHC (`0x1d84000`, SMMU SID `0x60`) | ✅ 可用 | 原生 `NativeUfs` 读写 LUN0 `macos` APFS 持久化系统盘与 `macos_nvram` 诊断分区 |
 | **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **60 / 90 / 120 / 165Hz 原生刷新率切换**（默认 165Hz）工作正常，支持 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
 | **硬件背光控制** | Awinic AW99706A (`I2C12 / GPIO 208-209 @ 0x76`) | ✅ 可用 | `BaldurBacklight` 实机已验证接入 macOS 控制中心亮度滑块，息屏物理关断背光（`CFGD=0x00`） |
@@ -48,7 +48,16 @@
 
 ---
 
-## 快速上手：刷机与日常更新
+## 快速上手：获取刷机包与双系统安装
+
+> **下载刷机包（必看）**：本仓库不包含任何苹果 macOS 系统镜像或闭源固件。请前往 **[QQ 交流群【Y700 5代 MacOS】](#交流群)** 群文件下载完整刷机包，下载后**务必按本机内存版本严格对应刷入，严禁 12GB / 16GB 混刷**：
+>
+> | 机型内存版本 | `boot_b`（SM8850 UEFI，解压后刷入） | `macos_esp`（1 GiB 启动引导盘） | `macos`（系统主盘，通用） |
+> | --- | --- | --- | --- |
+> | **12GB RAM（12+256）** | `boot-baldur-uefi-v4-12gb.zip`（内含 `boot-baldur-uefi-v4-12gb.img`） | `baldur-macos-esp-12gb.img.gz` | `baldur-macos-disk.img.gz` |
+> | **16GB RAM（16+512）** | `boot-baldur-uefi-v4-16gb.zip`（内含 `boot-baldur-uefi-v4-16gb.img`） | `baldur-macos-esp-16gb.img.gz` | `baldur-macos-disk.img.gz` |
+>
+> **注意**：12GB 机型切勿刷入 16GB 版 `boot_b` 或 ESP（16GB UEFI 会访问超出 12GB 物理内存的地址导致无法开机）；16GB 机型请同步刷入最新 16GB 版 `boot_b` 与 16GB 版 ESP，刷前核对 `SHA256SUMS.txt`。
 
 > **安全红线**：本机型在锁 BL 状态下使用 [LTBox](https://github.com/miner7222/LTBox) 管理的 `efisp` 引导。**严禁修改 `recovery`、`dtbo`、`vbmeta`、`vendor_boot`、`super`**，也不要手动刷写非本机型的 `efisp`。详见 [docs/EFISP-LOCKED-BL.md](docs/EFISP-LOCKED-BL.md) 与 [docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)。
 
@@ -56,17 +65,19 @@
 
 详见完整步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)；仅使用 Windows 电脑的用户可直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](docs/AI_WINDOWS_INSTALL_PROMPT.md) 中的提示词交给 AI 助手按安全门控分步执行。核心步骤：
 
-1. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
-2. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA。
-3. **图形化划分 UFS LUN0 分区**：使用 **紫罗兰工具箱** 或 **LTBox** 缩小 `userdata`（不要手动计算 LBA，不动 `userdata` 之前的任何原厂分区），依次新建 `macos_esp`（1 GiB，FAT32）、`macos_nvram`（8 MiB，兼容 4–8 MiB）、`macos`（≥ 64 GiB APFS，建议 128 GiB）。
-4. **写入 `boot_b`（SM8850 UEFI）与 `macos` 系统盘**，再刷入最新版 `baldur-macos-esp.img.gz`。
+1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz` 与 `baldur-set-tries1`。
+2. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
+3. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA。
+4. **图形化划分 UFS LUN0 分区**：使用 **紫罗兰工具箱** 或 **LTBox** 缩小 `userdata`（不要手动计算 LBA，不动 `userdata` 之前的任何原厂分区），依次新建 `macos_esp`（1 GiB，FAT32）、`macos_nvram`（8 MiB，兼容 4–8 MiB）、`macos`（≥ 64 GiB APFS，建议 128 GiB）。
+5. **按本机内存版本写入镜像**：将对应版本的 UEFI（12GB 用 `boot-baldur-uefi-v4-12gb.img`，16GB 用 `boot-baldur-uefi-v4-16gb.img`）写入 `boot_b`，将 `baldur-macos-disk.img.gz` 写入 `macos`，再刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
 
 ### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）
 
-在已 Root 的 Android 系统中连接 USB（无需进 9008，无需解锁 BL）：
+在已 Root 的 Android 系统中连接 USB（无需进 9008，无需解锁 BL；**16GB 机型用 `baldur-macos-esp-16gb.img.gz`，12GB 机型请替换为 `baldur-macos-esp-12gb.img.gz`**）：
 
 ```bat
-adb push baldur-macos-esp.img.gz /data/local/tmp/ && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+:: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
+adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
 ```
 
 - 设备会自动重启进入 **槽位 B → UniXNU → macOS 27.3**；
@@ -122,7 +133,7 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 
 ## 交流群
 
-欢迎加入 QQ 交流群反馈问题、交流刷机与驱动开发进度：
+欢迎加入 QQ 交流群下载最新预编译刷机包（**请按本机内存对应刷入：12GB 机型刷 12GB 版，16GB 机型刷 16GB 版**），并反馈问题、交流刷机与驱动开发进度：
 
 - **QQ 群【Y700 5代 MacOS】**：[点击链接加入群聊](https://qun.qq.com/universal-share/share?ac=1&authKey=KLJ%2BRPDWsynvcsmwb%2Focnj%2Ff7jcvLZRdJqVMnLwQdbTz%2FbF2cp4UDgC0xhL3jG27&busi_data=eyJncm91cENvZGUiOiIxMTI3MzcyMTIxIiwidG9rZW4iOiJnRUNObGxsdExKcFRaQ2UwQXhuS1hWQ2JJNnRSd3NzRHB5ajFaZ2x5MWc5T3JkY1FiNXhTOXN3SHdLcjVjdmdSIiwidWluIjoiMjk5MDQxNzA4MSJ9&data=JL_3AqoEYx0IWht3Rkl_dP07Sc4NEUabQbdiUzmL04TcvEDT7nqxtZErb-F9kgcAB8FPnAtoTSiJH0FOM2ZOuA&svctype=4&tempid=h5_group_info)
 
