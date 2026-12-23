@@ -40,7 +40,7 @@ jobs:
           dtc -q -I dts -O dtb -o /tmp/baldur-adt.dtb boards/baldur/baldur-adt.dts
           ls -lh /tmp/baldur-adt.dtb
 
-      - name: Syntax-check Python build & pack scripts
+      - name: Syntax-check Python & Android partition scripts
         run: |
           python3 -m py_compile \
             tools/pack-baldur-esp.py \
@@ -48,6 +48,60 @@ jobs:
             tools/check-board-contract.py \
             tools/baldur-memory-from-txt.py \
             tools/partition-baldur.py
+          sh -n tools/baldur-partition.sh
+          python3 - <<'PY'
+          import pathlib, subprocess, tempfile
+          fixtures = {
+              "coloros_512": """Logical sector size: 4096 bytes
+          First usable sector is 6, last usable sector is 123871226
+          Number  Start (sector)    End (sector)  Size       Code  Name
+             1 6 261 1024.0 KiB FFFF oemowninfo
+             2 262 263 8.0 KiB A02C ssd
+             3 264 8455 32.0 MiB A026 persist
+             4 8456 8711 1024.0 KiB A01F misc
+             5 8712 8839 512.0 KiB A02D keystore
+             6 8840 8967 512.0 KiB FFFF frp
+             7 8968 5251847 20.0 GiB FFFF super
+             8 5251848 5251863 64.0 KiB FFFF vbmeta_system_a
+             9 5251864 5251879 64.0 KiB FFFF vbmeta_system_b
+            10 5251880 5268263 64.0 MiB FFFF metadata
+            11 5268264 5399335 512.0 MiB A01C rawdump
+            12 5399336 5530407 512.0 MiB FFFF dataext_a
+            13 5530408 5661479 512.0 MiB FFFF dataext_b
+            14 5661480 123871226 450.9 GiB A03A userdata
+          """,
+              "zui_256": """Logical sector size: 4096 bytes
+          First usable sector is 6, last usable sector is 61935610
+          Number  Start (sector)    End (sector)  Size       Code  Name
+             1 6 261 1024.0 KiB FFFF oemowninfo
+             2 262 263 8.0 KiB A02C ssd
+             3 264 8455 32.0 MiB A026 persist
+             4 8456 8711 1024.0 KiB A01F misc
+             5 8712 8839 512.0 KiB A02D keystore
+             6 8840 8967 512.0 KiB FFFF frp
+             7 8968 5251847 20.0 GiB FFFF super
+             8 5251848 5251863 64.0 KiB FFFF vbmeta_system_a
+             9 5251864 5251879 64.0 KiB FFFF vbmeta_system_b
+            10 5251880 5268263 64.0 MiB FFFF metadata
+            11 5268264 5399335 512.0 MiB A01C rawdump
+            12 5399336 5530407 512.0 MiB FFFF dataext_a
+            13 5530408 5661479 512.0 MiB FFFF dataext_b
+            14 5661480 5791527 508.0 MiB FFFF lenovocust
+            15 5791528 5921575 508.0 MiB FFFF lenovoraw
+            16 5921576 61935610 213.7 GiB A03A userdata
+          """,
+          }
+          with tempfile.TemporaryDirectory() as td:
+              for name, txt in fixtures.items():
+                  f = pathlib.Path(td) / f"{name}.txt"
+                  f.write_text(txt, encoding="utf-8")
+                  r_sh = subprocess.run(["sh", "tools/baldur-partition.sh", "--input", str(f)], capture_output=True, text=True, check=True)
+                  r_py = subprocess.run(["python3", "tools/partition-baldur.py", "--sgdisk-file", str(f)], capture_output=True, text=True, check=True)
+                  sh_cmd = [l.strip() for l in r_sh.stdout.splitlines() if "--delete=" in l][0]
+                  py_cmd = [l.strip() for l in r_py.stdout.splitlines() if "--delete=" in l][0]
+                  assert sh_cmd == py_cmd, f"{name} mismatch:\n{sh_cmd}\n{py_cmd}"
+                  print(f"PASS partition parity ({name})")
+          PY
 
       - name: Build host & Android companion utilities
         run: |

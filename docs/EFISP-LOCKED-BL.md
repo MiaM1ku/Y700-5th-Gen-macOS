@@ -47,5 +47,5 @@ XBL → ABL（BL 锁定 / Verified Boot green）
    - `efisp` 仅有 3 MiB，替换 `gbl_root_baldur` 会失去内存补丁与原厂 Android Root 兼容性，并引入 RKP / 密钥风险。正确做法是 **`efisp` 留给 LTBox 管理的 `gbl_root_baldur`，SM8850 UEFI（96 MiB）写入 `boot_b`**。
 5. **第一时间做好 9008 全量备份并禁用系统 OTA**：
    - 操作前务必使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 在 9008 模式下备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1`、`modemst2`、`uefivarstore`、`fsg`、`boot_a`）。
-   - 9008 划分 macOS 分区时同样使用 **紫罗兰工具箱** 或 **LTBox** 图形化调整 `userdata`，切勿手动计算 LBA。
+   - 划分 macOS 分区时请在已 Root 的 Android 下使用本仓库的 `tools/baldur-partition.sh`（底层自动调用 Android 自带 `/system/bin/sgdisk`，切勿手动计算 LBA，也不要改动 `userdata` 之前的任何保护分区）。
    - 获取 Root 后立即禁用系统 OTA 更新，防止官方更新封堵 `efisp` 或覆盖 `init_boot_a` / `boot_b`。

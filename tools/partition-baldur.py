@@ -7,13 +7,15 @@ Reads `sgdisk --print /dev/block/sda` (from a live device or captured text) and 
   - userdata     (all remaining space for Android — ~321 GiB on 512 GB with 128 GiB macOS)
   - macos_esp    (1 GiB, FAT32 EFI System Partition, GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
   - macos_nvram  (8 MiB, fixed project GUID)
-  - macos        (default 128 GiB, Apple APFS, GUID 7C3457EF-0000-11AA-AA11-00306543ECAC)
+  - macos        (default 129 GiB, Apple APFS + 4 MiB SHNGDATA header, GUID 7C3457EF-0000-11AA-AA11-00306543ECAC)
 
 Works identically on:
   - Stock Lenovo ZUI (15 protected partitions before userdata, incl. lenovocust/lenovoraw)
   - ColorOS 17 port  (13 protected partitions before userdata)
   - Both 256 GB and 512 GB UFS SKUs
-  - Skyward Recovery (adb shell) or rooted Android
+  - Rooted Android (`adb shell su`, using built-in `/system/bin/sgdisk`)
+
+For zero-touch on-device execution directly on rooted Android, see `tools/baldur-partition.sh`.
 """
 
 from __future__ import annotations
@@ -103,10 +105,11 @@ def render_commands(plan: dict, device: str = "/dev/block/sda") -> list[str]:
     m = plan["macos"]
     return [
         f"# 1. Backup current LUN0 GPT before making any change",
-        f"sgdisk --backup=/tmp/sda-gpt-backup.bin {device}",
+        f"sgdisk --backup=/data/local/tmp/sda-gpt-backup.bin {device}",
         f"# 2. Resize userdata ({u['gib']:.2f} GiB) and create macos_esp / macos_nvram / macos",
         (
             f"sgdisk"
+            f" --set-alignment=1"
             f" --delete={u['num']}"
             f" --new={u['num']}:{u['start']}:{u['end']} --change-name={u['num']}:userdata --typecode={u['num']}:{GUID_USERDATA}"
             f" --new={e['num']}:{e['start']}:{e['end']} --change-name={e['num']}:macos_esp --typecode={e['num']}:{GUID_ESP}"
@@ -114,17 +117,15 @@ def render_commands(plan: dict, device: str = "/dev/block/sda") -> list[str]:
             f" --new={m['num']}:{m['start']}:{m['end']} --change-name={m['num']}:macos --typecode={m['num']}:{GUID_APFS}"
             f" {device}"
         ),
-        f"# 3. Format macos_esp (FAT32, 4096-byte sectors) and zero macos_nvram",
-        f"mkfs.vfat -F 32 -S 4096 -n MACOS_ESP {device}{e['num']}",
-        f"dd if=/dev/zero of={device}{n['num']} bs=1M count={n['mib']} conv=fsync",
-        f"# 4. Format Android userdata in Skyward Recovery / Stock Recovery (one-time factory reset)",
+        f"# 3. Pull /data/local/tmp/sda-gpt-backup.bin to PC, then reboot to Recovery and Format Data once",
+        f"#    After booting back into Android, /dev/block/by-name/macos_{{esp,nvram}} and macos will appear.",
     ]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Plan universal Android + macOS dual-boot GPT for TB-323FU")
     ap.add_argument("--sgdisk-file", type=Path, required=True, help="Captured output of `sgdisk --print /dev/block/sda`")
-    ap.add_argument("--macos-gib", type=int, default=128, help="macOS APFS partition size in GiB (default: 128)")
+    ap.add_argument("--macos-gib", type=int, default=129, help="macOS APFS partition size in GiB (default: 129; >= 129 for 128 GiB prebuilt disk + SHNGDATA)")
     ap.add_argument("--esp-mib", type=int, default=1024, help="macos_esp size in MiB (default: 1024)")
     ap.add_argument("--nvram-mib", type=int, default=8, help="macos_nvram size in MiB (default: 8)")
     args = ap.parse_args()
@@ -137,7 +138,7 @@ def main() -> None:
     print(f"  #{plan['macos_esp']['num']:2d} macos_esp    : {plan['macos_esp']['start']}..{plan['macos_esp']['end']} ({plan['macos_esp']['mib']} MiB -> FAT32)")
     print(f"  #{plan['macos_nvram']['num']:2d} macos_nvram  : {plan['macos_nvram']['start']}..{plan['macos_nvram']['end']} ({plan['macos_nvram']['mib']} MiB)")
     print(f"  #{plan['macos']['num']:2d} macos        : {plan['macos']['start']}..{plan['macos']['end']} ({plan['macos']['gib']} GiB -> Apple APFS)")
-    print("\nCommands to run in Skyward Recovery (adb shell):")
+    print("\nCommands to run on rooted Android (adb shell su):")
     for cmd in render_commands(plan):
         print(" ", cmd)
 

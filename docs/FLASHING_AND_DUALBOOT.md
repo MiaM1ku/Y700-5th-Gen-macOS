@@ -30,29 +30,61 @@
 3. 开机连接 USB，在电脑端执行 `adb shell "su -c id"`，确认输出包含 `uid=0(root)`。
 4. 在 Android 系统中立即禁用官方 OTA 更新服务。
 
-### 步骤 2：使用图形化 9008 工具箱划分 macOS 分区
+### 步骤 2：在已 Root 的 Android 中自动划分 macOS 分区（`baldur-partition.sh`）
 
-> **注意**：不要手动计算或填写 LBA / 扇区偏移，也不要改动 `userdata` 之前的任何原厂分区。原厂 ZUI 底包在 `userdata` 之前包含 15 个保护分区，ColorOS 17 底包包含 13 个保护分区，不同底包的 `sda` 编号不同，因此在工具箱与命令中一律按**分区名称**识别。
+> **说明**：紫罗兰工具箱与 LTBox 仅用于步骤 1 的 9008 全量备份与写入 `efisp`，**不具备直接修改/拆分 GPT 分区表的功能**。分区请直接在已 Root 的 Android 系统中运行本仓库提供的 [tools/baldur-partition.sh](../tools/baldur-partition.sh) 完成：
+> - 底层调用 Android 系统自带的 `/system/bin/sgdisk`（长参数模式），**全程无需进 9008、无需手动计算 LBA、无需手填 GPT Type GUID**；
+> - 自动识别本机是 **原厂 ZUI（`userdata` 前 15 个保护分区）** 还是 **ColorOS 17（13 个保护分区）**，以及 **256 GB / 512 GB** 容量，严格保持 `userdata` 之前的所有原厂保护分区一字节不动；
+> - **首次缩小 `userdata` 前请先备份平板中的 Android 个人文件**（因为 Android 的 `userdata` 采用 FBE 硬件加密 F2FS，调整大小后必须在 Recovery 中格式化一次 `userdata`；此后日常升级或重刷 macOS 均 100% 无损，不再影响 Android 数据）。
 
-1. 进入 9008 模式并打开 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 的图形化分区管理界面，加载 UFS LUN0 分区表。
-2. 保持 `userdata` 之前的所有原厂分区一字节不动，仅缩小 `userdata` 容量。
-3. 在 `userdata` 之后的剩余空间中，按以下参数依次新建三个分区：
+分区后 UFS LUN0（`/dev/block/sda`，4096 字节/扇区）尾部将自动规划如下：
 
-| 分区名 | 推荐大小 | 文件系统 | GPT Type GUID | 用途 |
+| 分区名 | 默认大小 | 文件系统 | GPT Type GUID | 用途 |
 | --- | --- | --- | --- | --- |
-| `userdata` | 剩余空间（256 GB 建议 ≥ 96 GiB；512 GB 建议 ≥ 180 GiB） | F2FS / ext4 | `1B81E7E6-F50D-419B-A739-2AEEF8DA3335` | Android 原厂用户数据 |
+| `userdata` | 全部剩余空间（256 GB 约 83 GiB；512 GB 约 321 GiB） | Android F2FS | `1B81E7E6-F50D-419B-A739-2AEEF8DA3335` | Android 原厂用户数据 |
 | `macos_esp` | **1 GiB**（1024 MiB） | FAT32（4096 字节扇区，ESP） | `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` | `UniXNU` 配置、XNU 内核集合、ADT、TrustCache、Project 叠加盘 |
 | `macos_nvram` | **8 MiB**（兼容 4–8 MiB） | Raw（无需格式化） | `7E0056A9-C6BC-4A77-BDBA-D5535F1C827B` | macOS NVRAM 与诊断日志回传分区 |
-| `macos` | **≥ 64 GiB**（建议 128 GiB） | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | macOS 27.3 主容器（Macintosh HD + Data + Preboot + VM） |
+| `macos` | **129 GiB**（预编译 128 GiB 镜像需 ≥ 129 GiB） | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | macOS 27.3 持久化系统主容器（128 GiB APFS + 4 MiB `SHNGDATA` 头） |
 
-4. 保存分区表并重启进入 Recovery，格式化一次缩小后的 `userdata`（仅首次分区需要清空一次 Android 用户数据；此后升级 macOS 均无损）。
-5. 重新开机进入 Android，开启 USB 调试并确认 Root 权限可用，执行以下命令验证三个新分区均已按名称识别：
+在已 Root 的 Android 系统中连接 USB（确保处于槽位 A），在 Windows CMD 中依次执行：
+
+1. **推送脚本并先执行只读预览（默认不改动磁盘，核对保护分区与分配容量）**：
 
 ```bat
-adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nvram /dev/block/by-name/macos'"
+adb push baldur-partition.sh /data/local/tmp/baldur-partition.sh
+adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh'"
 ```
 
-> **说明**：仓库中的 `tools/partition-baldur.py` 仅作为高级用户在 Recovery / Linux 环境下的自动规划参考脚本，普通用户直接使用 **紫罗兰工具箱** 或 **LTBox** 图形化分区即可。
+   确认输出中 `Protected : #1..#15`（原厂 ZUI）或 `#1..#13`（ColorOS 17）标记为 `UNTOUCHED`，且尾部显示 `DRY-RUN OK`。
+
+2. **正式执行分区（脚本会自动将原始 GPT 备份到 `/data/local/tmp/sda-gpt-backup.bin` 后再写入）**：
+
+```bat
+adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --apply'"
+```
+
+   > 若 512 GB 机型希望给 macOS 分配更大空间（例如 200 GiB），可附加参数 `--macos-gib 200`；请勿小于 `129` GiB，否则放不下 128 GiB 预编译系统盘与 `SHNGDATA` 头部。看到 `Warning: The kernel is still using the old partition table` 与 `PARTITION_OK!` 即表示新 GPT 已成功写入闪存。
+
+3. **立即把原始 GPT 备份拉回电脑妥善保存，随后重启进入 Recovery**：
+
+```bat
+adb pull /data/local/tmp/sda-gpt-backup.bin sda-gpt-backup.bin
+adb reboot recovery
+```
+
+4. **在 Recovery 中格式化一次 `userdata` 并重启进入 Android**：
+   - **Skyward / 第三方 Recovery**：点击 **Wipe → Format Data**，输入 `yes` 确认后重启进系统；
+   - **联想原厂 Recovery（锁 BL ZUI）**：选择 **Wipe data / Factory reset（清除数据 / 恢复出厂设置）** 后重启进系统（若未主动进 Recovery 而直接开机，系统检测到加密 `userdata` 边界变化后也会自动弹出恢复出厂界面，确认清除一次即可）。
+
+5. **重新进入 Android 后，重新打开 USB 调试并确认 Root 权限，运行以下命令验证三个新分区均已按名称识别**：
+
+```bat
+adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nvram /dev/block/by-name/macos && for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blockdev --getsize64 /dev/block/by-name/$p; done'"
+```
+
+   确认三项均存在且字节数满足：`macos_esp >= 1073741824`、`macos_nvram >= 4194304`、`macos >= 137443151872`（129 GiB 约为 `138512695296`）。
+
+> **说明（卸载 macOS / 还原单系统分区）**：如需完全移除 macOS 并把空间合并回 Android `userdata`，在已 Root 的 Android 下执行 `adb shell "su -c 'sh /data/local/tmp/baldur-partition.sh --revert'"` 预览确认无误后，再加 `--apply` 执行（或直接 `sgdisk --load-backup` 恢复先前保存的 `sda-gpt-backup.bin`），最后重启进 Recovery 格式化一次 `userdata` 即可。离线查看规划命令也可使用宿主机脚本 [tools/partition-baldur.py](../tools/partition-baldur.py)。
 
 ### 步骤 3：按本机内存版本下载镜像，备份 `boot_a`，写入 `boot_b`（UEFI）与 `macos` 系统盘
 

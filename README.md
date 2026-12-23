@@ -65,10 +65,10 @@
 
 详见完整步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)；仅使用 Windows 电脑的用户可直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](docs/AI_WINDOWS_INSTALL_PROMPT.md) 中的提示词交给 AI 助手按安全门控分步执行。核心步骤：
 
-1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz` 与 `baldur-set-tries1`。
+1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz`、`baldur-set-tries1` 与 `baldur-partition.sh`。
 2. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
-3. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA。
-4. **图形化划分 UFS LUN0 分区**：使用 **紫罗兰工具箱** 或 **LTBox** 缩小 `userdata`（不要手动计算 LBA，不动 `userdata` 之前的任何原厂分区），依次新建 `macos_esp`（1 GiB，FAT32）、`macos_nvram`（8 MiB，兼容 4–8 MiB）、`macos`（≥ 64 GiB APFS，建议 128 GiB）。
+3. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA，并备份个人 Android 数据。
+4. **在已 Root 的 Android 下自动划分 UFS LUN0 分区**：推送并运行本仓库 [tools/baldur-partition.sh](tools/baldur-partition.sh)（自动调用 Android 系统自带 `sgdisk`，**无需进 9008、无需手算 LBA**，自动兼容原厂 ZUI 15 保护分区与 ColorOS 17 13 保护分区及 256G/512G 机型），不动 `userdata` 之前的任何原厂分区，从 `userdata` 尾部切出 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）、`macos`（默认 **129 GiB**，容纳 128 GiB APFS 系统盘与 4 MiB `SHNGDATA` 头），随后进 Recovery 格式化一次 `userdata`。
 5. **按本机内存版本写入镜像**：将对应版本的 UEFI（12GB 用 `boot-baldur-uefi-v4-12gb.img`，16GB 用 `boot-baldur-uefi-v4-16gb.img`）写入 `boot_b`，将 `baldur-macos-disk.img.gz` 写入 `macos`，再刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
 
 ### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）

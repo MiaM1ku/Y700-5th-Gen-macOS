@@ -22,16 +22,16 @@
 
 ## 2. 内置 UFS（LUN 0）分区规划
 
-> **注意**：不要手动计算或输入 LBA 偏移量。请使用 **紫罗兰工具箱（Violet Toolbox）** 或 [LTBox](https://github.com/miner7222/LTBox) 的图形化 9008 分区功能，保持 `userdata` 之前的所有原厂保护分区（原厂 ZUI 为 15 个，ColorOS 17 为 13 个，含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动，仅缩小 `userdata` 并在其后方新建三个 macOS 分区。
+> **注意**：紫罗兰工具箱与 LTBox 不支持直接编辑 GPT 分区表，也不要手动计算或输入 LBA 偏移量。请直接在已 Root 的 Android 系统中运行本仓库的 [tools/baldur-partition.sh](../tools/baldur-partition.sh)（底层调用 Android 自带 `/system/bin/sgdisk` 长参数），脚本会自动识别当前底包并保持 `userdata` 之前的所有原厂保护分区（原厂 ZUI 为 15 个，ColorOS 17 为 13 个，含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动，仅缩小 `userdata` 并在其后方新建三个 macOS 分区。
 
 首次缩小 `userdata` 需要在 Recovery 格式化一次 `userdata`（清空一次 Android 用户数据）；完成后，后续更新 `macos_esp` 均 100% 无损。
 
 | 分区名 | 文件系统 | GPT Type GUID | 推荐大小（512 GB 机型） | 推荐大小（256 GB 机型） | 用途 |
 | --- | --- | --- | --- | --- | --- |
-| `userdata` | Android F2FS / ext4 | `1B81E7E6-F50D-419B-A739-2AEEF8DA3335` | 剩余空间（如 180–256 GiB） | 剩余空间（如 96–128 GiB） | 原厂 Android 用户数据 |
+| `userdata` | Android F2FS | `1B81E7E6-F50D-419B-A739-2AEEF8DA3335` | 剩余空间（约 321 GiB） | 剩余空间（约 83 GiB） | 原厂 Android 用户数据 |
 | `macos_esp` | EFI System（FAT32，4096B 扇区） | `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` | **1 GiB**（1024 MiB） | **1 GiB**（1024 MiB） | `UniXNU` 配置、XNU 内核、ADT、TrustCache、Project 叠加盘 |
 | `macos_nvram` | Raw（固定自定义 GUID） | `7E0056A9-C6BC-4A77-BDBA-D5535F1C827B` | **8 MiB**（兼容 4–8 MiB） | **8 MiB**（兼容 4–8 MiB） | macOS NVRAM 与诊断日志回传分区 |
-| `macos` | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | **≥ 64 GiB**（建议 128 GiB） | **≥ 64 GiB** | macOS 27.3 主容器（Macintosh HD / Data / Preboot / VM） |
+| `macos` | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | **129 GiB**（≥ 129 GiB） | **129 GiB**（≥ 129 GiB） | macOS 27.3 主容器（128 GiB APFS + 4 MiB `SHNGDATA` 头） |
 
 > **说明（为什么不把 macOS 安装在 microSD 卡上）**：`TB-323FU` 内置 UFS 4.1 带宽远高于 microSD，且 XNU 侧已具备原生 `NativeUfs` 驱动；目前 macOS 侧尚无现成 SDHCI 驱动，microSD 更适合作为 Android 侧备份盘或 exFAT 大容量存储。
 
