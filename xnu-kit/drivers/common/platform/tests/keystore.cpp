@@ -1361,7 +1361,7 @@ int main()
         // Wire-faithful mock AppleCredentialManager implementing "performCommandV3" for cmd 5 & cmd 41.
         struct AddedCred {
             std::vector<uint8_t> handle;
-            uint32_t credType = 0, flags = 0, scope = 0;
+            uint32_t credType = 0, suid = 0, flags = 0, scope = 0;
             std::vector<uint8_t> userUuid, tokenUuid;
         };
         struct MockAcm final : IOService {
@@ -1401,6 +1401,10 @@ int main()
                     const uint8_t *cred = cmd.data() + 24;
                     assert(getLe32(cred + 0) == kAcmCredPasscodeValidated2);
                     assert(getLe32(cred + 4) < 4 && getLe32(cred + 8) < 257);
+                    // Verify cred+12 (int32_t suid) is byte-exact 0xffffffff (-1) so _findValidCredential matches any
+                    // credSetSUID (e.g. UID 501) and SUIDOverride rather than failing with SUID=0 != credSetSUID=501.
+                    assert(cred[12] == 0xff && cred[13] == 0xff && cred[14] == 0xff && cred[15] == 0xff);
+                    assert(getLe32(cred + 12) == kAcmSuidAny);
                     assert(getLe32(cred + 28) == kAcmPasscodeValidated2DataBytes);
                     const uint8_t *payload = cred + kAcmCredHeaderBytes;
                     const uint32_t flags = getLe32(payload + 0);
@@ -1412,6 +1416,7 @@ int main()
                     added.push_back(AddedCred{
                         handle,
                         getLe32(cred + 0),
+                        getLe32(cred + 12),
                         flags,
                         scope,
                         std::vector<uint8_t>(payload + 4, payload + 20),
@@ -1453,12 +1458,17 @@ int main()
         gMockAcmService = mockAcm;
 
         // 1) Privacy & Security ("Open Anyway") / coreautha path: plaintext password + items[4] policy ACMHandle.
+        auto suidMatchesCredSet = [](uint32_t credSuid, uint32_t credSetSuid) {
+            return credSuid == kAcmSuidAny || credSuid == credSetSuid;
+        };
         gLog.clear();
         assert(verifyUser(od, pwA, verifierA, boundToken, 0, acmCtxHandle) == kIOReturnSuccess);
         assert(mockAcm->added.size() == 1);
         assert(mockAcm->added[0].handle == acmCtxHandle && mockAcm->added[0].credType == kAcmCredPasscodeValidated2 &&
-               mockAcm->added[0].flags == 0 && mockAcm->added[0].scope == kAcmScopeContext &&
-               mockAcm->added[0].userUuid == uuidA && mockAcm->added[0].tokenUuid == uuidTok);
+               mockAcm->added[0].suid == kAcmSuidAny && suidMatchesCredSet(mockAcm->added[0].suid, 501) &&
+               suidMatchesCredSet(mockAcm->added[0].suid, 502) && mockAcm->added[0].flags == 0 &&
+               mockAcm->added[0].scope == kAcmScopeContext && mockAcm->added[0].userUuid == uuidA &&
+               mockAcm->added[0].tokenUuid == uuidTok);
 
         // 2) Wrong password with valid ACM handle: MUST fail with NotReadable and MUST NEVER add credential to ACM!
         assert(verifyUser(od, pwWrong, verifierA, boundToken, 0, acmCtxHandle) == kIOReturnNotReadable);

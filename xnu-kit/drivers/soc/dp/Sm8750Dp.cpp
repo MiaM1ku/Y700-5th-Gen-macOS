@@ -37,6 +37,7 @@ using sm8750dp::baldur::BaldurDpModeRequest;
 using sm8750dp::baldur::EngineLevel;
 using sm8750dp::baldur::EngineStatus;
 using sm8750dp::baldur::Fsa4480Snapshot;
+using sm8750dp::baldur::PhyDumpSnapshot;
 using sm8750dp::baldur::ScanoutConfig;
 using sm8750dp::baldur::SurveySnapshot;
 using sm8750i2c::BitI2c;
@@ -452,6 +453,7 @@ class Sm8750Dp : public IOService {
         const EngineStatus st = engine.handlePortEvent(ev);
         const auto &caps = engine.receiverCaps();
         const auto &la = engine.lastActiveStream();
+        const auto &td = engine.trainDiag();
         IOLog("Sm8750Dp(baldur): port=%u svid=0x%04x mux=%u orient=%u pin=%u hpd=%u irq=%u -> %s "
               "(gen=%u link=%ukHz x%u modes=%u hp=%u edid=%u phy=%u stm=%u caps=0x%02x/%ukHz/x%u dual_lm=%u wide=%u)\n",
               ev.port, ev.svid, ev.mux, ev.orientation, ev.pin, ev.hpd, ev.irq,
@@ -462,6 +464,25 @@ class Sm8750Dp : public IOService {
               unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
               caps.revision, caps.maxRateKhz, caps.maxLanes,
               engine.dualLmActive(), engine.wideBusActive());
+        if (st == EngineStatus::TrainFailed || (td.retries > 0 && (st == EngineStatus::StreamingDpu || st == EngineStatus::StreamingTpg))) {
+          IOLog("Sm8750Dp(baldur): train d0=%u/%u(0x%02x->0x%02x) att=%u ret=%u fb=%u pat=%u tps1=%u cr=%u eq=%u "
+                "sw=%u pe=%u r=%u->%ukHz/x%u aux_err=%u(%u) f=%02x%02x%02x%02x%02x%02x l=%02x%02x%02x%02x%02x%02x\n",
+                td.d0Attempted, td.d0Ok, td.d0Before, td.d0After,
+                td.attempts, td.retries, td.eqFallback, td.lastPattern, td.tps1Ready,
+                td.crEverPassed, td.sawEq, td.lastSwing, td.lastPre,
+                td.firstRateKhz, td.lastRateKhz, td.lastLanes,
+                td.auxErrors, td.lastAuxStatus,
+                td.firstStatus[0], td.firstStatus[1], td.firstStatus[2],
+                td.firstStatus[3], td.firstStatus[4], td.firstStatus[5],
+                td.lastStatus[0], td.lastStatus[1], td.lastStatus[2],
+                td.lastStatus[3], td.lastStatus[4], td.lastStatus[5]);
+        }
+        const auto &pd = engine.phyDump();
+        if (pd.valid && (st == EngineStatus::TrainFailed || st == EngineStatus::StreamingDpu || st == EngineStatus::StreamingTpg)) {
+          char phyBuf[768];
+          formatPhyDump(pd, phyBuf, sizeof(phyBuf));
+          IOLog("Sm8750Dp(baldur): phy %s\n", phyBuf);
+        }
         if (st == EngineStatus::StreamingDpu || st == EngineStatus::StreamingTpg) {
           IOLog("Sm8750Dp(baldur): stream %ux%u@%uHz fb=0x%x(%ux%u/%u) link=%ukHz/x%u dual_lm=%u wide=%u tpg=%u ml_rdy=%u "
                 "ml=0x%x p0_10=0x%x tu=0x%x vb=0x%x vb2=0x%x pxl0=0x%x/%x/%x ldiv=0x%x dp_sel=0x%x "
@@ -488,6 +509,38 @@ class Sm8750Dp : public IOService {
         notifyDisplayIfChanged(true);
       }
     }
+  }
+
+  static void formatPhyDump(const PhyDumpSnapshot &pd, char *buf, size_t cap)
+  {
+    if (!pd.valid) {
+      snprintf(buf, cap,
+               "boot=%u(m:%x/r:%x/pd:%x/tc:%x/ov:%x|c:%x/pd:%x/m:%x/st:%x|cmn:%x/cr:%x)",
+               pd.bootValid, pd.bootComMode, pd.bootComSwReset, pd.bootComPd, pd.bootComTypec, pd.bootComOvrd,
+               pd.bootPhyCfg, pd.bootPhyPd, pd.bootPhyMode, pd.bootPhySt, pd.bootSdCmn, pd.bootSdCReady);
+      return;
+    }
+    snprintf(buf, cap,
+             "boot=%u(%x/%x/%x/%x/%x|%x/%x/%x/%x|%x/%x) pre=%u(%x/%x/%x/%x/%x/%x) "
+             "p#%u o=%u pin=%u %u/x%u tps1=%u pk=%u/%u "
+             "com=%x/%x/%x/%x/%x/%x phy=%x/%x/%x/%x/%x/%x/%x sd=%x/%x/%x/%x "
+             "txA=%x/%x/%x/%x/%x txB=%x/%x/%x/%x/%x "
+             "cc=lr:%x/%x ld:%x lc:%x/%x pr:%x/%x ref:%x "
+             "dp=ml:%x st:%x cfg:%x lm:%x rdy:%x phy:%x clk:%x/%x",
+             pd.bootValid, pd.bootComMode, pd.bootComSwReset, pd.bootComPd, pd.bootComTypec, pd.bootComOvrd,
+             pd.bootPhyCfg, pd.bootPhyPd, pd.bootPhyMode, pd.bootPhySt, pd.bootSdCmn, pd.bootSdCReady,
+             pd.preValid, pd.preComMode, pd.preComPd, pd.preComOvrd, pd.prePhyPd, pd.preTxABias, pd.preTxBBias,
+             pd.plugCount, pd.orientation, pd.pin, pd.rateKhz, pd.lanes, pd.tps1Ready,
+             pd.linkRcgParkOk, pd.pixel0RcgParkOk,
+             pd.comMode, pd.comSwReset, pd.comPd, pd.comSwi, pd.comTypec, pd.comOvrd,
+             pd.phyCfg, pd.phyCfg1, pd.phyPd, pd.phyMode, pd.phyVcoDiv, pd.phySt, pd.phySpare0,
+             pd.sdCmn, pd.sdCReady, pd.sdResetSm, pd.sdBiasEn,
+             pd.txADrv, pd.txAEmp, pd.txABias, pd.txAHz, pd.txAPol,
+             pd.txBDrv, pd.txBEmp, pd.txBBias, pd.txBHz, pd.txBPol,
+             pd.ccLinkRcgCmd, pd.ccLinkRcgCfg, pd.ccLinkDiv, pd.ccLinkCbcr, pd.ccLinkIntfCbcr,
+             pd.ccPxlRcgCmd, pd.ccPxlRcgCfg, pd.tcsrUsb3Ref,
+             pd.dpMlCtrl, pd.dpStateCtrl, pd.dpCfgCtrl, pd.dpLaneMap, pd.dpMlReady,
+             pd.dpAhbPhyCtrl, pd.dpAhbClkCtrl, pd.dpAhbClkActive);
   }
 
   void setStrProperty(const char *key, const char *val)
@@ -529,17 +582,46 @@ class Sm8750Dp : public IOService {
     setProperty("BaldurDpWideBus", engine.wideBusActive() ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("BaldurDpTpgActive", engine.tpgActive() ? kOSBooleanTrue : kOSBooleanFalse);
 
-    char buf[640];
+    char buf[768];
     const auto &caps = engine.receiverCaps();
-    snprintf(buf, sizeof(buf),
-             "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u",
-             engine.generation(), engine.activeModeIndex(),
-             unsigned(engine.lastHotplugStatus()), unsigned(engine.lastEdidStatus()),
-             unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
-             caps.revision, caps.maxRateKhz, caps.maxLanes,
-             caps.enhancedFraming, unsigned(caps.eqPattern), unsigned(caps.downstream),
-             engine.dualLmActive(), engine.wideBusActive());
+    const auto &td = engine.trainDiag();
+    if (td.valid || td.d0Attempted || td.auxErrors) {
+      snprintf(buf, sizeof(buf),
+               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u "
+               "d0=%u(0x%02x->0x%02x) tr=att:%u/ret:%u/fb:%u/pat:%u/tps1:%u/cr:%u/eq:%u/sw:%u/pe:%u/r:%u->%u/x%u/aux:%u(%u) "
+               "f:%02x%02x%02x%02x%02x%02x l:%02x%02x%02x%02x%02x%02x",
+               engine.generation(), engine.activeModeIndex(),
+               unsigned(engine.lastHotplugStatus()), unsigned(engine.lastEdidStatus()),
+               unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
+               caps.revision, caps.maxRateKhz, caps.maxLanes,
+               caps.enhancedFraming, unsigned(caps.eqPattern), unsigned(caps.downstream),
+               engine.dualLmActive(), engine.wideBusActive(),
+               td.d0Ok, td.d0Before, td.d0After,
+               td.attempts, td.retries, td.eqFallback, td.lastPattern, td.tps1Ready,
+               td.crEverPassed, td.sawEq, td.lastSwing, td.lastPre,
+               td.firstRateKhz, td.lastRateKhz, td.lastLanes,
+               td.auxErrors, td.lastAuxStatus,
+               td.firstStatus[0], td.firstStatus[1], td.firstStatus[2],
+               td.firstStatus[3], td.firstStatus[4], td.firstStatus[5],
+               td.lastStatus[0], td.lastStatus[1], td.lastStatus[2],
+               td.lastStatus[3], td.lastStatus[4], td.lastStatus[5]);
+    } else {
+      snprintf(buf, sizeof(buf),
+               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u",
+               engine.generation(), engine.activeModeIndex(),
+               unsigned(engine.lastHotplugStatus()), unsigned(engine.lastEdidStatus()),
+               unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
+               caps.revision, caps.maxRateKhz, caps.maxLanes,
+               caps.enhancedFraming, unsigned(caps.eqPattern), unsigned(caps.downstream),
+               engine.dualLmActive(), engine.wideBusActive());
+    }
     setStrProperty("BaldurDpDetail", buf);
+
+    const auto &pd = engine.phyDump();
+    if (pd.bootValid || pd.valid) {
+      formatPhyDump(pd, buf, sizeof(buf));
+      setStrProperty("BaldurDpPhyDump", buf);
+    }
 
     snprintf(buf, sizeof(buf),
              "mdss_gdsc=%u int2=%u ahb=%u mdp=%u(rcg=0x%x/L:0x%x/a:0x%x/u:0x%x/%ukHz) aux=%u link=%u pxl0=%u "

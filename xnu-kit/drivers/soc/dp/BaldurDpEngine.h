@@ -212,6 +212,92 @@ struct ActiveStreamSnapshot {
   bool smmuRecovered = false;
 };
 
+// Compact link training trace captured during EngineSink callbacks so any train-failed exposes
+// exact DPCD 0x00600 power wake state and 0x202..0x207 lane status bytes in BaldurDpDetail / IOLog.
+struct TrainDiagSnapshot {
+  bool valid = false;
+  bool d0Attempted = false;
+  bool d0Ok = false;
+  uint8_t d0Before = 0xff;
+  uint8_t d0After = 0xff;
+  uint8_t retries = 0;
+  uint8_t eqFallback = 0; // 0=none, 3=downgraded from TPS4, 2=forced TPS2
+  uint8_t attempts = 0;
+  uint8_t auxErrors = 0;
+  uint8_t lastAuxStatus = 0;
+  uint8_t lastPattern = 0;
+  bool sawTps1 = false;
+  bool sawEq = false;
+  bool crEverPassed = false;
+  uint32_t firstRateKhz = 0;
+  uint32_t lastRateKhz = 0;
+  uint8_t firstLanes = 0;
+  uint8_t lastLanes = 0;
+  uint8_t lastSwing = 0;
+  uint8_t lastPre = 0;
+  uint8_t firstStatus[6] = {};
+  uint8_t lastStatus[6] = {};
+  bool hasFirstStatus = false;
+  bool hasLastStatus = false;
+  bool tps1Ready = false;
+
+  void resetForRetry(uint8_t nextEqFallback)
+  {
+    if (retries < 255u) ++retries;
+    eqFallback = nextEqFallback;
+    attempts = 0;
+    auxErrors = 0;
+    lastAuxStatus = 0;
+    lastPattern = 0;
+    sawTps1 = false;
+    sawEq = false;
+    crEverPassed = false;
+    tps1Ready = false;
+    firstRateKhz = 0;
+    lastRateKhz = 0;
+    firstLanes = 0;
+    lastLanes = 0;
+    lastSwing = 0;
+    lastPre = 0;
+    memset(firstStatus, 0, sizeof(firstStatus));
+    memset(lastStatus, 0, sizeof(lastStatus));
+    hasFirstStatus = false;
+    hasLastStatus = false;
+  }
+};
+
+// Compact QMP v8 / DISPCC / DP0 register dump captured at cold boot (survey), pre-plug
+// (right before prepareAuxHardware), and post-PHY / post-TPS1 on the first attempt of each plug.
+// Preserved across teardownHardware() so IOReg "BaldurDpPhyDump" & IOLog always expose exact
+// live hardware registers from the last plug attempt.
+struct PhyDumpSnapshot {
+  bool bootValid = false;
+  uint32_t bootComMode = 0, bootComSwReset = 0, bootComPd = 0, bootComTypec = 0, bootComOvrd = 0;
+  uint32_t bootPhyCfg = 0, bootPhyPd = 0, bootPhyMode = 0, bootPhySt = 0;
+  uint32_t bootSdCmn = 0, bootSdCReady = 0;
+
+  bool preValid = false;
+  uint32_t preComMode = 0, preComPd = 0, preComOvrd = 0, prePhyPd = 0, preTxABias = 0, preTxBBias = 0;
+
+  bool valid = false;
+  uint32_t plugCount = 0;
+  uint8_t orientation = 0, pin = 0, lanes = 0;
+  uint32_t rateKhz = 0;
+  bool tps1Ready = false;
+  bool linkRcgParkOk = true;
+  bool pixel0RcgParkOk = true;
+
+  uint32_t comMode = 0, comSwReset = 0, comPd = 0, comSwi = 0, comTypec = 0, comOvrd = 0;
+  uint32_t phyCfg = 0, phyCfg1 = 0, phyPd = 0, phyMode = 0, phyVcoDiv = 0, phySt = 0, phySpare0 = 0;
+  uint32_t sdCmn = 0, sdCReady = 0, sdResetSm = 0, sdBiasEn = 0;
+  uint32_t txADrv = 0, txAEmp = 0, txABias = 0, txAHz = 0, txAPol = 0;
+  uint32_t txBDrv = 0, txBEmp = 0, txBBias = 0, txBHz = 0, txBPol = 0;
+  uint32_t ccLinkRcgCmd = 0, ccLinkRcgCfg = 0, ccLinkDiv = 0, ccLinkCbcr = 0, ccLinkIntfCbcr = 0;
+  uint32_t ccPxlRcgCmd = 0, ccPxlRcgCfg = 0, tcsrUsb3Ref = 0;
+  uint32_t dpMlCtrl = 0, dpStateCtrl = 0, dpCfgCtrl = 0, dpLaneMap = 0, dpMlReady = 0;
+  uint32_t dpAhbPhyCtrl = 0, dpAhbClkCtrl = 0, dpAhbClkActive = 0;
+};
+
 // Exact 32.32 fixed-point arithmetic (matching Linux drm_fixp_* without libgcc __divti3 calls in XNU).
 namespace fixp {
 inline uint64_t u128DivU64(uint64_t hi, uint64_t lo, uint64_t den)
@@ -592,6 +678,8 @@ class BaldurDpEngine {
   DpLink activeLink() const { return activeLink_; }
   const DpExternalTiming &activeMode() const { return activeMode_; }
   const ActiveStreamSnapshot &lastActiveStream() const { return lastActive_; }
+  const TrainDiagSnapshot &trainDiag() const { return trainDiag_; }
+  const PhyDumpSnapshot &phyDump() const { return phyDump_; }
   uint32_t dpHwVersion() const { return dpHwVersion_; }
   uint32_t edidLength() const { return edidBytes_; }
   const uint8_t *edidRaw() const { return edidRaw_; }
@@ -690,6 +778,20 @@ class BaldurDpEngine {
       s.qmpDpPhyStatus = hal_->rdQmp(kQmpDpPhy + kDpPhyStatus);
       s.qmpSerdesCmn = hal_->rdQmp(kQmpDpSerdes + kSerdesCmnStatus);
       s.qmpSerdesCReady = hal_->rdQmp(kQmpDpSerdes + kSerdesCReadyStatus);
+      if (!phyDump_.bootValid) {
+        phyDump_.bootValid = true;
+        phyDump_.bootComMode = s.qmpPhyMode;
+        phyDump_.bootComSwReset = hal_->rdQmp(kDpComSwReset);
+        phyDump_.bootComPd = hal_->rdQmp(kDpComPowerDown);
+        phyDump_.bootComTypec = s.qmpTypecCtrl;
+        phyDump_.bootComOvrd = s.qmpResetOvrd;
+        phyDump_.bootPhyCfg = hal_->rdQmp(kQmpDpPhy + kDpPhyCfg);
+        phyDump_.bootPhyPd = s.qmpDpPhyPdCtl;
+        phyDump_.bootPhyMode = s.qmpDpPhyMode;
+        phyDump_.bootPhySt = s.qmpDpPhyStatus;
+        phyDump_.bootSdCmn = s.qmpSerdesCmn;
+        phyDump_.bootSdCReady = s.qmpSerdesCReady;
+      }
     }
 
     if (s.gates.canAccessMdss()) {
@@ -813,13 +915,52 @@ class BaldurDpEngine {
 
     EngineSink sink(*this);
     const bool isIrq = (step.changes & kChIrqHpd) != 0 && !(step.changes & (kChHpdUp | kChPin | kChOrientation));
-    lastPhyStage_ = 0;
-    lastStreamStage_ = 0;
-    const DpHotplugStatus hp = hotplug_.hpd(sink, true, isIrq, pin.lanes);
+    if (!wasStreaming || pinOrOrientChanged) {
+      trainDiag_ = {};
+    }
+    DpHotplugStatus hp = DpHotplugStatus::Disconnected;
+    inTrainRetry_ = false;
+    for (unsigned attempt = 0;; ++attempt) {
+      lastPhyStage_ = 0;
+      lastStreamStage_ = 0;
+      hp = hotplug_.hpd(sink, true, attempt == 0 ? isIrq : false, pin.lanes);
+      if (hp == DpHotplugStatus::Active) break;
+      // Auto-retry TrainFailed on non-IRQ plug when QMP PLL itself locked cleanly (lastPhyStage_ == 0).
+      // Downgrade EQ pattern TPS4 -> TPS3 -> TPS2 if CR passed and EQ failed (matches stock dp_ctrl_on).
+      if (hp != DpHotplugStatus::TrainFailed || isIrq || lastPhyStage_ != 0) break;
+      uint8_t nextEqFallback = trainDiag_.eqFallback;
+      unsigned maxRetries = 1u;
+      if (trainDiag_.sawEq) {
+        if (caps_.eqPattern == DpTrainingPattern::Tps4 && nextEqFallback == 0u) {
+          nextEqFallback = 3u;
+          maxRetries = 2u;
+        } else if (caps_.eqPattern == DpTrainingPattern::Tps3 && nextEqFallback != 2u) {
+          nextEqFallback = 2u;
+          maxRetries = 2u;
+        }
+      }
+      if (attempt >= maxRetries) break;
+      teardownHardware(false);
+      hotplug_.hpd(sink, false, false, 0);
+      trainDiag_.resetForRetry(nextEqFallback);
+      inTrainRetry_ = true;
+      hal_->delayUs(50000);
+      const EngineStatus retryAux = prepareAuxHardware(pin);
+      if (retryAux != EngineStatus::AuxEdidReady) {
+        inTrainRetry_ = false;
+        teardownHardware(true);
+        status_ = retryAux;
+        if (wasStreaming) ++generation_;
+        return status_;
+      }
+    }
+    inTrainRetry_ = false;
     lastHotplugStatus_ = hp;
     lastEdidStatus_ = edidBytes_ ? parseEdid(edidRaw_, edidBytes_, edid_) : EdidStatus::InvalidSize;
     if (hp != DpHotplugStatus::Active) {
       teardownHardware(true);
+      // Reset DpHotplug to Disconnected so a subsequent HPD=1 retries cleanly instead of staying stuck in TrainFailed.
+      hotplug_.hpd(sink, false, false, 0);
       switch (hp) {
         case DpHotplugStatus::EdidAuxError: status_ = EngineStatus::AuxError; break;
         case DpHotplugStatus::BadEdid:
@@ -861,18 +1002,27 @@ class BaldurDpEngine {
     if (g.canAccessDpP0()) {
       hal_->wrDpP0(kP0TpgMain, 0u);
       hal_->wrDpP0(kP0BistEnable, 0u);
-      // Clear only TPG/BIST bit 0; preserve BIT(8) (kP0TimingEngineDpuEn) matching stock msm_drm.ko.
-      const uint32_t te = hal_->rdDpP0(kP0TimingEngineEn);
-      hal_->wrDpP0(kP0TimingEngineEn, te & ~1u);
+      if (restoreFsaToUsb) {
+        // Full unplug: clear DP_P0 TIMING_ENGINE_EN (incl. BIT 8) and widebus back to cold-boot 0.
+        hal_->wrDpP0(kP0TimingEngineEn, 0u);
+        const uint32_t intfCfg = hal_->rdDpP0(kP0IntfConfig);
+        hal_->wrDpP0(kP0IntfConfig, intfCfg & ~kP0IntfWideBus);
+      } else {
+        // Retry / interim teardown: clear only TPG/BIST bit 0; preserve BIT(8) matching stock msm_drm.ko.
+        const uint32_t te = hal_->rdDpP0(kP0TimingEngineEn);
+        hal_->wrDpP0(kP0TimingEngineEn, te & ~1u);
+      }
     }
     tpgActive_ = false;
 
-    if (g.canAccessDpLink() && linkPowered_) {
-      // Only send PUSH_IDLE while link clocks are confirmed active (patch 0051 TZ safety rule).
-      hal_->wrDpLink(kLinkStateCtrl, kStatePushIdle);
-      for (unsigned i = 0; i < 100; ++i) {
-        if (hal_->rdDpAhb(kAhbIntrStatus2) & kIntr2IdlePatternSent) break;
-        hal_->delayUs(100);
+    if (g.canAccessDpLink()) {
+      if (linkPowered_) {
+        // Only send PUSH_IDLE while link clocks are confirmed active (patch 0051 TZ safety rule).
+        hal_->wrDpLink(kLinkStateCtrl, kStatePushIdle);
+        for (unsigned i = 0; i < 100; ++i) {
+          if (hal_->rdDpAhb(kAhbIntrStatus2) & kIntr2IdlePatternSent) break;
+          hal_->delayUs(100);
+        }
       }
       hal_->wrDpLink(kLinkStateCtrl, 0u);
       const uint32_t ml = hal_->rdDpLink(kLinkMainlinkCtrl);
@@ -886,17 +1036,17 @@ class BaldurDpEngine {
       hal_->wrDpAhb(kAhbIntrStatus2, 0u);
     }
 
-    if (g.canAccessQmp()) {
-      hal_->wrQmp(kQmpDpPhy + kDpPhyPdCtl, kPdPoweredOff);
-    }
-
-    // Gate off only DPTX0 clocks that we enabled; NEVER touch MDSS GDSC/AHB/MDP or USB clocks.
+    // Park PIXEL0 and LINK RCGs back onto BI_TCXO BEFORE disabling child CBCRs and BEFORE powering off
+    // QMP DP PHY (matches Linux clk_rcg2_shared_disable & stock dp_power_park_clocks so CMD_UPDATE
+    // handshakes while both old PLL and branch clocks are live; never touch MDSS/MDP or USB clocks).
     if (g.mdssGdscOn()) {
-      if (enabledPixel0Clk_) {
+      if (enabledPixel0Clk_ || g.dpPixel0On()) {
+        phyDump_.pixel0RcgParkOk = parkDispRcgToTcxo(kCcDpPixel0Rcg);
         disableDispCbcr(kCcDpPixel0);
         enabledPixel0Clk_ = false;
       }
-      if (enabledLinkClks_) {
+      if (enabledLinkClks_ || g.dpLinkIntfOn() || g.dpLinkOn()) {
+        phyDump_.linkRcgParkOk = parkDispRcgToTcxo(kCcDpLinkRcg);
         disableDispCbcr(kCcDpLinkIntf);
         disableDispCbcr(kCcDpLink);
         enabledLinkClks_ = false;
@@ -905,6 +1055,23 @@ class BaldurDpEngine {
         disableDispCbcr(kCcDpAux);
         enabledAuxClk_ = false;
       }
+    }
+
+    if (g.canAccessQmp() && qmpDpPowered_) {
+      // Park QMP DP TX lane drivers & PHY/SerDes reset state machines BEFORE powering down so
+      // subsequent replugs start with identical cold-boot TX/PHY state.
+      parkQmpDpTxLanes();
+      hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x00u);
+      hal_->wrQmp(kQmpDpSerdes + kSerdesResetSmCntrl, 0x00u);
+      hal_->wrQmp(kQmpDpPhy + kDpPhyPdCtl, kPdPoweredOff);
+      // Release DP reset override mux back to DP0 DP_PHY_CTRL (preserve USB3 bits [3:2]).
+      const uint32_t ovrd = hal_->rdQmp(kDpComResetOvrd);
+      hal_->wrQmp(kDpComResetOvrd, ovrd & ~(kOvrdDpReset | kOvrdDpResetMux));
+      qmpDpPowered_ = false;
+    }
+    // On full unplug or failure from 4-lane DP-only mode (2), restore USB3-only (1); keep USB3+DP combo (3) untouched.
+    if (restoreFsaToUsb && g.canAccessQmp() && hal_->rdQmp(kDpComPhyMode) == kMuxDp4) {
+      hal_->wrQmp(kDpComPhyMode, kDpComModeUsb3);
     }
 
     if (restoreFsaToUsb && fsaSwitchedToDp_) {
@@ -916,6 +1083,7 @@ class BaldurDpEngine {
     }
 
     auxReady_ = false;
+    sinkD0Woken_ = false;
     linkPowered_ = false;
     trainedPhyRateKhz_ = 0;
     trainedPhyLanes_ = 0;
@@ -1033,20 +1201,54 @@ class BaldurDpEngine {
 
     DpAuxStatus auxRead(uint32_t address, uint8_t *bytes, size_t size)
     {
+      if (address == 0 && !eng.inTrainRetry_ && eng.trainDiag_.attempts > 0u) {
+        eng.trainDiag_ = {};
+      }
       if (address == 0 && !eng.auxReady_) {
         const PinInfo pin = pinInfo(eng.port_.pin);
         if (!pin.supported || eng.prepareAuxHardware(pin) != EngineStatus::AuxEdidReady) return DpAuxStatus::IoError;
       }
       const DpAuxStatus st = eng.dpAuxTransfer(true, true, address, bytes, size);
-      if (st == DpAuxStatus::Ack && size == kDpReceiverCapBytes && (address == 0x0000u || address == 0x2200u)) {
+      if (st != DpAuxStatus::Ack) {
+        if (eng.trainDiag_.auxErrors < 255u) ++eng.trainDiag_.auxErrors;
+        eng.trainDiag_.lastAuxStatus = uint8_t(st);
+        return st;
+      }
+      if (size == kDpReceiverCapBytes && (address == 0x0000u || address == 0x2200u)) {
+        if (eng.trainDiag_.eqFallback == 3u) {
+          bytes[3] &= static_cast<uint8_t>(~0x80u); // downgrade TPS4 -> TPS3 (or TPS2)
+        } else if (eng.trainDiag_.eqFallback == 2u) {
+          bytes[3] &= static_cast<uint8_t>(~0x80u);
+          bytes[2] &= static_cast<uint8_t>(~0x40u); // force TPS2
+        }
         DpReceiverCaps parsed{};
         if (parseDpReceiverCaps(bytes, size, parsed)) eng.caps_ = parsed;
+        const bool hasExt = (address == 0x0000u) && ((bytes[14] & 0x80u) != 0u);
+        if (!hasExt && !eng.sinkD0Woken_ && eng.caps_.revision >= 0x11u) {
+          eng.wakeSinkD0();
+        }
+      } else if (address == 0x0202u && size == 6u) {
+        if (!eng.trainDiag_.hasFirstStatus) {
+          memcpy(eng.trainDiag_.firstStatus, bytes, 6u);
+          eng.trainDiag_.hasFirstStatus = true;
+        }
+        memcpy(eng.trainDiag_.lastStatus, bytes, 6u);
+        eng.trainDiag_.hasLastStatus = true;
+        if (eng.trainDiag_.lastLanes &&
+            dp_train_detail::allLanesHaveStatus(bytes, eng.trainDiag_.lastLanes, dp_train_detail::kCrDone)) {
+          eng.trainDiag_.crEverPassed = true;
+        }
       }
       return st;
     }
     DpAuxStatus auxWrite(uint32_t address, const uint8_t *bytes, size_t size)
     {
-      return eng.dpAuxTransfer(true, false, address, const_cast<uint8_t *>(bytes), size);
+      const DpAuxStatus st = eng.dpAuxTransfer(true, false, address, const_cast<uint8_t *>(bytes), size);
+      if (st != DpAuxStatus::Ack) {
+        if (eng.trainDiag_.auxErrors < 255u) ++eng.trainDiag_.auxErrors;
+        eng.trainDiag_.lastAuxStatus = uint8_t(st);
+      }
+      return st;
     }
     DpAuxStatus readEdid(size_t offset, uint8_t *bytes, size_t size)
     {
@@ -1063,9 +1265,27 @@ class BaldurDpEngine {
     }
     bool setPhy(uint32_t rateKhz, unsigned lanes, unsigned swing, unsigned preemphasis)
     {
+      eng.trainDiag_.valid = true;
+      if (eng.trainDiag_.firstRateKhz == 0u) {
+        eng.trainDiag_.firstRateKhz = rateKhz;
+        eng.trainDiag_.firstLanes = uint8_t(lanes);
+      }
+      if (eng.trainDiag_.lastRateKhz != rateKhz || eng.trainDiag_.lastLanes != lanes) {
+        if (eng.trainDiag_.attempts < 255u) ++eng.trainDiag_.attempts;
+      }
+      eng.trainDiag_.lastRateKhz = rateKhz;
+      eng.trainDiag_.lastLanes = uint8_t(lanes);
+      eng.trainDiag_.lastSwing = uint8_t(swing);
+      eng.trainDiag_.lastPre = uint8_t(preemphasis);
       return eng.configurePhyAndLinkClocks(rateKhz, lanes, {swing, preemphasis});
     }
-    void setPattern(DpTrainingPattern pattern) { eng.setTrainingPattern(pattern); }
+    void setPattern(DpTrainingPattern pattern)
+    {
+      eng.trainDiag_.lastPattern = uint8_t(pattern);
+      if (pattern == DpTrainingPattern::Tps1) eng.trainDiag_.sawTps1 = true;
+      if (pattern >= DpTrainingPattern::Tps2) eng.trainDiag_.sawEq = true;
+      eng.setTrainingPattern(pattern);
+    }
     void delayUs(unsigned us) { eng.hal_->delayUs(us); }
     bool startStream(DpLink link, const DpExternalTiming &mode) { return eng.startVideoStream(link, mode); }
     void teardown() { eng.teardownHardware(false); }
@@ -1123,6 +1343,128 @@ class BaldurDpEngine {
     return false;
   }
 
+  // Park a DISPCC RCG back onto BI_TCXO (src=0, bypass) BEFORE disabling its child CBCRs
+  // (matches Linux clk_rcg2_shared_disable / stock dp_power_park_clocks). If ROOT_OFF is already set,
+  // temporarily assert ROOT_EN during CMD_UPDATE so the glitch-free mux handshake always completes.
+  bool parkDispRcgToTcxo(uint32_t rcgOff)
+  {
+    const uint32_t cmdBefore = hal_->rdDispCc(rcgOff + kRcgCmd);
+    const bool needForceRoot = (cmdBefore & kRcgRootOff) != 0u && (cmdBefore & kRcgCmdRootEn) == 0u;
+    if (needForceRoot) {
+      hal_->wrDispCc(rcgOff + kRcgCmd, cmdBefore | kRcgCmdRootEn);
+      for (unsigned i = 0; i < 100u; ++i) {
+        if ((hal_->rdDispCc(rcgOff + kRcgCmd) & kRcgRootOff) == 0u) break;
+        hal_->delayUs(5);
+      }
+    }
+    hal_->wrDispCc(rcgOff + kRcgCfg, 0u);
+    const uint32_t cmd = hal_->rdDispCc(rcgOff + kRcgCmd);
+    hal_->wrDispCc(rcgOff + kRcgCmd, cmd | kRcgCmdUpdate);
+    bool ok = false;
+    for (unsigned i = 0; i < 200u; ++i) {
+      if ((hal_->rdDispCc(rcgOff + kRcgCmd) & kRcgCmdUpdate) == 0u) {
+        ok = true;
+        break;
+      }
+      hal_->delayUs(5);
+    }
+    if (needForceRoot) {
+      const uint32_t cur = hal_->rdDispCc(rcgOff + kRcgCmd);
+      hal_->wrDispCc(rcgOff + kRcgCmd, cur & ~kRcgCmdRootEn);
+    }
+    return ok;
+  }
+
+  void parkQmpDpTxLanes()
+  {
+    hal_->wrQmp(kQmpDpTxA + kTxHighzDrvrEn, 0x00u);
+    hal_->wrQmp(kQmpDpTxA + kTxTransceiverBiasEn, 0x00u);
+    hal_->wrQmp(kQmpDpTxA + kTxPolInv, 0x00u);
+    hal_->wrQmp(kQmpDpTxB + kTxHighzDrvrEn, 0x00u);
+    hal_->wrQmp(kQmpDpTxB + kTxTransceiverBiasEn, 0x00u);
+    hal_->wrQmp(kQmpDpTxB + kTxPolInv, 0x00u);
+  }
+
+  void pulseDpControllerSwReset()
+  {
+    const uint32_t swReset = hal_->rdDpAhb(kAhbSwReset);
+    hal_->wrDpAhb(kAhbSwReset, swReset | kAhbSwResetBit);
+    hal_->delayUs(1000);
+    hal_->wrDpAhb(kAhbSwReset, swReset & ~kAhbSwResetBit);
+  }
+
+  void capturePhyDump(uint32_t rateKhz, unsigned lanes, bool tps1Ready)
+  {
+    if (!hal_) return;
+    const ClockGates g = readClockGates();
+    phyDump_.valid = true;
+    phyDump_.orientation = port_.orientation;
+    phyDump_.pin = port_.pin;
+    phyDump_.lanes = uint8_t(lanes);
+    phyDump_.rateKhz = rateKhz;
+    phyDump_.tps1Ready = tps1Ready;
+    phyDump_.tcsrUsb3Ref = g.tcsrUsb3Clkref;
+    if (g.canAccessQmp()) {
+      phyDump_.comMode = hal_->rdQmp(kDpComPhyMode);
+      phyDump_.comSwReset = hal_->rdQmp(kDpComSwReset);
+      phyDump_.comPd = hal_->rdQmp(kDpComPowerDown);
+      phyDump_.comSwi = hal_->rdQmp(kDpComSwi);
+      phyDump_.comTypec = hal_->rdQmp(kDpComTypec);
+      phyDump_.comOvrd = hal_->rdQmp(kDpComResetOvrd);
+
+      phyDump_.phyCfg = hal_->rdQmp(kQmpDpPhy + kDpPhyCfg);
+      phyDump_.phyCfg1 = hal_->rdQmp(kQmpDpPhy + kDpPhyCfg1);
+      phyDump_.phyPd = hal_->rdQmp(kQmpDpPhy + kDpPhyPdCtl);
+      phyDump_.phyMode = hal_->rdQmp(kQmpDpPhy + kDpPhyMode);
+      phyDump_.phyVcoDiv = hal_->rdQmp(kQmpDpPhy + kDpPhyVcoDiv);
+      phyDump_.phySt = hal_->rdQmp(kQmpDpPhy + kDpPhyStatus);
+      phyDump_.phySpare0 = hal_->rdQmp(kQmpDpPhy + kDpPhySpare0);
+
+      phyDump_.sdCmn = hal_->rdQmp(kQmpDpSerdes + kSerdesCmnStatus);
+      phyDump_.sdCReady = hal_->rdQmp(kQmpDpSerdes + kSerdesCReadyStatus);
+      phyDump_.sdResetSm = hal_->rdQmp(kQmpDpSerdes + kSerdesResetSmCntrl);
+      phyDump_.sdBiasEn = hal_->rdQmp(kQmpDpSerdes + kSerdesBiasEnClkbuflrEn);
+
+      phyDump_.txADrv = hal_->rdQmp(kQmpDpTxA + kTxDrvLvl);
+      phyDump_.txAEmp = hal_->rdQmp(kQmpDpTxA + kTxEmpPost1Lvl);
+      phyDump_.txABias = hal_->rdQmp(kQmpDpTxA + kTxTransceiverBiasEn);
+      phyDump_.txAHz = hal_->rdQmp(kQmpDpTxA + kTxHighzDrvrEn);
+      phyDump_.txAPol = hal_->rdQmp(kQmpDpTxA + kTxPolInv);
+
+      phyDump_.txBDrv = hal_->rdQmp(kQmpDpTxB + kTxDrvLvl);
+      phyDump_.txBEmp = hal_->rdQmp(kQmpDpTxB + kTxEmpPost1Lvl);
+      phyDump_.txBBias = hal_->rdQmp(kQmpDpTxB + kTxTransceiverBiasEn);
+      phyDump_.txBHz = hal_->rdQmp(kQmpDpTxB + kTxHighzDrvrEn);
+      phyDump_.txBPol = hal_->rdQmp(kQmpDpTxB + kTxPolInv);
+    }
+    if (g.mdssGdscOn()) {
+      phyDump_.ccLinkRcgCmd = hal_->rdDispCc(kCcDpLinkRcg + kRcgCmd);
+      phyDump_.ccLinkRcgCfg = hal_->rdDispCc(kCcDpLinkRcg + kRcgCfg);
+      phyDump_.ccLinkDiv = hal_->rdDispCc(kCcDpLinkDiv);
+      phyDump_.ccLinkCbcr = hal_->rdDispCc(kCcDpLink);
+      phyDump_.ccLinkIntfCbcr = hal_->rdDispCc(kCcDpLinkIntf);
+      phyDump_.ccPxlRcgCmd = hal_->rdDispCc(kCcDpPixel0Rcg + kRcgCmd);
+      phyDump_.ccPxlRcgCfg = hal_->rdDispCc(kCcDpPixel0Rcg + kRcgCfg);
+    }
+    if (g.canAccessDpCore()) {
+      phyDump_.dpAhbPhyCtrl = hal_->rdDpAhb(kAhbPhyCtrl);
+      phyDump_.dpAhbClkCtrl = hal_->rdDpAhb(kAhbClkCtrl);
+      phyDump_.dpAhbClkActive = hal_->rdDpAhb(kAhbClkActive);
+    }
+    if (g.canAccessDpLink()) {
+      phyDump_.dpMlCtrl = hal_->rdDpLink(kLinkMainlinkCtrl);
+      phyDump_.dpStateCtrl = hal_->rdDpLink(kLinkStateCtrl);
+      phyDump_.dpCfgCtrl = hal_->rdDpLink(kLinkConfigCtrl);
+      phyDump_.dpLaneMap = hal_->rdDpLink(kLinkLaneMap);
+      phyDump_.dpMlReady = hal_->rdDpLink(kLinkMainlinkReady);
+    } else {
+      phyDump_.dpMlCtrl = 0u;
+      phyDump_.dpStateCtrl = 0u;
+      phyDump_.dpCfgCtrl = 0u;
+      phyDump_.dpLaneMap = 0u;
+      phyDump_.dpMlReady = 0u;
+    }
+  }
   void clearAuxPhyInterrupts()
   {
     (void)hal_->rdDpAux(kAuxPhyIntStatus);
@@ -1138,6 +1480,64 @@ class BaldurDpEngine {
     hal_->wrDpAux(kAuxCtrl, ctrl | kAuxCtrlReset);
     hal_->delayUs(1000);
     hal_->wrDpAux(kAuxCtrl, ctrl & ~kAuxCtrlReset);
+  }
+
+  // DP 1.4 / stock msm_drm.ko dp_link_power_up(): wake sink/bridge from D3/D3_AUX_ON into D0 (DPCD 0x00600 = 0x01).
+  void wakeSinkD0()
+  {
+    if (!hal_ || sinkD0Woken_ || caps_.revision < 0x11u) return;
+    sinkD0Woken_ = true;
+    const bool firstD0 = !trainDiag_.d0Attempted;
+    trainDiag_.d0Attempted = true;
+
+    uint8_t val = 0;
+    DpAuxStatus st = DpAuxStatus::Timeout;
+    for (unsigned i = 0; i < 3u; ++i) {
+      st = dpAuxTransfer(true, true, 0x00600u, &val, 1u);
+      if (st == DpAuxStatus::Ack) break;
+      if (st != DpAuxStatus::Defer && st != DpAuxStatus::Timeout) break;
+      hal_->delayUs(1000);
+    }
+    if (st != DpAuxStatus::Ack) {
+      trainDiag_.d0Ok = false;
+      return;
+    }
+    if (firstD0) trainDiag_.d0Before = val;
+    uint8_t next = static_cast<uint8_t>((val & ~0x07u) | 0x01u); // DP_SET_POWER_MASK (0x7) -> DP_SET_POWER_D0 (0x1)
+    for (unsigned i = 0; i < 3u; ++i) {
+      st = dpAuxTransfer(true, false, 0x00600u, &next, 1u);
+      if (st == DpAuxStatus::Ack) break;
+      if (st != DpAuxStatus::Defer && st != DpAuxStatus::Timeout) break;
+      hal_->delayUs(1000);
+    }
+    trainDiag_.d0After = next;
+    trainDiag_.d0Ok = (st == DpAuxStatus::Ack);
+    if (trainDiag_.d0Ok) {
+      hal_->delayUs(2000);
+    }
+  }
+
+  void initQmpDpAuxPhy()
+  {
+    qmpDpPowered_ = true;
+    hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x00u);
+    hal_->wrQmp(kQmpDpSerdes + kSerdesResetSmCntrl, 0x00u);
+    hal_->wrQmp(kQmpDpPhy + kDpPhyPdCtl, kPdPwrdn | kPdPsr | kPdAux | kPdPll | kPdClamp);
+    hal_->wrQmp(kQmpDpSerdes + kSerdesBiasEnClkbuflrEn, 0x17u);
+    for (const auto &w : sm8750_dp_qmp_aux_dp_phy) {
+      hal_->wrQmp(kQmpDpPhy + w.offset, w.value);
+    }
+    hal_->wrQmp(kQmpDpPhy + kDpPhyAuxIntMask, kDpPhyAuxIntErrMask);
+  }
+
+  void pulseDpControllerPhyReset()
+  {
+    // Stock msm_drm.ko dp_catalog_ctrl_phy_reset(): requires DP_COM_RESET_OVRD_CTRL[1:0] == 0 so
+    // DP0's DP_PHY_CTRL (+0x14) hardware reset reaches QMP DP PHY & PLL without disturbing USB3 PHY.
+    hal_->wrDpAhb(kAhbPhyCtrl, kAhbPhyReset | kAhbPhyResetPll);
+    hal_->delayUs(1000);
+    hal_->wrDpAhb(kAhbPhyCtrl, 0u);
+    hal_->delayUs(1000);
   }
 
   // Enable clocks, switch FSA4480 SBU (USB2 kept ON), initialize QMP v8 AUX + DP AUX controller.
@@ -1170,37 +1570,46 @@ class BaldurDpEngine {
     g = readClockGates();
     if (!g.canAccessQmp() || !g.canAccessDpCore()) return EngineStatus::Unclocked;
 
-    // 3. Configure QMP Combo PHY v8 DP_COM orientation & mode (preserving USB3 reset bits when usb3=true).
+    if (!inTrainRetry_) {
+      ++phyDump_.plugCount;
+      phyDumpCapturedThisPlug_ = false;
+      phyDump_.preValid = true;
+      phyDump_.preComMode = hal_->rdQmp(kDpComPhyMode);
+      phyDump_.preComPd = hal_->rdQmp(kDpComPowerDown);
+      phyDump_.preComOvrd = hal_->rdQmp(kDpComResetOvrd);
+      phyDump_.prePhyPd = hal_->rdQmp(kQmpDpPhy + kDpPhyPdCtl);
+      phyDump_.preTxABias = hal_->rdQmp(kQmpDpTxA + kTxTransceiverBiasEn);
+      phyDump_.preTxBBias = hal_->rdQmp(kQmpDpTxB + kTxTransceiverBiasEn);
+    }
+
+    // 3. Configure QMP Combo PHY v8 DP_COM in exact stock SM8850 dp_catalog_ctrl_usb_reset() order
+    //    (preserving USB3 reset bits [3:2] in RESET_OVRD_CTRL):
+    //    OVRD_MUX=1 -> PHY_MODE -> SW_RESET=1 -> TYPEC_CTRL -> SWI_CTRL -> SW_RESET=0 -> POWER_DOWN=1 -> OVRD[1:0]=0.
     const bool reverse = (port_.orientation == 1);
-    const uint32_t pd = hal_->rdQmp(kDpComPowerDown);
-    hal_->wrQmp(kDpComPowerDown, pd | kDpComSwPwrdn);
-
     const uint32_t ovrd = hal_->rdQmp(kDpComResetOvrd);
-    hal_->wrQmp(kDpComResetOvrd, ovrd | kOvrdDpReset | kOvrdDpResetMux);
-
-    const uint32_t typec = kTypecPortSelectMux | (reverse ? kTypecPortSelectVal : 0u);
-    hal_->wrQmp(kDpComTypec, typec);
+    hal_->wrQmp(kDpComResetOvrd, (ovrd & ~(kOvrdDpReset | kOvrdDpResetMux)) | kOvrdDpResetMux);
     hal_->wrQmp(kDpComPhyMode, pin.qmpMode);
     hal_->wrQmp(kDpComSwReset, 1u);
     hal_->delayUs(10);
+    const uint32_t typec = kTypecPortSelectMux | (reverse ? kTypecPortSelectVal : 0u);
+    hal_->wrQmp(kDpComTypec, typec);
+    const uint32_t swi = hal_->rdQmp(kDpComSwi);
+    hal_->wrQmp(kDpComSwi, swi & ~0x3u);
     hal_->wrQmp(kDpComSwReset, 0u);
-    hal_->wrQmp(kDpComResetOvrd, (ovrd | kOvrdDpResetMux) & ~kOvrdDpReset);
+    const uint32_t pd = hal_->rdQmp(kDpComPowerDown);
+    hal_->wrQmp(kDpComPowerDown, pd | kDpComSwPwrdn);
+    // Clear both DP reset & DP reset override mux (bits [1:0]) so DP0 DP_PHY_CTRL (+0x14) reaches QMP DP PHY!
+    hal_->wrQmp(kDpComResetOvrd, ovrd & ~(kOvrdDpReset | kOvrdDpResetMux));
 
-    // 4. QMP v4/v8 DP AUX init (kaanapali_usb3dpphy_cfg uses qmp_v4_dp_aux_init).
-    hal_->wrQmp(kQmpDpPhy + kDpPhyPdCtl, kPdPwrdn | kPdPsr | kPdAux | kPdPll | kPdClamp);
-    hal_->wrQmp(kQmpDpSerdes + kSerdesBiasEnClkbuflrEn, 0x17u);
-    for (const auto &w : sm8750_dp_qmp_aux_dp_phy) {
-      hal_->wrQmp(kQmpDpPhy + w.offset, w.value);
-    }
-    hal_->wrQmp(kQmpDpPhy + kDpPhyAuxIntMask, kDpPhyAuxIntErrMask);
-
-    // 5. Reset & enable DP0 controller and AUX channel.
-    uint32_t swReset = hal_->rdDpAhb(kAhbSwReset);
-    hal_->wrDpAhb(kAhbSwReset, swReset | kAhbSwResetBit);
-    hal_->delayUs(1000);
-    hal_->wrDpAhb(kAhbSwReset, swReset & ~kAhbSwResetBit);
+    // 4. Reset DP0 controller and pulse DP_PHY_CTRL cold-reset BEFORE QMP AUX init so replug starts identical to boot.
+    pulseDpControllerSwReset();
     dpHwVersion_ = hal_->rdDpAhb(kAhbHwVersion);
+    pulseDpControllerPhyReset();
 
+    // 5. QMP v4/v8 DP AUX init (kaanapali_usb3dpphy_cfg uses qmp_v4_dp_aux_init).
+    initQmpDpAuxPhy();
+
+    // 6. Reset & enable DP AUX channel.
     resetDpAuxController();
     hal_->wrDpAux(kAuxTimeoutCount, 0xffffu);
     hal_->wrDpAux(kAuxLimits, 0xffffu);
@@ -1210,6 +1619,7 @@ class BaldurDpEngine {
     hal_->wrDpAhb(kAhbIntrStatus2, (kIntr2ReadyForVideo | kIntr2IdlePatternSent) << kIntrStatus1AckShift);
 
     auxReady_ = true;
+    sinkD0Woken_ = false;
     return EngineStatus::AuxEdidReady;
   }
 
@@ -1241,6 +1651,7 @@ class BaldurDpEngine {
         if (parseDpReceiverCaps(extCaps, sizeof(extCaps), parsedExt)) caps_ = parsedExt;
       }
     }
+    wakeSinkD0();
 
     // Read base EDID block (128 bytes) + advertised extension blocks (up to kEdidMaxBlocks).
     memset(edidRaw_, 0, sizeof(edidRaw_));
@@ -1312,6 +1723,44 @@ class BaldurDpEngine {
       return true;
     }
 
+    // Re-configuring rate or lane count during link-training fallback: cleanly stop mainlink,
+    // park DISPCC LINK RCG onto TCXO BEFORE disabling CBCRs, park TX/PHY/SerDes, power-cycle &
+    // cold-reset QMP DP PHY (20 ms settle), and restore AUX PD bits BEFORE reprogramming SerDes PLL.
+    if (linkPowered_ || enabledLinkClks_) {
+      const ClockGates g = readClockGates();
+      if (g.canAccessDpLink()) {
+        hal_->wrDpLink(kLinkStateCtrl, 0u);
+        const uint32_t ml = hal_->rdDpLink(kLinkMainlinkCtrl);
+        hal_->wrDpLink(kLinkMainlinkCtrl, ml & ~kMainlinkEnable);
+      }
+      if (g.mdssGdscOn() && (enabledLinkClks_ || g.dpLinkOn() || g.dpLinkIntfOn())) {
+        phyDump_.linkRcgParkOk = parkDispRcgToTcxo(kCcDpLinkRcg);
+        disableDispCbcr(kCcDpLinkIntf);
+        disableDispCbcr(kCcDpLink);
+        enabledLinkClks_ = false;
+      }
+      parkQmpDpTxLanes();
+      hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x00u);
+      hal_->wrQmp(kQmpDpSerdes + kSerdesResetSmCntrl, 0x00u);
+      hal_->wrQmp(kQmpDpPhy + kDpPhyPdCtl, kPdPoweredOff);
+      hal_->delayUs(20000);
+      if (g.canAccessDpCore()) {
+        pulseDpControllerPhyReset();
+      }
+      initQmpDpAuxPhy();
+      linkPowered_ = false;
+      trainedPhyRateKhz_ = 0;
+      trainedPhyLanes_ = 0;
+    }
+
+    // Ensure TX lane drivers, PHY SM, and SerDes reset SM are parked identical to cold boot before SerDes tables.
+    const bool reverse = (port_.orientation == 1);
+    parkQmpDpTxLanes();
+    hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x00u);
+    hal_->wrQmp(kQmpDpSerdes + kSerdesResetSmCntrl, 0x00u);
+    // Match stock SM8850 msm_drm.ko dp_catalog_ctrl_phy_lane_cfg_v420 (DP_PHY + 0xc8).
+    hal_->wrQmp(kQmpDpPhy + kDpPhySpare0, (0x10u << (reverse ? 1u : 0u)) | (lanes & 0xfu));
+
     // Full QMP PHY v8 DP PLL bring-up with SM8850 qmp_v6_n4_dp_serdes_tbl (PLL_IVCO = 0x07).
     for (unsigned i = 0; i < kBaldurDpQmpSerdesCommonCount; ++i) {
       hal_->wrQmp(kQmpDpSerdes + kBaldurDpQmpSerdesCommon[i].offset, kBaldurDpQmpSerdesCommon[i].value);
@@ -1335,7 +1784,6 @@ class BaldurDpEngine {
     hal_->wrQmp(kQmpDpTxB + kTxEmpPost1Lvl, empReg);
 
     // qmp_v456_configure_dp_phy
-    const bool reverse = (port_.orientation == 1);
     hal_->wrQmp(kQmpDpPhy + kDpPhyCfg1, 0x0fu);
 
     uint32_t pdCtl = kPdPwrdn | kPdAux | kPdPll | kPdClamp;
@@ -1355,13 +1803,33 @@ class BaldurDpEngine {
     hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x09u);
     hal_->wrQmp(kQmpDpSerdes + kSerdesResetSmCntrl, 0x20u);
 
-    if (!pollQmpMask(kQmpDpSerdes + kSerdesCReadyStatus, kCReady)) { lastPhyStage_ = 2; return false; }
-    if (!pollQmpMask(kQmpDpSerdes + kSerdesCmnStatus, kCmnFreqDone)) { lastPhyStage_ = 3; return false; }
-    if (!pollQmpMask(kQmpDpSerdes + kSerdesCmnStatus, kCmnPllLocked)) { lastPhyStage_ = 4; return false; }
+    if (!pollQmpMask(kQmpDpSerdes + kSerdesCReadyStatus, kCReady)) {
+      lastPhyStage_ = 2;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
+    if (!pollQmpMask(kQmpDpSerdes + kSerdesCmnStatus, kCmnFreqDone)) {
+      lastPhyStage_ = 3;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
+    if (!pollQmpMask(kQmpDpSerdes + kSerdesCmnStatus, kCmnPllLocked)) {
+      lastPhyStage_ = 4;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
 
     hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x19u);
-    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyTsyncDone)) { lastPhyStage_ = 5; return false; }
-    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyReady)) { lastPhyStage_ = 6; return false; }
+    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyTsyncDone)) {
+      lastPhyStage_ = 5;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
+    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyReady)) {
+      lastPhyStage_ = 6;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
 
     // qmp_v4_configure_dp_phy lane bias / high-Z / polarity
     uint32_t bias0 = 0x3fu, bias1 = 0x3fu, drvr0 = 0x10u, drvr1 = 0x10u;
@@ -1382,7 +1850,11 @@ class BaldurDpEngine {
     hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x18u);
     hal_->delayUs(2000);
     hal_->wrQmp(kQmpDpPhy + kDpPhyCfg, 0x19u);
-    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyReady)) { lastPhyStage_ = 7; return false; }
+    if (!pollQmpMask(kQmpDpPhy + kDpPhyStatus, kPhyReady)) {
+      lastPhyStage_ = 7;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
 
     hal_->wrQmp(kQmpDpTxA + kTxPolInv, 0x0au);
     hal_->wrQmp(kQmpDpTxB + kTxPolInv, 0x0au);
@@ -1392,14 +1864,51 @@ class BaldurDpEngine {
     hal_->wrQmp(kQmpDpTxB + kTxEmpPost1Lvl, empReg);
 
     // Enable DISPCC DPTX0 link clocks sourced from DP0_PHY_PLL_LINK_CLK (parent map 8: src 1).
-    if (!configureDispRcg(kCcDpLinkRcg, kRcgSrcDp0Link, 0u, false)) { lastPhyStage_ = 8; return false; }
-    if (!enableDispCbcr(kCcDpLink) || !enableDispCbcr(kCcDpLinkIntf)) { lastPhyStage_ = 8; return false; }
+    if (!configureDispRcg(kCcDpLinkRcg, kRcgSrcDp0Link, 0u, false)) {
+      lastPhyStage_ = 8;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
+    if (!enableDispCbcr(kCcDpLink)) {
+      lastPhyStage_ = 8;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
     enabledLinkClks_ = true;
+    if (!enableDispCbcr(kCcDpLinkIntf)) {
+      lastPhyStage_ = 8;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
 
-    if (!readClockGates().canAccessDpLink()) { lastPhyStage_ = 8; return false; }
+    if (!readClockGates().canAccessDpLink()) {
+      lastPhyStage_ = 8;
+      capturePhyDump(rateKhz, lanes, false);
+      return false;
+    }
     lastPhyStage_ = 0;
 
-    // Configure DP controller mainlink, lane mapping & safe-to-exit level before link training patterns.
+    // Pulse DP_SW_RESET (DP_AHB + 0x10) WHILE DPTX0_LINK + DPTX0_LINK_INTF clocks are running
+    // (matches stock SM8850 msm_drm.ko dp_ctrl_setup_main_link -> dp_catalog_ctrl_reset) so
+    // synchronous link-domain datapath FSMs reset cleanly from prior Plug #1 stream/PUSH_IDLE state.
+    pulseDpControllerSwReset();
+    if ((hal_->rdDpAux(kAuxCtrl) & kAuxCtrlEnable) == 0u) {
+      hal_->wrDpAux(kAuxTimeoutCount, 0xffffu);
+      hal_->wrDpAux(kAuxLimits, 0xffffu);
+      hal_->wrDpAux(kAuxCtrl, hal_->rdDpAux(kAuxCtrl) | kAuxCtrlEnable);
+    }
+
+    // Clear stale stream registers before programming mainlink, lane mapping & safe-to-exit level.
+    hal_->wrDpLink(kLinkStateCtrl, 0u);
+    hal_->wrDpLink(kLinkMisc, 0u);
+    hal_->wrDpLink(kLinkMvid, 0u);
+    hal_->wrDpLink(kLinkNvid, 0u);
+    hal_->wrDpLink(kLinkTotalHorVer, 0u);
+    hal_->wrDpLink(kLinkActiveHorVer, 0u);
+    hal_->wrDpLink(kLinkValidBoundary, 0u);
+    hal_->wrDpLink(kLinkTu, 0u);
+    hal_->wrDpLink(kLinkValidBoundary2, 0u);
+
     hal_->wrDpLink(kLinkLaneMap, 0xe4u); // identity map: 0->0, 1->1, 2->2, 3->3
     uint32_t cfg = (2u << kCfgLsclkDivShift) | ((lanes - 1u) << kCfgLanesShift) |
                    kCfgProgressive | kCfgStaticDynCn | kCfgSyncAsync;
@@ -1410,16 +1919,21 @@ class BaldurDpEngine {
     const uint32_t curLevels = hal_->rdDpLink(kLinkLevels);
     hal_->wrDpLink(kLinkLevels, (curLevels & 0xfe0u) | safeToExitLevel);
 
-    uint32_t ml = hal_->rdDpLink(kLinkMainlinkCtrl) & ~(kMainlinkReset | kMainlinkEnable | kMainlinkFlushSdePeriph);
+    // Stock SM8850 msm_drm.ko dp_catalog_ctrl_config_ctrl -> dp_catalog_ctrl_mainlink_ctrl:
+    // assert FB_BOUNDARY_SEL (BIT 25) before pulsing MAINLINK_RESET (BIT 1) and MAINLINK_ENABLE (BIT 0).
+    uint32_t ml = (hal_->rdDpLink(kLinkMainlinkCtrl) & ~(kMainlinkReset | kMainlinkEnable | kMainlinkFlushSdePeriph)) |
+                  kMainlinkFbBoundarySel;
     hal_->wrDpLink(kLinkMainlinkCtrl, ml);
     hal_->wrDpLink(kLinkMainlinkCtrl, ml | kMainlinkReset);
     hal_->wrDpLink(kLinkMainlinkCtrl, ml);
-    // Stock SM8850 msm_drm.ko dp_catalog_ctrl_config_ctrl sets FB_BOUNDARY_SEL (BIT 25) without BIT(24:23).
-    hal_->wrDpLink(kLinkMainlinkCtrl, ml | kMainlinkEnable | kMainlinkFbBoundarySel);
+    hal_->wrDpLink(kLinkMainlinkCtrl, ml | kMainlinkEnable);
 
     trainedPhyRateKhz_ = rateKhz;
     trainedPhyLanes_ = lanes;
     linkPowered_ = true;
+    if (!phyDumpCapturedThisPlug_) {
+      capturePhyDump(rateKhz, lanes, false);
+    }
     return true;
   }
 
@@ -1444,11 +1958,22 @@ class BaldurDpEngine {
       case DpTrainingPattern::Tps4: bit = kStateTps4; break;
     }
     hal_->wrDpLink(kLinkStateCtrl, bit);
+    bool ready = (bit == 0u);
     if (bit) {
       const uint32_t readyBit = bit << kMainlinkReadyTrainShift;
       for (unsigned i = 0; i < 200; ++i) {
-        if (hal_->rdDpLink(kLinkMainlinkReady) & readyBit) break;
+        if (hal_->rdDpLink(kLinkMainlinkReady) & readyBit) {
+          ready = true;
+          break;
+        }
         hal_->delayUs(50);
+      }
+    }
+    if (pattern == DpTrainingPattern::Tps1) {
+      if (ready) trainDiag_.tps1Ready = true;
+      if (!phyDumpCapturedThisPlug_) {
+        capturePhyDump(trainedPhyRateKhz_, trainedPhyLanes_, ready);
+        phyDumpCapturedThisPlug_ = true;
       }
     }
   }
@@ -1586,6 +2111,7 @@ class BaldurDpEngine {
       hal_->wrDpLink(kLinkStateCtrl, 0u);
     }
     if (g.mdssGdscOn() && enabledPixel0Clk_) {
+      phyDump_.pixel0RcgParkOk = parkDispRcgToTcxo(kCcDpPixel0Rcg);
       disableDispCbcr(kCcDpPixel0);
       enabledPixel0Clk_ = false;
     }
@@ -2181,12 +2707,18 @@ class BaldurDpEngine {
   uint32_t generation_ = 0;
   uint32_t streamStartCount_ = 0;
   ActiveStreamSnapshot lastActive_{};
+  TrainDiagSnapshot trainDiag_{};
+  PhyDumpSnapshot phyDump_{};
+  bool phyDumpCapturedThisPlug_ = false;
   uint8_t edidRaw_[kEdidMaxBlocks * kEdidBlockBytes] = {};
   uint32_t edidBytes_ = 0;
   uint32_t dpHwVersion_ = 0;
   uint32_t trainedPhyRateKhz_ = 0;
   unsigned trainedPhyLanes_ = 0;
   bool auxReady_ = false;
+  bool qmpDpPowered_ = false;
+  bool sinkD0Woken_ = false;
+  bool inTrainRetry_ = false;
   bool linkPowered_ = false;
   bool fsaSwitchedToDp_ = false;
   bool enabledAuxClk_ = false;

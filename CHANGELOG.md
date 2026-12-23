@@ -1,5 +1,25 @@
 # 更新日志 (Changelog)
 
+## [v0.2.5] - 2026-12-24
+
+### 已实机验证的新增功能与修复
+- **OpenGL-over-Metal 3D 硬件加速 (`Sm8750Gpu` + `BaldurMetalGL.bundle`)**：
+  - 在 `AGXAccelerator` 中实现苹果 `IOGPUSurfaceMTL`（`type=0x20`，selector `0..18`）与轻量级 GL Surface Broker（`type=0`，`Query`/`Attach`/`Present`/`Unreg` + `IOSurface` 锁定刷新 seed），打通 OpenGL 渲染缓冲与 `WindowServer` 的零拷贝共享，零 GPU SMMU 额外开销；
+  - 在 `BaldurMetalGL.bundle` 中新增 5 阶段实时 `llvm::Module` AIR 元数据清洗器（对照 `NativeAdrenoMetal` 提取完整白名单：剥离 `!gld.plugin_info`、将 `!air.language_version` 规范化为 `Metal 2.4.0`、过滤 `!air.compile_options` 中的 `air.compile.native_double_disable` 与 `!llvm.module.flags` 未知项）并补齐 `NBRenderPipelineReflection` / `NBComputePipelineReflection` / `NBArgument` 的 `performanceStatistics` 等全部 `createMapping` 所需 SPI；
+  - 实机验证 **CorelDRAW 2026 3D 视口在 Adreno 840v2 上正常硬件渲染、零崩溃**。
+- **USB-C DP / HDMI 外接显示与热插拔 (`Sm8750Dp` + `NativeGopDisplay`)**：
+  - 对照 SM8850 原厂 `msm_drm.ko` / `phy-qcom-qmp-combo.ko` / `dispcc-canoe.ko` 修复拔出重插链路的 5 处硬件状态机问题：带电 `LINK` 时钟下触发 `DP_AHB + kAhbSwReset`、按原厂顺序复位 `DP_COM_SW_RESET` 与 `POWER_DOWN`、关 CBCR 前先将 `LINK`/`PIXEL0` RCG 停泊回 TCXO、拔出与重训前归零 QMP `TXA`/`TXB` 驱动并配置 `DP_PHY + 0xc8`、补齐 `DPCD 0x600 = D0` 唤醒与 `TPS4 → TPS3 → TPS2` EQ 回退；
+  - 修复 `NativeGopDisplay` 外接屏断开时排空残留 swap 队列与重连时即时恢复 VBL；
+  - 实机验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂输出** 以及 **拔出 → 重插一次锁相热插拔恢复**。
+- **隐私与安全性「仍要打开」授权修复 (`KeyStoreStandIn` / `ARMPlatformStandIn`)**：
+  - 修复 `acmAddPasscodeValidated2()` 未设置 `ACMCredential` 头部 `+12` 偏移 `SUID` 导致被 `AppleCredentialManager::_findValidCredential` 以 `SUID=0 != credSetSUID=501` 拒绝的问题，对齐苹果 `Util_AllocCredential` 设为 `kAcmSuidAny (0xffffffff)`；
+  - 实机验证「隐私与安全性 → 仍要打开」输入一次登录密码即可直接放行。
+- **Android 端无损自动分区脚本 (`tools/baldur-partition.sh`)**：
+  - 新增纯 POSIX/Android `mksh` 自动分区脚本（直接调用系统自带 `sgdisk`，支持原厂 ZUI 与 ColorOS 17、256G/512G 双容量，默认干跑 + GPT 自动备份 + `--revert` 回滚），默认分配 129 GiB `macos` 分区。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 本版仅更新 `macos_esp` 镜像（`boot_b` UEFI 沿用 `v0.2.4` 同版）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.4] - 2026-12-23
 
 ### 已实机验证的新增功能与修复

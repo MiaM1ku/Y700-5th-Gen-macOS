@@ -11,6 +11,7 @@
 #include "BaldurGen8Regs.h"
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
+#include "BaldurGlSurface.h"
 #include "Sm8750Gpu/adreno830/NativeAdrenoABI.h"
 
 using namespace opd2515_power;
@@ -202,12 +203,85 @@ static void testAbiParityAndRegs() {
     assert(opd2515_gen8::CP_INTERRUPT_STATUS_MASK_PIPE   == 0x008b8u);
 }
 
+static void testGlSurfaceWireAndLayout() {
+    using namespace baldur_gl_surface;
+
+    // 1. GL drawable index -> kernel buffer slot mapping (IOGPUSurfaceMTL exact parity)
+    assert(convertGlIndexToSlot(kGlIdxBack) == 1);
+    assert(convertGlIndexToSlot(kGlIdxFront) == 0);
+    assert(convertGlIndexToSlot(kGlIdxFrontLegacy) == 0);
+    assert(convertGlIndexToSlot(2u) == -1);
+    assert(convertGlIndexToSlot(0xffffffffu) == -1);
+
+    // 2. Color-depth mode decoding (SetIDMode strict vs broker non-strict)
+    uint32_t bpp = 0u, fourcc = 0u;
+    assert(!decodeColorDepthMode(0x04u, true, &bpp, &fourcc));    // missing windowed bit 0x20
+    assert(!decodeColorDepthMode(0x4004u, true, &bpp, &fourcc));  // missing windowed bit 0x20
+    assert(!decodeColorDepthMode(0x25u, true, &bpp, &fourcc));    // unknown depth 5
+    assert(decodeColorDepthMode(0x4020u, true, &bpp, &fourcc) && bpp == 4u && fourcc == 0x42475241u);
+    assert(decodeColorDepthMode(0x4023u, true, &bpp, &fourcc) && bpp == 2u && fourcc == 0x35353531u);
+    assert(decodeColorDepthMode(0x4024u, true, &bpp, &fourcc) && bpp == 4u && fourcc == 0x42475241u);
+    assert(decodeColorDepthMode(0x402au, true, &bpp, &fourcc) && bpp == 4u && fourcc == 0x42475241u);
+    assert(decodeColorDepthMode(0x402bu, true, &bpp, &fourcc) && bpp == 8u && fourcc == 0x6c363472u);
+    assert(decodeColorDepthMode(0x402cu, true, &bpp, &fourcc) && bpp == 8u && fourcc == 0x52476841u);
+    assert(decodeColorDepthMode(0x402du, true, &bpp, &fourcc) && bpp == 16u && fourcc == 0x52476641u);
+    assert(decodeColorDepthMode(0x402fu, true, &bpp, &fourcc) && bpp == 4u && fourcc == 0x6c313072u);
+    assert(decodeColorDepthMode(0x00u, false, &bpp, &fourcc) && bpp == 4u && fourcc == 0x42475241u);
+
+    // 3. 256B-row / 4-row-height buffer layout + bounds validation
+    SurfaceBufferLayout lay{};
+    assert(computeBufferLayout(300u, 200u, 4u, 0x42475241u, &lay));
+    assert(lay.width == 300u && lay.height == 200u && lay.bytesPerRow == 1280u && lay.allocSize == 1280ULL * 200ULL);
+    assert(computeBufferLayout(513u, 257u, 8u, 0x52476841u, &lay));
+    assert(lay.bytesPerRow == 4352u && lay.allocSize == 4352ULL * 260ULL);
+    assert(computeBufferLayout(0u, 0u, 4u, 0x42475241u, &lay) && lay.width == 1u && lay.height == 1u && lay.allocSize == 1024ULL);
+    assert(!computeBufferLayout(16385u, 100u, 4u, 0x42475241u, &lay));
+    assert(!computeBufferLayout(100u, 100u, 0u, 0x42475241u, &lay));
+
+    // 4. IOAccelDeviceRegion parser
+    ParsedRegion pr{};
+    assert(parseDeviceRegion(nullptr, 0u, 0ULL, &pr) && pr.empty);
+    struct { AccelDeviceRegionHdr hdr; AccelBounds r[1]; } rgn1 = {
+        { 1u, { 0, 0, 1200, 800 } }, { { 10, 20, 640, 480 } }
+    };
+    assert(parseDeviceRegion(&rgn1, sizeof(rgn1), 0ULL, &pr) && !pr.empty &&
+           pr.boundsW == 1200u && pr.boundsH == 800u && pr.clipW == 1200u && pr.clipH == 800u);
+    assert(parseDeviceRegion(&rgn1, sizeof(rgn1), 0x10000ULL, &pr) && !pr.empty &&
+           pr.boundsW == 1200u && pr.boundsH == 800u && pr.clipW == 640u && pr.clipH == 480u);
+    // Zero bounds clamp to 1x1; negative or mismatched num_rects rejected
+    AccelDeviceRegionHdr rgnZero = { 0u, { 0, 0, 0, 0 } };
+    assert(parseDeviceRegion(&rgnZero, sizeof(rgnZero), 0ULL, &pr) && !pr.empty && pr.boundsW == 1u && pr.boundsH == 1u);
+    AccelDeviceRegionHdr rgnNeg = { 0u, { 0, 0, -5, 10 } };
+    assert(!parseDeviceRegion(&rgnNeg, sizeof(rgnNeg), 0ULL, &pr));
+    AccelDeviceRegionHdr rgnBadCnt = { 3u, { 0, 0, 100, 100 } };
+    assert(!parseDeviceRegion(&rgnBadCnt, sizeof(rgnBadCnt), 0ULL, &pr));
+    assert(!parseDeviceRegion(&rgnZero, 8u, 0ULL, &pr));
+
+    // 5. 88-byte IOAccelSurfaceInformation packing (IOGPUSurfaceMTL::surface_lock_options parity)
+    AccelSurfaceInfo info{};
+    fillAccelSurfaceInfo(&info, false, false, 800u, 600u, 0x4024u);
+    assert(info.address[0] == 0ULL && info.rowBytes == 0u && info.width == 800u && info.height == 600u && info.pixelFormat == 4u);
+
+    fillAccelSurfaceInfo(&info, true, false, 800u, 600u, 0x4024u);
+    assert(info.address[0] == kGlInfoMagicAddr0 && info.rowBytes == kGlInfoMagicRowBytes &&
+           info.address[2] == 1ULL && info.address[3] == 0x800ULL);
+
+    fillAccelSurfaceInfo(&info, false, true, 800u, 600u, 0x4024u);
+    assert(info.address[0] == kGlInfoMagicAddr0 && info.rowBytes == kGlInfoMagicRowBytes &&
+           info.address[2] == 0ULL && info.address[3] == 0x400ULL);
+
+    fillAccelSurfaceInfo(&info, true, true, 800u, 600u, 0x402cu);
+    assert(info.address[0] == kGlInfoMagicAddr0 && info.rowBytes == kGlInfoMagicRowBytes &&
+           info.address[2] == 0ULL && info.address[3] == 0xc00ULL && info.pixelFormat == 0x0cu);
+}
+
 int main() {
     testSpeedBinAndOppTables();
     testBusTableAndAcdPacking();
     testTsens5AndThermalPolicy();
     testDcvsAndBwDcvsOnSm8850();
     testAbiParityAndRegs();
-    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2)");
+    testGlSurfaceWireAndLayout();
+    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20)");
     return 0;
 }

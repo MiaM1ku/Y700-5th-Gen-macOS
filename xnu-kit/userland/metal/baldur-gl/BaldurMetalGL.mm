@@ -71,6 +71,8 @@ static bool gBrokerTried = false;
 static constexpr uint32_t kGlSelBrokerQuery = 20u;
 static constexpr uint32_t kGlSelBrokerRegPorts = 21u;
 static constexpr uint32_t kGlSelBrokerUnreg = 22u;
+static constexpr uint32_t kGlSelBrokerAttach = 23u;
+static constexpr uint32_t kGlSelBrokerPresent = 24u;
 
 using AirLibraryFallbackFn = id (*)(const void *, size_t);
 static AirLibraryFallbackFn gAirLibraryFallback = nullptr;
@@ -80,9 +82,12 @@ static io_connect_t baldurBrokerConnect() {
     if (!gBrokerConn && !gBrokerTried && gAccelPort != 0) {
         gBrokerTried = true;
         io_connect_t conn = 0;
-        if (IOServiceOpen(gAccelPort, mach_task_self(), 0u, &conn) == KERN_SUCCESS && conn) {
+        const kern_return_t kr = IOServiceOpen(gAccelPort, mach_task_self(), 0u, &conn);
+        if (kr == KERN_SUCCESS && conn) {
             gBrokerConn = conn;
         }
+        os_log(baldurGlLog(), "BaldurMetalGL: broker connect proc=%{public}s kr=0x%x conn=0x%x",
+               getprogname() ?: "?", (unsigned)kr, (unsigned)gBrokerConn);
     }
     io_connect_t out = gBrokerConn;
     os_unfair_lock_unlock(&gBrokerLock);
@@ -133,12 +138,57 @@ struct GlirCodegenAPI {
     void *(*llvmGetNextFn)(void *fn);
     int (*llvmIsDecl)(void *fn);
     const char *(*llvmGetName)(void *val);
+    void *(*llvmGetFirstNamedMD)(void *mod);
+    void *(*llvmGetNextNamedMD)(void *nmd);
+    const char *(*llvmGetNamedMDName)(void *nmd, size_t *nameLen);
+    void *(*llvmGetNamedMD)(void *mod, const char *name, size_t nameLen);
+    unsigned (*llvmGetNamedMDNumOps)(void *mod, const char *name);
+    void (*llvmGetNamedMDOps)(void *mod, const char *name, void **dest);
+    void (*llvmAddNamedMDOp)(void *mod, const char *name, void *val);
+    unsigned (*llvmGetMDNodeNumOps)(void *val);
+    void (*llvmGetMDNodeOps)(void *val, void **dest);
+    const char *(*llvmGetMDString)(void *val, unsigned *len);
+    void *(*llvmIsAMDNode)(void *val);
+    void *(*llvmIsAMDString)(void *val);
+    void *(*llvmIsAConstantInt)(void *val);
+    void *(*llvmMDStringInCtx)(void *ctx, const char *str, unsigned slen);
+    void *(*llvmMDNodeInCtx)(void *ctx, void **vals, unsigned count);
+    void *(*llvmInt32TypeInCtx)(void *ctx);
+    void *(*llvmConstInt)(void *intTy, unsigned long long n, int signExtend);
+    void (*llvmEraseNamedMD)(void *mod, void *nmd);
+    void (*llvmNamedMDEraseFromParent)(void *nmd);
+    char *(*llvmPrintMod)(void *mod);
+    void (*llvmDisposeMsg)(char *msg);
     void *(*gldGenPR)(void *ctx, const void *glir, size_t glirLen,
                       const void *plugin, size_t pluginLen,
                       void **outRet, size_t *outRetLen);
     void *(*glesGen)(void *ctx, const void *glir, size_t glirLen);
     bool llvmReady;
 };
+
+static baldur_metal_gl::LlvmMetadataOps makeLlvmMetadataOps(const GlirCodegenAPI &api) {
+    baldur_metal_gl::LlvmMetadataOps ops{};
+    ops.getFirstNamedMD = api.llvmGetFirstNamedMD;
+    ops.getNextNamedMD = api.llvmGetNextNamedMD;
+    ops.getNamedMDName = api.llvmGetNamedMDName;
+    ops.getNamedMD = api.llvmGetNamedMD;
+    ops.getNamedMDNumOps = api.llvmGetNamedMDNumOps;
+    ops.getNamedMDOps = api.llvmGetNamedMDOps;
+    ops.addNamedMDOp = api.llvmAddNamedMDOp;
+    ops.getMDNodeNumOps = api.llvmGetMDNodeNumOps;
+    ops.getMDNodeOps = api.llvmGetMDNodeOps;
+    ops.getMDString = api.llvmGetMDString;
+    ops.isAMDNode = api.llvmIsAMDNode;
+    ops.isAMDString = api.llvmIsAMDString;
+    ops.isAConstantInt = api.llvmIsAConstantInt;
+    ops.mdStringInContext = api.llvmMDStringInCtx;
+    ops.mdNodeInContext = api.llvmMDNodeInCtx;
+    ops.int32TypeInContext = api.llvmInt32TypeInCtx;
+    ops.constInt = api.llvmConstInt;
+    ops.eraseNamedMD = api.llvmEraseNamedMD;
+    ops.nmdEraseFromParent = api.llvmNamedMDEraseFromParent;
+    return ops;
+}
 
 static void *glirStackTrampoline(void *arg) {
     @autoreleasepool {
@@ -241,15 +291,41 @@ static const GlirCodegenAPI &glirCodegenAPI() {
                 sApi.llvmGetNextFn = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMGetNextFunction"));
                 sApi.llvmIsDecl = reinterpret_cast<int (*)(void *)>(dlsym(candLlvm, "LLVMIsDeclaration"));
                 sApi.llvmGetName = reinterpret_cast<const char *(*)(void *)>(dlsym(candLlvm, "LLVMGetValueName"));
+                sApi.llvmGetFirstNamedMD = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMGetFirstNamedMetadata"));
+                sApi.llvmGetNextNamedMD = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMGetNextNamedMetadata"));
+                sApi.llvmGetNamedMDName = reinterpret_cast<const char *(*)(void *, size_t *)>(dlsym(candLlvm, "LLVMGetNamedMetadataName"));
+                sApi.llvmGetNamedMD = reinterpret_cast<void *(*)(void *, const char *, size_t)>(dlsym(candLlvm, "LLVMGetNamedMetadata"));
+                sApi.llvmGetNamedMDNumOps = reinterpret_cast<unsigned (*)(void *, const char *)>(dlsym(candLlvm, "LLVMGetNamedMetadataNumOperands"));
+                sApi.llvmGetNamedMDOps = reinterpret_cast<void (*)(void *, const char *, void **)>(dlsym(candLlvm, "LLVMGetNamedMetadataOperands"));
+                sApi.llvmAddNamedMDOp = reinterpret_cast<void (*)(void *, const char *, void *)>(dlsym(candLlvm, "LLVMAddNamedMetadataOperand"));
+                sApi.llvmGetMDNodeNumOps = reinterpret_cast<unsigned (*)(void *)>(dlsym(candLlvm, "LLVMGetMDNodeNumOperands"));
+                sApi.llvmGetMDNodeOps = reinterpret_cast<void (*)(void *, void **)>(dlsym(candLlvm, "LLVMGetMDNodeOperands"));
+                sApi.llvmGetMDString = reinterpret_cast<const char *(*)(void *, unsigned *)>(dlsym(candLlvm, "LLVMGetMDString"));
+                sApi.llvmIsAMDNode = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMIsAMDNode"));
+                sApi.llvmIsAMDString = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMIsAMDString"));
+                sApi.llvmIsAConstantInt = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMIsAConstantInt"));
+                sApi.llvmMDStringInCtx = reinterpret_cast<void *(*)(void *, const char *, unsigned)>(dlsym(candLlvm, "LLVMMDStringInContext"));
+                sApi.llvmMDNodeInCtx = reinterpret_cast<void *(*)(void *, void **, unsigned)>(dlsym(candLlvm, "LLVMMDNodeInContext"));
+                sApi.llvmInt32TypeInCtx = reinterpret_cast<void *(*)(void *)>(dlsym(candLlvm, "LLVMInt32TypeInContext"));
+                sApi.llvmConstInt = reinterpret_cast<void *(*)(void *, unsigned long long, int)>(dlsym(candLlvm, "LLVMConstInt"));
+                sApi.llvmEraseNamedMD = reinterpret_cast<void (*)(void *, void *)>(
+                    dlsym(candLlvm, "_ZN4llvm6Module18eraseNamedMetadataEPNS_11NamedMDNodeE"));
+                sApi.llvmNamedMDEraseFromParent = reinterpret_cast<void (*)(void *)>(
+                    dlsym(candLlvm, "_ZN4llvm11NamedMDNode15eraseFromParentEv"));
+                sApi.llvmPrintMod = reinterpret_cast<char *(*)(void *)>(dlsym(candLlvm, "LLVMPrintModuleToString"));
+                sApi.llvmDisposeMsg = reinterpret_cast<void (*)(char *)>(dlsym(candLlvm, "LLVMDisposeMessage"));
                 sApi.gldGenPR = genPR;
                 sApi.glesGen = genGles;
                 sApi.llvmReady = true;
                 break;
             }
         }
-        os_log(baldurGlLog(), "BaldurMetalGL: GLIR codegen ready=%d ver=%{public}s gldPR=%d gles=%d",
+        const baldur_metal_gl::LlvmMetadataOps mdOps = makeLlvmMetadataOps(sApi);
+        os_log(baldurGlLog(), "BaldurMetalGL: GLIR codegen ready=%d ver=%{public}s gldPR=%d gles=%d mdErase=%d mdSanitize=%d irPrint=%d",
                sApi.llvmReady ? 1 : 0, matchedVer.empty() ? "unversioned" : matchedVer.c_str(),
-               sApi.gldGenPR ? 1 : 0, sApi.glesGen ? 1 : 0);
+               sApi.gldGenPR ? 1 : 0, sApi.glesGen ? 1 : 0,
+               mdOps.canEraseNamed() ? 1 : 0, mdOps.canSanitizeContents() ? 1 : 0,
+               (sApi.llvmPrintMod && sApi.llvmDisposeMsg) ? 1 : 0);
     });
     return sApi;
 }
@@ -258,6 +334,7 @@ static const GlirCodegenAPI &glirCodegenAPI() {
 // and pipeline reflection objects.
 static char kPluginReturnDataKey;
 static char kRetainedLibraryKey;
+static char kDebugIrMetaKey;
 static char kVertexPluginReturnKey;
 static char kFragmentPluginReturnKey;
 static char kComputePluginReturnKey;
@@ -269,13 +346,21 @@ static NSData *getPluginReturnData(id obj) {
     return objc_getAssociatedObject(obj, &kPluginReturnDataKey);
 }
 
-static void attachPluginReturnData(id fn, NSData *retData, id<MTLLibrary> lib) {
+static NSString *getDebugIrMeta(id obj) {
+    if (!obj) return nil;
+    return objc_getAssociatedObject(obj, &kDebugIrMetaKey);
+}
+
+static void attachPluginReturnData(id fn, NSData *retData, id<MTLLibrary> lib, NSString *debugIrMeta = nil) {
     if (!fn) return;
     if (retData) {
         objc_setAssociatedObject(fn, &kPluginReturnDataKey, retData, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (lib) {
         objc_setAssociatedObject(fn, &kRetainedLibraryKey, lib, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (debugIrMeta) {
+        objc_setAssociatedObject(fn, &kDebugIrMetaKey, debugIrMeta, OBJC_ASSOCIATION_COPY_NONATOMIC);
     }
 }
 
@@ -284,16 +369,41 @@ static id<MTLFunction> createNbFunctionFromAir(id<MTLDevice> device,
                                                size_t bcLen,
                                                NSString *resolvedName,
                                                MTLFunctionType fnType,
-                                               NSData *pluginReturnData) {
+                                               NSData *pluginReturnData,
+                                               NSString *debugIrMeta = nil) {
     if (!device || !bcPtr || bcLen < 4u) return nil;
+
+    // Layer 2 safety net: strip any non-AIR module-level named metadata (e.g. `!gld.plugin_info`)
+    // from serialized LLVM bitcode in-place so metal2vulkan never hits `Abi(UnknownKey)`.
+    std::vector<uint8_t> scrubbedBc;
+    std::vector<std::string> strippedNames;
+    const uint8_t *effPtr = bcPtr;
+    size_t effLen = bcLen;
+    const size_t stripped = baldur_metal_gl::scrubDisallowedAirNamedMetadata(
+        bcPtr, bcLen, scrubbedBc, &strippedNames);
+    if (stripped > 0u && !scrubbedBc.empty()) {
+        effPtr = scrubbedBc.data();
+        effLen = scrubbedBc.size();
+        static std::atomic<int> sScrubLog{0};
+        if (sScrubLog.fetch_add(1) < 12) {
+            std::string joined;
+            for (size_t i = 0u; i < strippedNames.size(); ++i) {
+                if (i > 0u) joined.push_back(',');
+                joined += strippedNames[i];
+            }
+            os_log(baldurGlLog(), "BaldurMetalGL: bitstream scrubbed %zu metadata (%s) for %{public}@",
+                   stripped, joined.c_str(), resolvedName ?: @"?");
+        }
+    }
+
     uint8_t sha[CC_SHA256_DIGEST_LENGTH] = {};
-    CC_SHA256(bcPtr, static_cast<CC_LONG>(bcLen), sha);
+    CC_SHA256(effPtr, static_cast<CC_LONG>(effLen), sha);
 
     std::vector<uint8_t> mtlbBytes;
     id<MTLLibrary> lib = nil;
     NSError *libErr = nil;
     NSError *rawErr = nil;
-    if (baldur_metal_gl::wrapAirBitcodeAsMtlb(bcPtr, bcLen, resolvedName.UTF8String,
+    if (baldur_metal_gl::wrapAirBitcodeAsMtlb(effPtr, effLen, resolvedName.UTF8String,
                                               static_cast<uint32_t>(fnType), sha, mtlbBytes)) {
         dispatch_data_t dd = dispatch_data_create(mtlbBytes.data(), mtlbBytes.size(),
                                                   nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -302,23 +412,30 @@ static id<MTLFunction> createNbFunctionFromAir(id<MTLDevice> device,
     if (!lib) {
         // Fallback: NativeAdrenoMetal's _nmb_library_new -> metal2vulkan also accepts raw AIR bitcode
         // (BC\xC0\xDE or 0x0B17C0DE) directly through [device newLibraryWithData:error:].
-        dispatch_data_t rawDd = dispatch_data_create(bcPtr, bcLen,
+        dispatch_data_t rawDd = dispatch_data_create(effPtr, effLen,
                                                      nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         lib = [device newLibraryWithData:rawDd error:&rawErr];
     }
     if (!lib && gAirLibraryFallback) {
-        lib = gAirLibraryFallback(bcPtr, bcLen);
+        lib = gAirLibraryFallback(effPtr, effLen);
     }
     if (!lib) {
         static std::atomic<int> sLogCount{0};
         if (sLogCount.fetch_add(1) < 32) {
             uint32_t magic = 0u;
-            memcpy(&magic, bcPtr, 4u);
+            memcpy(&magic, effPtr, 4u);
             os_log_error(baldurGlLog(),
                          "BaldurMetalGL: AIR->NBLibrary failed for %{public}@ (bc=%zu magic=0x%08x): mtlb=%{public}@ raw=%{public}@",
-                         resolvedName ?: @"?", bcLen, magic,
+                         resolvedName ?: @"?", effLen, magic,
                          libErr.localizedDescription ?: @"nil",
                          rawErr.localizedDescription ?: @"nil");
+            if (debugIrMeta.length > 0) {
+                static std::atomic<int> sLibIrLog{0};
+                if (sLibIrLog.fetch_add(1) < 4) {
+                    os_log_error(baldurGlLog(), "BaldurMetalGL: failed AIR meta for %{public}@:\n%{public}@",
+                                 resolvedName ?: @"?", debugIrMeta);
+                }
+            }
         }
         return nil;
     }
@@ -341,7 +458,7 @@ static id<MTLFunction> createNbFunctionFromAir(id<MTLDevice> device,
         }
         return nil;
     }
-    attachPluginReturnData(fn, pluginReturnData, lib);
+    attachPluginReturnData(fn, pluginReturnData, lib, debugIrMeta);
     return fn;
 }
 
@@ -407,6 +524,7 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     static std::mutex sGlirMutex;
     __block NSData *airBitcode = nil;
     __block NSData *outRet = nil;
+    __block NSString *debugIrMeta = nil;
     __block NSString *resolvedName = (fnName.length > 0) ? fnName : ((bitcodeType == 3u) ? @"#main" : @"__main");
     {
         std::lock_guard<std::mutex> guard(sGlirMutex);
@@ -461,6 +579,53 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
                 else if (preferred) resolvedName = preferred;
                 else if (firstDefined) resolvedName = firstDefined;
             }
+            // Layer 1: sanitize live LLVM Module metadata before bitcode serialization so
+            // NativeAdrenoMetal's metal2vulkan AIR parser accepts GLIR shaders cleanly:
+            //   - strip unsupported module-level NamedMDNodes (e.g. !gld.plugin_info)
+            //   - normalize !air.language_version to !{!"Metal", i32 2, i32 4, i32 0}
+            //   - normalize !air.version if missing/malformed
+            //   - filter !air.compile_options to metal2vulkan's 5-option allowlist
+            //   - filter !llvm.module.flags to metal2vulkan's 12-key allowlist
+            // Layer 2 (bitstream scrubber in createNbFunctionFromAir) remains active as fallback.
+            const baldur_metal_gl::LlvmMetadataOps mdOps = makeLlvmMetadataOps(api);
+            baldur_metal_gl::AirSanitizeStats mdStats{};
+            baldur_metal_gl::sanitizeAirModuleMetadata(mdOps, ctx, mod, &mdStats);
+            if (mdStats.anyChange()) {
+                static std::atomic<int> sLlvmSanitizeLog{0};
+                if (sLlvmSanitizeLog.fetch_add(1) < 16) {
+                    auto joinVec = [](const std::vector<std::string> &v) -> std::string {
+                        std::string s;
+                        for (size_t i = 0u; i < v.size(); ++i) {
+                            if (i > 0u) s.push_back(',');
+                            s += v[i];
+                        }
+                        return s.empty() ? "-" : s;
+                    };
+                    os_log(baldurGlLog(),
+                           "BaldurMetalGL: AIR sanitize %{public}@ erased=[%{public}s] langVer=%d(%{public}s->Metal) airVer=%d dropOpts=[%{public}s] dropFlags=[%{public}s]",
+                           resolvedName ?: @"?",
+                           joinVec(mdStats.erasedNamed).c_str(),
+                           mdStats.normalizedLangVer ? 1 : 0,
+                           mdStats.origLangVer.empty() ? "-" : mdStats.origLangVer.c_str(),
+                           mdStats.normalizedAirVer ? 1 : 0,
+                           joinVec(mdStats.droppedCompileOpts).c_str(),
+                           joinVec(mdStats.droppedModuleFlags).c_str());
+                }
+            }
+            // Capture compact post-sanitization IR metadata lines for the first 12 compiled GLIR
+            // functions only (logged exclusively if metal2vulkan PSO/library translation fails).
+            static std::atomic<int> sIrSnapCount{0};
+            if (api.llvmPrintMod && api.llvmDisposeMsg &&
+                sIrSnapCount.load(std::memory_order_relaxed) < 12 &&
+                sIrSnapCount.fetch_add(1, std::memory_order_relaxed) < 12) {
+                if (char *irStr = api.llvmPrintMod(mod)) {
+                    const std::string snip = baldur_metal_gl::extractAirIrMetadataSnippet(irStr, 1536u);
+                    if (!snip.empty()) {
+                        debugIrMeta = [NSString stringWithUTF8String:snip.c_str()];
+                    }
+                    api.llvmDisposeMsg(irStr);
+                }
+            }
             void *mb = api.llvmWriteBC(mod);
             if (mb) {
                 const char *bcStart = api.llvmBufStart(mb);
@@ -486,8 +651,15 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
 
     id<MTLFunction> nbFn = createNbFunctionFromAir(
         device, static_cast<const uint8_t *>(airBitcode.bytes), airBitcode.length,
-        resolvedName, fnType, outRet);
+        resolvedName, fnType, outRet, debugIrMeta);
     if (nbFn) {
+        static std::atomic<int> sOkCount{0};
+        if (sOkCount.fetch_add(1) < 12) {
+            os_log(baldurGlLog(),
+                   "BaldurMetalGL: GLIR->NBFunction ok name=%{public}@ type=%u fn=%lu bc=%zu ret=%zu",
+                   resolvedName ?: @"?", (unsigned)bitcodeType, (unsigned long)fnType,
+                   (size_t)airBitcode.length, (size_t)(outRet ? outRet.length : 0u));
+        }
         std::lock_guard<std::mutex> lock(sCacheLock);
         if (sCache.find(cacheKey) == sCache.end()) {
             if (sCacheOrder.size() >= kMaxCacheEntries) {
@@ -518,8 +690,11 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     uint32_t _surfaceHeight;
     uint32_t _colorDepthMode;
     uint64_t _windowMode;
-    IOSurfaceRef _surfs[2];
+    IOSurfaceRef _surfs[2];         // _surfs[0] = GL idx 0 (BACK=kernel surfs[1]), _surfs[1] = GL idx 1/0x7fffffff (FRONT=kernel surfs[0])
     mach_port_t _ports[2];
+    uint32_t _lookedUpMask;         // bit 0 = kernel slot 0 (FRONT), bit 1 = kernel slot 1 (BACK)
+    uint32_t _reportedLookupMask;
+    bool _sharedWithKernel;
     int32_t _swapInterval;
     int32_t _swapLimit;
     uint32_t _swapRect[4];
@@ -581,6 +756,9 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     _surfaceHeight = 0u;
     _colorDepthMode = 0u;
     _windowMode = 0ULL;
+    _lookedUpMask = 0u;
+    _reportedLookupMask = 0u;
+    _sharedWithKernel = false;
 }
 - (void)dealloc {
     os_unfair_lock_lock(&_lock);
@@ -640,9 +818,31 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     return 0;
 }
 - (int)signalSharedEvent:(id)sharedEvent value:(uint64_t)value operation:(uint64_t)operation {
-    (void)operation;
     if (sharedEvent && [sharedEvent respondsToSelector:@selector(setSignaledValue:)]) {
         [static_cast<id<MTLSharedEvent>>(sharedEvent) setSignaledValue:value];
+    }
+    os_unfair_lock_lock(&_lock);
+    const uint32_t sid = _sid;
+    const uint64_t gen = _regGen;
+    const uint32_t mask = _lookedUpMask ? _lookedUpMask : 3u;
+    const bool shared = _sharedWithKernel;
+    os_unfair_lock_unlock(&_lock);
+
+    if (shared && sid != 0u) {
+        if (io_connect_t conn = baldurBrokerConnect()) {
+            const uint64_t presIn[4] = {
+                static_cast<uint64_t>(sid),
+                gen,
+                operation,
+                static_cast<uint64_t>(mask)
+            };
+            (void)IOConnectCallScalarMethod(conn, kGlSelBrokerPresent, presIn, 4u, nullptr, nullptr);
+        }
+    }
+    static std::atomic<int> sSigLog{0};
+    if (sSigLog.fetch_add(1) < 12) {
+        os_log(baldurGlLog(), "BaldurMetalGL: signalSharedEvent sid=%u val=%llu op=%llu mask=0x%x shared=%d",
+               sid, (unsigned long long)value, (unsigned long long)operation, mask, shared ? 1 : 0);
     }
     return 0;
 }
@@ -663,10 +863,98 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
         os_unfair_lock_unlock(&_lock);
         return 0;
     }
+    if (_sid != 0u && _sid != sid) {
+        [self _clearLocked];
+    }
+
+    io_connect_t conn = baldurBrokerConnect();
+    if (conn) {
+        const uint64_t attachIn[7] = {
+            static_cast<uint64_t>(sid),
+            mode,
+            static_cast<uint64_t>(colorDepthMode),
+            static_cast<uint64_t>(fixedSource),
+            static_cast<uint64_t>(scaledWidth),
+            static_cast<uint64_t>(scaledHeight),
+            _sharedWithKernel ? _regGen : 0ULL
+        };
+        uint64_t attachOut[8] = {};
+        uint32_t outCnt = 8u;
+        const kern_return_t kr = IOConnectCallScalarMethod(
+            conn, kGlSelBrokerAttach, attachIn, 7u, attachOut, &outCnt);
+        if (kr == KERN_SUCCESS && outCnt >= 8u && attachOut[0] > 0ULL && attachOut[1] > 0ULL && attachOut[5] != 0ULL) {
+            const uint32_t effW = static_cast<uint32_t>(attachOut[0]);
+            const uint32_t effH = static_cast<uint32_t>(attachOut[1]);
+            const uint32_t surfW = static_cast<uint32_t>(attachOut[2] ? attachOut[2] : attachOut[0]);
+            const uint32_t surfH = static_cast<uint32_t>(attachOut[3] ? attachOut[3] : attachOut[1]);
+            const uint64_t effMode = attachOut[4] ? attachOut[4] : mode;
+            const uint64_t newGen = attachOut[5];
+            const mach_port_t portIdx0 = static_cast<mach_port_t>(attachOut[6]);
+            const mach_port_t portIdx1 = static_cast<mach_port_t>(attachOut[7]);
+
+            bool updated = (_sharedWithKernel && _regGen == newGen && _surfs[0] != nullptr && _surfs[1] != nullptr);
+            if (!updated && portIdx0 != MACH_PORT_NULL && portIdx1 != MACH_PORT_NULL) {
+                IOSurfaceRef s0 = IOSurfaceLookupFromMachPort(portIdx0);
+                IOSurfaceRef s1 = IOSurfaceLookupFromMachPort(portIdx1);
+                mach_port_deallocate(mach_task_self(), portIdx0);
+                mach_port_deallocate(mach_task_self(), portIdx1);
+                if (s0 != nullptr && s1 != nullptr) {
+                    for (unsigned i = 0; i < 2u; ++i) {
+                        if (_ports[i] != MACH_PORT_NULL) {
+                            mach_port_deallocate(mach_task_self(), _ports[i]);
+                            _ports[i] = MACH_PORT_NULL;
+                        }
+                        if (_surfs[i] != nullptr) {
+                            CFRelease(_surfs[i]);
+                            _surfs[i] = nullptr;
+                        }
+                    }
+                    _surfs[0] = s0;
+                    _surfs[1] = s1;
+                    _lookedUpMask = 0u;
+                    _reportedLookupMask = 0u;
+                    updated = true;
+                } else {
+                    if (s0) CFRelease(s0);
+                    if (s1) CFRelease(s1);
+                }
+            } else if (portIdx0 != MACH_PORT_NULL || portIdx1 != MACH_PORT_NULL) {
+                if (portIdx0 != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), portIdx0);
+                if (portIdx1 != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), portIdx1);
+            }
+
+            if (updated) {
+                _sid = sid;
+                _regGen = newGen;
+                _width = effW;
+                _height = effH;
+                _surfaceWidth = surfW;
+                _surfaceHeight = surfH;
+                _colorDepthMode = colorDepthMode;
+                _windowMode = effMode;
+                _sharedWithKernel = true;
+                static std::atomic<int> sAttachLog{0};
+                if (sAttachLog.fetch_add(1) < 12) {
+                    os_log(baldurGlLog(),
+                           "BaldurMetalGL: setDrawableSurface shared sid=%u %ux%u (surf=%ux%u) mode=0x%llx gen=%llu ids=(%u,%u)",
+                           sid, effW, effH, surfW, surfH, (unsigned long long)effMode, (unsigned long long)newGen,
+                           (unsigned)IOSurfaceGetID(_surfs[0]), (unsigned)IOSurfaceGetID(_surfs[1]));
+                }
+                os_unfair_lock_unlock(&_lock);
+                return 0;
+            }
+        } else {
+            static std::atomic<int> sAttachFailLog{0};
+            if (sAttachFailLog.fetch_add(1) < 8) {
+                os_log_error(baldurGlLog(),
+                             "BaldurMetalGL: brokerAttach failed sid=%u kr=0x%x cnt=%u -> local fallback",
+                             sid, (unsigned)kr, outCnt);
+            }
+        }
+    }
 
     uint32_t kw = 0u, kh = 0u;
     uint64_t kmode = 0ULL;
-    io_connect_t conn = baldurBrokerConnect();
     if (conn) {
         const uint64_t inSid = static_cast<uint64_t>(sid);
         uint64_t out[4] = {};
@@ -757,10 +1045,6 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
             newGen = outGen;
         }
     }
-    if (_sid != 0u && _sid != sid && _regGen != 0ULL && conn) {
-        const uint64_t unregIn[2] = { static_cast<uint64_t>(_sid), _regGen };
-        (void)IOConnectCallScalarMethod(conn, kGlSelBrokerUnreg, unregIn, 2u, nullptr, nullptr);
-    }
     for (unsigned i = 0; i < 2u; ++i) {
         if (_ports[i] != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), _ports[i]);
         if (_surfs[i] != nullptr) CFRelease(_surfs[i]);
@@ -775,18 +1059,58 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
     _surfaceHeight = surfH;
     _colorDepthMode = colorDepthMode;
     _windowMode = effMode;
+    _sharedWithKernel = false;
     os_unfair_lock_unlock(&_lock);
     return 0;
 }
 - (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
     os_unfair_lock_lock(&_lock);
     IOSurfaceRef out = nullptr;
-    const uint64_t slot = (index < 2u) ? index : (index & 1u);
-    if (_surfs[slot] != nullptr) {
-        CFRetain(_surfs[slot]);
-        out = _surfs[slot];
+    uint32_t slotBit = 0u;
+    int arrSlot = -1;
+    if (index == 0ULL) {
+        arrSlot = 0;      // GL idx 0 (BACK) -> kernel surfs[1]
+        slotBit = 2u;
+    } else if (index == 1ULL || index == 0x7fffffffULL) {
+        arrSlot = 1;      // GL idx 1 / 0x7fffffff (FRONT) -> kernel surfs[0]
+        slotBit = 1u;
+    }
+    uint32_t notifySid = 0u;
+    uint64_t notifyGen = 0ULL;
+    uint32_t notifyMask = 0u;
+    const uint32_t curSid = _sid;
+    if (arrSlot >= 0 && _surfs[arrSlot] != nullptr) {
+        CFRetain(_surfs[arrSlot]);
+        out = _surfs[arrSlot];
+        _lookedUpMask |= slotBit;
+        if (_sharedWithKernel && _sid != 0u && _regGen != 0ULL && (_reportedLookupMask & slotBit) == 0u) {
+            _reportedLookupMask |= slotBit;
+            notifySid = _sid;
+            notifyGen = _regGen;
+            notifyMask = _lookedUpMask;
+        }
     }
     os_unfair_lock_unlock(&_lock);
+
+    if (notifySid != 0u) {
+        if (io_connect_t conn = baldurBrokerConnect()) {
+            const uint64_t presIn[4] = {
+                static_cast<uint64_t>(notifySid),
+                notifyGen,
+                0xffffffffULL,
+                static_cast<uint64_t>(notifyMask)
+            };
+            (void)IOConnectCallScalarMethod(conn, kGlSelBrokerPresent, presIn, 4u, nullptr, nullptr);
+        }
+    }
+    static std::atomic<int> sLookupLog{0};
+    if (sLookupLog.fetch_add(1) < 12) {
+        os_log(baldurGlLog(), "BaldurMetalGL: lookupIOSurfaceAtIndex idx=0x%llx sid=%u -> id=%u %zux%zu",
+               (unsigned long long)index, curSid,
+               out ? (unsigned)IOSurfaceGetID(out) : 0u,
+               out ? IOSurfaceGetWidth(out) : 0u,
+               out ? IOSurfaceGetHeight(out) : 0u);
+    }
     return out;
 }
 @end
@@ -877,11 +1201,39 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
 - (NSArray *)vertexArguments { return @[]; }
 - (NSArray *)fragmentArguments { return @[]; }
 - (NSArray *)tileArguments { return @[]; }
+- (NSArray *)objectArguments { return @[]; }
+- (NSArray *)meshArguments { return @[]; }
 - (NSArray *)vertexBindings { return @[]; }
 - (NSArray *)fragmentBindings { return @[]; }
 - (NSArray *)tileBindings { return @[]; }
+- (NSArray *)objectBindings { return @[]; }
+- (NSArray *)meshBindings { return @[]; }
+- (NSArray *)bindings { return @[]; }
+- (NSArray *)vertexBuiltInArguments { return @[]; }
+- (NSArray *)fragmentBuiltInArguments { return @[]; }
+- (NSArray *)tileBuiltInArguments { return @[]; }
+- (NSArray *)objectBuiltInArguments { return @[]; }
+- (NSArray *)meshBuiltInArguments { return @[]; }
+- (NSArray *)postVertexDumpOutputs { return @[]; }
+- (NSUInteger)postVertexDumpStride { return 0; }
+- (NSDictionary *)performanceStatistics { return nil; }
+- (void)setPerformanceStatistics:(NSDictionary *)stats { (void)stats; }
 - (NSData *)vertexPluginReturnData { return _vertexPluginReturnData; }
 - (NSData *)fragmentPluginReturnData { return _fragmentPluginReturnData; }
+- (NSData *)tilePluginReturnData { return nil; }
+- (NSData *)objectPluginReturnData { return nil; }
+- (NSData *)meshPluginReturnData { return nil; }
+- (id)imageBlockDataReturn { return nil; }
+- (id)imageBlockData { return nil; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return nil; }
+- (NSArray *)constantSamplerDescriptors { return nil; }
+- (NSUInteger)traceBufferIndex { return 0; }
+- (NSUInteger)vertexTraceBufferIndex { return 0; }
+- (NSUInteger)fragmentTraceBufferIndex { return 0; }
+- (NSUInteger)tileTraceBufferIndex { return 0; }
+- (NSUInteger)objectTraceBufferIndex { return 0; }
+- (NSUInteger)meshTraceBufferIndex { return 0; }
+- (NSData *)vertexSerializedVertexDescriptor { return nil; }
 - (uint64_t)usageFlags { return 0ULL; }
 @end
 
@@ -893,7 +1245,14 @@ static id<MTLFunction> compileGlirToNbFunction(id<MTLDevice> device,
 @implementation BaldurGLComputePipelineReflection
 - (NSArray *)arguments { return @[]; }
 - (NSArray *)bindings { return @[]; }
+- (NSArray *)builtInArguments { return @[]; }
+- (NSDictionary *)performanceStatistics { return nil; }
+- (void)setPerformanceStatistics:(NSDictionary *)stats { (void)stats; }
 - (NSData *)pluginReturnData { return _pluginReturnData; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return nil; }
+- (NSArray *)constantSamplerDescriptors { return nil; }
+- (NSUInteger)traceBufferIndex { return 0; }
+- (uint64_t)usageFlags { return 0ULL; }
 @end
 
 // ============================================================================
@@ -926,6 +1285,7 @@ static int impGetSurfaceMode(id, SEL, uint64_t *mode, uint32_t *width, uint32_t 
 }
 static void impNoopUInt(id, SEL, NSUInteger) {}
 static void impNoopBool(id, SEL, BOOL) {}
+static void impNoopObj(id, SEL, id) {}
 static void impNoopFloat(id, SEL, float) {}
 static void impNoopFloatBool(id, SEL, float, BOOL) {}
 static void impNoopSamplePos(id, SEL, const MTLSamplePosition *, NSUInteger) {}
@@ -935,7 +1295,15 @@ static NSUInteger impMaxFramebufferStorageBits(id, SEL) { return 512; }
 static BOOL impReturnYes(id, SEL) { return YES; }
 static BOOL impReturnNo(id, SEL) { return NO; }
 static NSUInteger impReturnZero(id, SEL) { return 0; }
+static id impReturnNil(id, SEL) { return nil; }
+static NSArray *impReturnEmptyArray(id, SEL) { return @[]; }
 static uint64_t impUsageFlagsZero(id, SEL) { return 0ULL; }
+static NSUInteger impArgumentIndex(id self, SEL) {
+    if ([self respondsToSelector:@selector(index)]) {
+        return ((NSUInteger (*)(id, SEL))objc_msgSend)(self, @selector(index));
+    }
+    return 0;
+}
 
 static void impSetTriangleFrontBackFillMode(id self, SEL, MTLTriangleFillMode frontMode, MTLTriangleFillMode backMode) {
     (void)backMode;
@@ -1178,6 +1546,34 @@ static id<MTLRenderPipelineState> NS_RETURNS_RETAINED impNewRenderPsoSync(id sel
     NSData *vsRet = desc ? getPluginReturnData(desc.vertexFunction) : nil;
     NSData *fsRet = desc ? getPluginReturnData(desc.fragmentFunction) : nil;
     id<MTLRenderPipelineState> pso = gOrigRenderPsoSync(self, sel, desc, options, reflection, error);
+    if (vsRet || fsRet) {
+        if (pso) {
+            static std::atomic<int> sGlPsoOkLog{0};
+            if (sGlPsoOkLog.fetch_add(1) < 12) {
+                os_log(baldurGlLog(), "BaldurMetalGL: GL renderPSO ok=1 vsRet=%zu fsRet=%zu refl=%d",
+                       (size_t)(vsRet ? vsRet.length : 0u), (size_t)(fsRet ? fsRet.length : 0u),
+                       (reflection && *reflection) ? 1 : 0);
+            }
+        } else {
+            static std::atomic<int> sGlPsoErrLog{0};
+            if (sGlPsoErrLog.fetch_add(1) < 12) {
+                os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO ok=0 vsRet=%zu fsRet=%zu err=%{public}@",
+                             (size_t)(vsRet ? vsRet.length : 0u), (size_t)(fsRet ? fsRet.length : 0u),
+                             (error && *error) ? ((*error).localizedDescription ?: @"?") : @"nil");
+                static std::atomic<int> sGlPsoIrLog{0};
+                if (sGlPsoIrLog.fetch_add(1) < 4) {
+                    NSString *vsMeta = desc ? getDebugIrMeta(desc.vertexFunction) : nil;
+                    NSString *fsMeta = desc ? getDebugIrMeta(desc.fragmentFunction) : nil;
+                    if (vsMeta.length > 0) {
+                        os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO fail VS meta:\n%{public}@", vsMeta);
+                    }
+                    if (fsMeta.length > 0) {
+                        os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO fail FS meta:\n%{public}@", fsMeta);
+                    }
+                }
+            }
+        }
+    }
     if (pso && reflection) {
         attachRenderReflectionPluginData(reflection, vsRet, fsRet);
     }
@@ -1195,6 +1591,8 @@ static void impNewRenderPsoAsync(id self,
     }
     NSData *vsRet = desc ? getPluginReturnData(desc.vertexFunction) : nil;
     NSData *fsRet = desc ? getPluginReturnData(desc.fragmentFunction) : nil;
+    NSString *vsMeta = desc ? getDebugIrMeta(desc.vertexFunction) : nil;
+    NSString *fsMeta = desc ? getDebugIrMeta(desc.fragmentFunction) : nil;
     if (!handler || (!vsRet && !fsRet)) {
         gOrigRenderPsoAsync(self, sel, desc, options, handler);
         return;
@@ -1203,6 +1601,18 @@ static void impNewRenderPsoAsync(id self,
         MTLRenderPipelineReflection *eff = refl;
         if (pso) {
             attachRenderReflectionPluginData(&eff, vsRet, fsRet);
+        } else {
+            static std::atomic<int> sAsyncErrLog{0};
+            if (sAsyncErrLog.fetch_add(1) < 4) {
+                os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO(async) ok=0 err=%{public}@",
+                             err ? (err.localizedDescription ?: @"?") : @"nil");
+                if (vsMeta.length > 0) {
+                    os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO(async) fail VS meta:\n%{public}@", vsMeta);
+                }
+                if (fsMeta.length > 0) {
+                    os_log_error(baldurGlLog(), "BaldurMetalGL: GL renderPSO(async) fail FS meta:\n%{public}@", fsMeta);
+                }
+            }
         }
         handler(pso, eff, err);
     });
@@ -1411,14 +1821,69 @@ static void installOpenGLCompat(id device, io_service_t port) {
                 swizzleMethodOnClass(devCls, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:), (IMP)impNewComputePsoDescSync));
         }
 
-        // 5. Reflection SPIs on NBRenderPipelineReflection & NBComputePipelineReflection.
+        // 5. Reflection SPIs on NBRenderPipelineReflection, NBComputePipelineReflection & NBArgument.
         if (Class reflCls = objc_getClass("NBRenderPipelineReflection")) {
             class_replaceMethod(reflCls, sel_registerName("vertexPluginReturnData"), (IMP)impReflVertexPluginReturn, "@16@0:8");
             class_replaceMethod(reflCls, sel_registerName("fragmentPluginReturnData"), (IMP)impReflFragmentPluginReturn, "@16@0:8");
             addMethodIfMissing(reflCls, "usageFlags", (IMP)impUsageFlagsZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "performanceStatistics", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "setPerformanceStatistics:", (IMP)impNoopObj, "v24@0:8@16");
+            addMethodIfMissing(reflCls, "tilePluginReturnData", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "objectPluginReturnData", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "meshPluginReturnData", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "vertexBuiltInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "fragmentBuiltInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "tileBuiltInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "objectBuiltInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "meshBuiltInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "objectArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "meshArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "bindings", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "postVertexDumpOutputs", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(reflCls, "postVertexDumpStride", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "imageBlockDataReturn", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "imageBlockData", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "constantSamplerUniqueIdentifiers", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "constantSamplerDescriptors", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(reflCls, "traceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "vertexTraceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "fragmentTraceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "tileTraceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "objectTraceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "meshTraceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+            addMethodIfMissing(reflCls, "vertexSerializedVertexDescriptor", (IMP)impReturnNil, "@16@0:8");
         }
         if (Class creflCls = objc_getClass("NBComputePipelineReflection")) {
             class_replaceMethod(creflCls, sel_registerName("pluginReturnData"), (IMP)impReflComputePluginReturn, "@16@0:8");
+            addMethodIfMissing(creflCls, "usageFlags", (IMP)impUsageFlagsZero, "Q16@0:8");
+            addMethodIfMissing(creflCls, "performanceStatistics", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(creflCls, "setPerformanceStatistics:", (IMP)impNoopObj, "v24@0:8@16");
+            addMethodIfMissing(creflCls, "builtInArguments", (IMP)impReturnEmptyArray, "@16@0:8");
+            addMethodIfMissing(creflCls, "constantSamplerUniqueIdentifiers", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(creflCls, "constantSamplerDescriptors", (IMP)impReturnNil, "@16@0:8");
+            addMethodIfMissing(creflCls, "traceBufferIndex", (IMP)impReturnZero, "Q16@0:8");
+        }
+        for (const char *argClsName : { "NBArgument", "NBFunctionArgument" }) {
+            if (Class argCls = objc_getClass(argClsName)) {
+                addMethodIfMissing(argCls, "builtInType", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "builtInDataType", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "bufferIndirectArgumentType", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "indirectConstantAlignment", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "indirectConstantDataSize", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "indirectConstantDataType", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "imageBlockKind", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "imageBlockDataSize", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "imageBlockMasterStructMembers", (IMP)impReturnNil, "@16@0:8");
+                addMethodIfMissing(argCls, "aliasImplicitImageBlock", (IMP)impReturnNo, "B16@0:8");
+                addMethodIfMissing(argCls, "aliasImplicitImageBlockRenderTarget", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "isVertexDescriptorBuffer", (IMP)impReturnNo, "B16@0:8");
+                addMethodIfMissing(argCls, "meshVertexCount", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "meshPrimitiveCount", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "meshTopologyType", (IMP)impReturnZero, "Q16@0:8");
+                addMethodIfMissing(argCls, "meshVertexStruct", (IMP)impReturnNil, "@16@0:8");
+                addMethodIfMissing(argCls, "meshPrimitiveStruct", (IMP)impReturnNil, "@16@0:8");
+                addMethodIfMissing(argCls, "argumentIndex", (IMP)impArgumentIndex, "Q16@0:8");
+            }
         }
 
         // 6. NBFunction GL pluginData method (no-op clone when nil).

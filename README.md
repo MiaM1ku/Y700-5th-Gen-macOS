@@ -28,14 +28,14 @@
 | **内置存储 (UFS 4.1)** | Qualcomm UFSHC (`0x1d84000`, SMMU SID `0x60`) | ✅ 可用 | 原生 `NativeUfs` 读写 LUN0 `macos` APFS 持久化系统盘与 `macos_nvram` 诊断分区 |
 | **显示输出 & 刷新率** | 8.8" 1904×3040 LCD (DPU v13 / GOP) | ✅ 可用 | **60 / 90 / 120 / 165Hz 原生刷新率切换**（默认 165Hz）工作正常，支持 **100%–250% 全局 HiDPI 缩放**（推荐 200% = 952×1520） |
 | **硬件背光控制** | Awinic AW99706A (`I2C12 / GPIO 208-209 @ 0x76`) | ✅ 可用 | `BaldurBacklight` 实机已验证接入 macOS 控制中心亮度滑块，息屏物理关断背光（`CFGD=0x00`） |
-| **GPU 图形加速** | Adreno 840v2 (`chipid 0x44050a31`) | ✅ 可用 | `BaldurGpu` + `NativeAdrenoMetal` 实机已验证硬件 Metal、**1200 MHz（18 OPP）动态 DCVS + TSENS5 温控**与硬件 IO 一致性（桌面 165Hz 流畅、零故障）；复杂 3D 与 IFPC/ACD 省电持续优化 |
+| **GPU 图形加速 & OpenGL 3D** | Adreno 840v2 (`chipid 0x44050a31`) | ✅ 可用 | `BaldurGpu` + `NativeAdrenoMetal` + `BaldurMetalGL` 实机已验证硬件 Metal、**1200 MHz（18 OPP）动态 DCVS + TSENS5 温控**、硬件 IO 一致性，以及 **OpenGL-over-Metal 3D 硬件加速**（已实测 CorelDRAW 2026 3D 视口正常渲染、零崩溃；桌面 165Hz 流畅） |
 | **多点触控屏** | Novatek NT36536 (`SPI19 @ 0x1a80000`) | ✅ 可用 | 原生 10 点直触响应正常，四向旋屏坐标自动对齐；息屏自动屏蔽误触 |
 | **虚拟键盘 & 控制中心 (`baldur-osk`)** | 零 TCC 虚拟 HID (`0x1af4:0x4b42`) | ✅ 可用 | Liquid Glass 控制中心与悬浮/停靠双形态虚拟键盘，支持旋转 HUD、动态音量键、外接 USB/蓝牙键盘自动隐藏 OSK 与 0% 空闲 CPU 占用 |
 | **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
 | **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL） |
 | **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
 | **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`） |
-| **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + FSA4480 | 🔄 适配中 | 实机已打通 FSA4480 SBU 切换、PMIC-GLINK AltMode 事件、DP0 AUX 与外接显示器 256B EDID 读取；链路训练与 DPU 13 外接输出调试中 |
+| **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复** |
 | **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD 并支持随旋屏动态换向；**短按电源键**息屏/亮屏；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |

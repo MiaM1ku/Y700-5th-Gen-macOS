@@ -194,7 +194,8 @@ constexpr uint32_t kQmpPcs = 0x1e00, kQmpPcsStatus1 = 0x14;
 constexpr uint32_t kSerdesBiasEnClkbuflrEn = 0x0dc, kSerdesResetSmCntrl = 0x118;
 constexpr uint32_t kTxEmpPost1Lvl = 0x00c, kTxDrvLvl = 0x014, kTxTransceiverBiasEn = 0x054,
                    kTxHighzDrvrEn = 0x058, kTxPolInv = 0x05c;
-constexpr uint32_t kDpPhyAuxIntMask = 0x54, kDpPhyTx0Tx1LaneCtl = 0x78, kDpPhyTx2Tx3LaneCtl = 0x9c;
+constexpr uint32_t kDpPhyAuxIntMask = 0x54, kDpPhyTx0Tx1LaneCtl = 0x78, kDpPhyTx2Tx3LaneCtl = 0x9c,
+                   kDpPhySpare0 = 0xc8;
 constexpr uint32_t kDpPhyAuxIntErrMask = 0x1fu; // STOP | DEC | SYNC | ALIGN | REQ
 constexpr uint32_t kDpPhyModeNormal = 0x5cu, kDpPhyModeReverse = 0x4cu;
 

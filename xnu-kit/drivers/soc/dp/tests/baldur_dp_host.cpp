@@ -37,13 +37,24 @@ struct MockBaldurHal {
   unsigned sinkMaxTrainLanes = 4;
   uint8_t reqSwing = 0, reqPre = 0;
   uint8_t curBw = 0, curLanes = 0, curPattern = 0, curLaneSet = 0;
+  uint8_t dpcdPowerState = 0x01u; // DPCD 0x00600 (1=D0, 2=D3, 5=D3_AUX_ON)
+  bool requireD0ForTrain = false;
+  bool rejectTps4 = false;
+  bool rejectTps3 = false;
+  bool forceTrainFail = false;
   bool sinkLinkHealthy = true;
   bool smmuEnabled = true;
   bool simulatePartialSplashSmmuFault = false;
   bool fsaFailRead = false, fsaFailWrite = false, fsaCorruptReadback = false;
   unsigned fsaWrites = 0, mmioWrites = 0, qmpWrites = 0, smmuWrites = 0;
   unsigned dpCoreAccesses = 0, dpLinkAccesses = 0, dpP0Accesses = 0;
-  unsigned pushIdleCount = 0;
+  unsigned pushIdleCount = 0, phyResetPulses = 0, phyPowerOffCount = 0;
+  unsigned dpSwResetWhileLinkClocked = 0;
+  bool phyResetAsserted = false;
+  bool dpSwResetAsserted = false;
+  bool dpLinkDirtyFromStream = false;
+  uint32_t dpLinkRcgActiveSrc = kRcgSrcTcxo;
+  uint32_t dpPixel0RcgActiveSrc = kRcgSrcTcxo;
   std::vector<unsigned> delays;
 
   // Simulated DP AUX FIFO state.
@@ -77,11 +88,16 @@ struct MockBaldurHal {
     dispcc[kCcPll0AlphaVal] = 0xaaabu;
     dispcc[kCcPll0UserCtl] = 0x7u;
     dispcc[kCcMdpRcg + kRcgCfg] = 0x00100105u;
-    // DPTX0 clocks start OFF (bit 31 CLK_OFF set) just like ABL/UEFI handoff!
+    // DPTX0 clocks start OFF (bit 31 CLK_OFF set) and RCGs parked on TCXO (ROOT_OFF=1) just like ABL/UEFI handoff!
     dispcc[kCcDpAux] = kCbcrClkOff;
     dispcc[kCcDpLink] = kCbcrClkOff;
     dispcc[kCcDpLinkIntf] = kCbcrClkOff;
     dispcc[kCcDpPixel0] = kCbcrClkOff;
+    dispcc[kCcDpLinkRcg + kRcgCmd] = kRcgRootOff;
+    dispcc[kCcDpPixel0Rcg + kRcgCmd] = kRcgRootOff;
+    dispcc[kCcDpLinkDiv] = 0x3u;
+    qmp[kDpComPhyMode] = kDpComModeUsb3;
+    qmp[kQmpDpPhy + kDpPhyPdCtl] = kPdPoweredOff;
 
     // MDSS / DPU 13.0 live panel state (CTL0 owns INTF1|INTF2 = 0x6 and VIG0|VIG1 = bits 16..17).
     mdss[kMdssHwRev] = 0xd0000000u;
@@ -174,6 +190,21 @@ struct MockBaldurHal {
     tcsr[off] = v;
   }
 
+  void updateRcgRootOff()
+  {
+    const bool linkLive =
+        ((dispcc[kCcDpLink] & kCbcrClkOff) == 0u) || ((dispcc[kCcDpLinkIntf] & kCbcrClkOff) == 0u) ||
+        ((dispcc[kCcDpLinkRcg + kRcgCmd] & kRcgCmdRootEn) != 0u);
+    if (linkLive) dispcc[kCcDpLinkRcg + kRcgCmd] &= ~kRcgRootOff;
+    else dispcc[kCcDpLinkRcg + kRcgCmd] |= kRcgRootOff;
+
+    const bool pxlLive =
+        ((dispcc[kCcDpPixel0] & kCbcrClkOff) == 0u) ||
+        ((dispcc[kCcDpPixel0Rcg + kRcgCmd] & kRcgCmdRootEn) != 0u);
+    if (pxlLive) dispcc[kCcDpPixel0Rcg + kRcgCmd] &= ~kRcgRootOff;
+    else dispcc[kCcDpPixel0Rcg + kRcgCmd] |= kRcgRootOff;
+  }
+
   uint32_t rdDispCc(uint32_t off) { return dispcc[off]; }
   void wrDispCc(uint32_t off, uint32_t v)
   {
@@ -181,8 +212,24 @@ struct MockBaldurHal {
     if (off == kCcAhb || off == kCcMdp || off == kCcDpAux || off == kCcDpLink ||
         off == kCcDpLinkIntf || off == kCcDpPixel0) {
       dispcc[off] = (v & kCbcrClkEn) ? (v & ~kCbcrClkOff) : (v | kCbcrClkOff);
+      updateRcgRootOff();
     } else if (off == kCcDpAuxRcg || off == kCcDpLinkRcg || off == kCcDpPixel0Rcg) {
-      dispcc[off] = v & ~kRcgCmdUpdate; // update clears immediately
+      dispcc[off] = v;
+      updateRcgRootOff();
+      if (v & kRcgCmdUpdate) {
+        const uint32_t newSrc = (dispcc[off + kRcgCfg] >> kRcgCfgSrcShift) & 7u;
+        uint32_t *activeSrc = (off == kCcDpLinkRcg) ? &dpLinkRcgActiveSrc
+                            : (off == kCcDpPixel0Rcg) ? &dpPixel0RcgActiveSrc
+                            : nullptr;
+        // Strict Qualcomm DISPCC RCG invariant: parking away from a non-TCXO parent back to TCXO
+        // requires the RCG root to be live (child CBCR still on or ROOT_EN forced) so CMD_UPDATE clears!
+        if (activeSrc && *activeSrc != kRcgSrcTcxo && newSrc == kRcgSrcTcxo && (dispcc[off] & kRcgRootOff)) {
+          // Simulate stalled CMD_UPDATE when CBCRs were turned off prematurely without ROOT_EN!
+          return;
+        }
+        if (activeSrc) *activeSrc = newSrc;
+        dispcc[off] &= ~kRcgCmdUpdate;
+      }
     } else {
       dispcc[off] = v;
     }
@@ -198,11 +245,50 @@ struct MockBaldurHal {
     CHECK(isQmpClocked());
     ++mmioWrites;
     ++qmpWrites;
+    // Strict stock hardware invariant: never overwrite live SerDes PLL while DP link clocks, PHY SM,
+    // or TX lane drivers from a prior plug are active!
+    if (off == kQmpDpSerdes + 0x017cu) {
+      CHECK(qmp[kQmpDpPhy + kDpPhyCfg] == 0x00u);
+      CHECK(qmp[kQmpDpSerdes + kSerdesResetSmCntrl] == 0x00u);
+      CHECK(qmp[kQmpDpTxA + kTxTransceiverBiasEn] == 0x00u && qmp[kQmpDpTxB + kTxTransceiverBiasEn] == 0x00u);
+      CHECK(qmp[kQmpDpTxA + kTxHighzDrvrEn] == 0x00u && qmp[kQmpDpTxB + kTxHighzDrvrEn] == 0x00u);
+      CHECK(qmp[kQmpDpTxA + kTxPolInv] == 0x00u && qmp[kQmpDpTxB + kTxPolInv] == 0x00u);
+      CHECK((dispcc[kCcDpLink] & kCbcrClkOff) != 0u && (dispcc[kCcDpLinkIntf] & kCbcrClkOff) != 0u);
+    }
+    // Strict stock dp_catalog_ctrl_usb_reset() DP_COM ordering checks:
+    //   - DP_COM_SW_RESET=1 must assert with OVRD_MUX=1 (DP_RESET=0), and clears TYPEC_CTRL/SW_PWRDN if pre-written.
+    //   - TYPEC_CTRL must be written while SW_RESET==1; POWER_DOWN must be written after SW_RESET==0.
+    if (off == kDpComSwReset && (v & 1u)) {
+      CHECK((qmp[kDpComResetOvrd] & (kOvrdDpReset | kOvrdDpResetMux)) == kOvrdDpResetMux);
+      qmp[kDpComTypec] = 0u;
+      qmp[kDpComPowerDown] &= ~kDpComSwPwrdn;
+    }
+    if (off == kDpComTypec) {
+      CHECK((qmp[kDpComSwReset] & 1u) != 0u);
+    }
+    if (off == kDpComPowerDown && (v & kDpComSwPwrdn)) {
+      CHECK((qmp[kDpComSwReset] & 1u) == 0u);
+    }
     qmp[off] = v;
     if (off == kQmpDpSerdes + 0x00f4u) lastQmpPllIvco = v;
     if (off == kQmpDpTxA + kTxDrvLvl) lastQmpDrvLvl = v;
     if (off == kQmpDpTxA + kTxEmpPost1Lvl) lastQmpEmpLvl = v;
     if (off == kQmpDpPhy + kDpPhyPdCtl && v == kPdPoweredOff) {
+      // Strict stock teardown ordering invariant (msm_drm.ko dp_ctrl_off / patch 0150):
+      // DISPCC PIXEL0 & LINK clocks MUST already be gated off and cleanly parked on TCXO, and QMP TX/PHY/SerDes parked,
+      // BEFORE powering down QMP DP PHY!
+      CHECK((dispcc[kCcDpPixel0] & kCbcrClkOff) != 0u);
+      CHECK((dispcc[kCcDpLink] & kCbcrClkOff) != 0u);
+      CHECK((dispcc[kCcDpLinkIntf] & kCbcrClkOff) != 0u);
+      CHECK((dispcc[kCcDpPixel0Rcg + kRcgCmd] & kRcgCmdUpdate) == 0u);
+      CHECK((dispcc[kCcDpLinkRcg + kRcgCmd] & kRcgCmdUpdate) == 0u);
+      CHECK(((dispcc[kCcDpPixel0Rcg + kRcgCfg] >> kRcgCfgSrcShift) & 7u) == kRcgSrcTcxo);
+      CHECK(((dispcc[kCcDpLinkRcg + kRcgCfg] >> kRcgCfgSrcShift) & 7u) == kRcgSrcTcxo);
+      CHECK(qmp[kQmpDpPhy + kDpPhyCfg] == 0x00u);
+      CHECK(qmp[kQmpDpSerdes + kSerdesResetSmCntrl] == 0x00u);
+      CHECK(qmp[kQmpDpTxA + kTxTransceiverBiasEn] == 0x00u && qmp[kQmpDpTxB + kTxTransceiverBiasEn] == 0x00u);
+      CHECK(qmp[kQmpDpTxA + kTxHighzDrvrEn] == 0x00u && qmp[kQmpDpTxB + kTxHighzDrvrEn] == 0x00u);
+      ++phyPowerOffCount;
       qmp[kQmpDpSerdes + kSerdesCReadyStatus] = 0u;
       qmp[kQmpDpSerdes + kSerdesCmnStatus] = 0u;
       qmp[kQmpDpPhy + kDpPhyStatus] = 0u;
@@ -236,6 +322,32 @@ struct MockBaldurHal {
       dpAhb[off] &= ~ackMask;
     } else {
       dpAhb[off] = v;
+      if (off == kAhbSwReset) {
+        if (v & kAhbSwResetBit) {
+          dpSwResetAsserted = true;
+        } else if (dpSwResetAsserted) {
+          dpSwResetAsserted = false;
+          // Synchronous DP_LINK datapath FSMs ONLY reset when DPTX0_LINK + DPTX0_LINK_INTF clocks are running!
+          if (isDpLinkClocked()) {
+            ++dpSwResetWhileLinkClocked;
+            dpLinkDirtyFromStream = false;
+          }
+        }
+      }
+      if (off == kAhbPhyCtrl) {
+        const uint32_t resetMask = kAhbPhyReset | kAhbPhyResetPll;
+        if ((v & resetMask) == resetMask) {
+          // DP_PHY_CTRL only reaches QMP DP PHY when DP_COM_RESET_OVRD_CTRL[1:0] == 0!
+          CHECK((qmp[kDpComResetOvrd] & (kOvrdDpReset | kOvrdDpResetMux)) == 0u);
+          phyResetAsserted = true;
+        } else if (phyResetAsserted && (v & resetMask) == 0u) {
+          phyResetAsserted = false;
+          ++phyResetPulses;
+          qmp[kQmpDpSerdes + kSerdesCReadyStatus] = 0u;
+          qmp[kQmpDpSerdes + kSerdesCmnStatus] = 0u;
+          qmp[kQmpDpPhy + kDpPhyStatus] = 0u;
+        }
+      }
     }
   }
 
@@ -290,9 +402,11 @@ struct MockBaldurHal {
       } else if (v & kStateSendVideo) {
         dpLink[kLinkMainlinkReady] = kMainlinkReadyForVideo;
         dpAhb[kAhbIntrStatus2] |= kIntr2ReadyForVideo;
+        dpLinkDirtyFromStream = true;
       } else if (v & kStatePushIdle) {
         ++pushIdleCount;
         dpAhb[kAhbIntrStatus2] |= kIntr2IdlePatternSent;
+        dpLinkDirtyFromStream = true;
       }
     }
   }
@@ -464,6 +578,8 @@ struct MockBaldurHal {
         if (len > 1u) curLaneSet = auxTxBuf[5];
       } else if (addr == 0x103u && len >= 1u) {
         curLaneSet = auxTxBuf[4];
+      } else if (addr == 0x00600u && len == 1u) {
+        dpcdPowerState = auxTxBuf[4];
       }
       dpAhb[kAhbIntrStatus] |= kIntrAuxXferDone;
       return;
@@ -473,14 +589,23 @@ struct MockBaldurHal {
       for (uint8_t b : dpcdBase) auxRxBuf.push_back(b);
     } else if (addr == 0x2200u && len == kDpReceiverCapBytes) {
       for (uint8_t b : dpcdExt) auxRxBuf.push_back(b);
+    } else if (addr == 0x00600u && len == 1u) {
+      auxRxBuf.push_back(dpcdPowerState);
     } else if (addr == 0x0202u && len == 6u) {
       const uint32_t rateKhz = uint32_t(curBw) * 27000u;
-      const bool rateOk = rateKhz <= sinkMaxTrainRateKhz && curLanes <= sinkMaxTrainLanes;
+      const bool d0Ready = !requireD0ForTrain || ((dpcdPowerState & 0x07u) == 0x01u);
+      // Boot #7/#8 hardware model: if DP_LINK never got an active-clock SW_RESET after streaming/PUSH_IDLE,
+      // or DP_COM_TYPEC_CTRL / DP_COM_POWER_DOWN was lost to inverted SW_RESET, CR fails with 0x00!
+      const bool hwClean = !dpLinkDirtyFromStream &&
+                           ((qmp[kDpComTypec] & kTypecPortSelectMux) != 0u) &&
+                           ((qmp[kDpComPowerDown] & kDpComSwPwrdn) != 0u);
+      const bool rateOk = !forceTrainFail && hwClean && d0Ready && rateKhz <= sinkMaxTrainRateKhz && curLanes <= sinkMaxTrainLanes;
       const uint8_t curSw = curLaneSet & 3u;
       const uint8_t curPr = (curLaneSet >> 3) & 3u;
       const bool driveOk = (curSw >= reqSwing && curPr >= reqPre);
       const bool crOk = rateOk && driveOk;
-      const bool eqOk = crOk && curPattern >= 2u;
+      const bool patternOk = (curPattern >= 2u) && !(rejectTps4 && curPattern == 7u) && !(rejectTps3 && curPattern == 3u);
+      const bool eqOk = crOk && patternOk;
       const uint8_t laneSt = !crOk ? 0x00u : (eqOk ? 0x77u : 0x11u);
       const uint8_t adj = uint8_t((reqSwing & 3u) | ((reqPre & 3u) << 2) |
                                   ((reqSwing & 3u) << 4) | ((reqPre & 3u) << 6));
@@ -490,6 +615,8 @@ struct MockBaldurHal {
       auxRxBuf.push_back(0x00u);
       auxRxBuf.push_back(crOk ? 0x00u : adj);
       auxRxBuf.push_back((!crOk && curLanes > 2u) ? adj : 0x00u);
+    } else if (addr == 0x0200u && len == 1u) {
+      auxRxBuf.push_back(0x01u); // SINK_COUNT = 1 (downstream TMDS/HDMI bridge)
     } else if (addr == 0x0200u && len == 8u) {
       const uint8_t laneSt = sinkLinkHealthy ? 0x77u : 0x11u;
       auxRxBuf.push_back(0x01u); // SINK_COUNT = 1
@@ -1208,6 +1335,125 @@ void testXiaomiMiMonitorEdidRegression()
     CHECK(eng.lastActiveStream().smmuRecovered);
     CHECK(!eng.lastActiveStream().intf0Underrun && eng.lastActiveStream().intf0FrameDelta == 3u);
     CHECK(eng.lastActiveStream().smmu.sctlr == 0x60u && eng.lastActiveStream().smmu.fsr == 0u);
+  }
+
+  // 5. Boot #8 unplug -> replug regression:
+  //    - Full gen=1 (3440x1440, Pin D, TPS4/TMDS bridge, 0xfde20000 handoff) -> unplug -> replug (gen=2->3)
+  //    - Enforces stock teardown order (DPU -> PUSH_IDLE -> CBCR off + RCG parked to TCXO -> QMP PHY off)
+  //    - Preserves USB3 reset override bits [3:2] & combo mode (3), while restoring USB3-only from DP4 (2)
+  //    - Wakes sink from D3_AUX_ON (DPCD 0x600 = 0x05 -> 0x01 D0) before link training
+  //    - Automatically downgrades TPS4 -> TPS3 -> TPS2 on EQ failure after CR passes
+  //    - Exposes full TrainDiagSnapshot on forced TrainFailed and recovers cleanly on subsequent HPD=1 (not sticky!)
+  {
+    MockBaldurHal hal;
+    hal.sinkEdid.assign(kXiaomiEdid, kXiaomiEdid + sizeof(kXiaomiEdid));
+    // Exact Boot #7 bridge DPCD caps: DP 1.4, HBR2 (0x14), 2L + enhanced + TPS3 (0xc2), TPS4 (0x81), TMDS (0x07).
+    hal.dpcdBase = {0x14, 0x14, 0xc2, 0x81, 0x00, 0x07, 0x01, 0x01};
+    hal.sinkMaxTrainRateKhz = kDpHbr2Khz;
+    hal.sinkMaxTrainLanes = 2;
+    hal.qmp[kDpComResetOvrd] = kOvrdUsbResetMux; // sentinel USB3 bit [3] must NEVER be cleared by DP!
+
+    BaldurDpEngine<MockBaldurHal> eng(hal);
+    eng.setLevel(EngineLevel::DpuScanout);
+    eng.setTpg(false);
+    eng.setScanoutConfig({0xfde20000u, 3440u, 1440u, 3440u * 4u});
+
+    // Cold-boot survey captures boot QMP registers into PhyDumpSnapshot without any writes.
+    const SurveySnapshot bootS = eng.survey();
+    CHECK(bootS.qmpRead && eng.phyDump().bootValid);
+    CHECK(eng.phyDump().bootComMode == kDpComModeUsb3 && eng.phyDump().bootPhyPd == kPdPoweredOff);
+    CHECK(!eng.phyDump().valid && hal.mmioWrites == 0u);
+
+    // Plug #1 (gen=1): trains at 540 MHz x2 with TPS4.
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.generation() == 1u && eng.activeLink().rateKhz == kDpHbr2Khz && eng.activeLink().lanes == 2u);
+    CHECK(eng.activeMode().horizontal.active == 3440u && eng.activeMode().vertical.active == 1440u);
+    CHECK(eng.dpuActive() && eng.dualLmActive() && eng.wideBusActive());
+    CHECK(hal.phyResetPulses == 1u && hal.dpSwResetWhileLinkClocked == 1u);
+    CHECK(hal.qmp[kDpComResetOvrd] == kOvrdUsbResetMux); // DP bits [1:0]=0, USB3 bit [3] untouched!
+    CHECK(hal.qmp[kQmpDpPhy + kDpPhySpare0] == 0x22u);   // reverse (0x20) | 2 lanes (0x02)
+    CHECK(eng.trainDiag().d0Attempted && eng.trainDiag().d0Ok && eng.trainDiag().d0After == 0x01u);
+    CHECK(eng.trainDiag().tps1Ready);
+    CHECK(eng.phyDump().valid && eng.phyDump().preValid && eng.phyDump().plugCount == 1u);
+    CHECK(eng.phyDump().tps1Ready && eng.phyDump().rateKhz == kDpHbr2Khz && eng.phyDump().lanes == 2u);
+    CHECK(eng.phyDump().phySpare0 == 0x22u && eng.phyDump().txABias == 0x3fu && eng.phyDump().txBBias == 0x15u);
+    CHECK(eng.phyDump().dpStateCtrl == kStateTps1 && (eng.phyDump().dpMlReady & (kStateTps1 << kMainlinkReadyTrainShift)));
+    CHECK(eng.phyDump().ccLinkDiv == 0x3u);
+
+    // Unplug #1 -> gen=2, full stock teardown order verified inside MockBaldurHal::wrQmp & wrDispCc!
+    const unsigned powerOffsBefore = hal.phyPowerOffCount;
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxNone, 0, false)) == EngineStatus::Idle);
+    CHECK(eng.generation() == 2u && !eng.dpuActive() && !eng.linkPowered());
+    CHECK(hal.phyPowerOffCount == powerOffsBefore + 1u);
+    CHECK(hal.qmp[kDpComPhyMode] == kMuxUsb3Dp); // USB3+DP combo mode preserved on unplug!
+    CHECK(hal.qmp[kDpComResetOvrd] == kOvrdUsbResetMux);
+    CHECK(hal.dpP0[kP0TimingEngineEn] == 0u && (hal.dpP0[kP0IntfConfig] & kP0IntfWideBus) == 0u);
+    CHECK(eng.phyDump().linkRcgParkOk && eng.phyDump().pixel0RcgParkOk);
+    CHECK(eng.phyDump().valid && eng.phyDump().plugCount == 1u); // preserved across teardown!
+    CHECK(((hal.dispcc[kCcDpPixel0Rcg + kRcgCfg] >> kRcgCfgSrcShift) & 7u) == kRcgSrcTcxo);
+    CHECK(((hal.dispcc[kCcDpLinkRcg + kRcgCfg] >> kRcgCfgSrcShift) & 7u) == kRcgSrcTcxo);
+
+    // Plug #2 (replug -> gen=3): simulate bridge stuck in D3_AUX_ON (0x05) + TPS4 EQ failure -> TPS3 fallback!
+    hal.dpcdPowerState = 0x05u; // DP_SET_POWER_D3_AUX_ON
+    hal.requireD0ForTrain = true;
+    hal.rejectTps4 = true;
+    const unsigned resetsBeforeReplug = hal.phyResetPulses;
+    const unsigned swResetsBeforeReplug = hal.dpSwResetWhileLinkClocked;
+    // AltMode enters with HPD=0 first, then HPD=1 (exact real PMIC-GLINK sequence!).
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, false)) == EngineStatus::Idle);
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.generation() == 3u && eng.activeLink().rateKhz == kDpHbr2Khz && eng.activeLink().lanes == 2u);
+    CHECK(eng.activeMode().horizontal.active == 3440u && eng.activeMode().vertical.active == 1440u);
+    CHECK(hal.dpcdPowerState == 0x01u); // woken 0x05 -> 0x01 (D0)!
+    CHECK(hal.phyResetPulses > resetsBeforeReplug + 1u); // cold reset on replug + rate-fallback + retry!
+    CHECK(hal.dpSwResetWhileLinkClocked > swResetsBeforeReplug); // active-clock SW_RESET cleared Plug #1 dirty state!
+    CHECK(eng.phyDump().plugCount == 2u && eng.phyDump().tps1Ready && eng.phyDump().preTxABias == 0u && eng.phyDump().preTxBBias == 0u);
+    CHECK(eng.trainDiag().d0Attempted && eng.trainDiag().d0Ok && eng.trainDiag().tps1Ready);
+    CHECK(eng.trainDiag().d0Before == 0x05u && eng.trainDiag().d0After == 0x01u);
+    CHECK(eng.trainDiag().retries == 1u && eng.trainDiag().eqFallback == 3u);
+    CHECK(eng.lastActiveStream().dma0CurAddr == 0xfde20000u && eng.lastActiveStream().dma1CurAddr == 0xfde20000u);
+    CHECK(!eng.lastActiveStream().intf0Underrun && eng.lastActiveStream().intf0FrameDelta == 3u);
+
+    // Unplug #2 + verify TPS4 -> TPS3 -> TPS2 double fallback on Plug #3!
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxNone, 0, false)) == EngineStatus::Idle);
+    CHECK(eng.generation() == 4u);
+    hal.rejectTps3 = true;
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.generation() == 5u && eng.trainDiag().retries == 2u && eng.trainDiag().eqFallback == 2u);
+    CHECK(eng.phyDump().plugCount == 3u && eng.phyDump().tps1Ready);
+
+    // Unplug #3 + verify 4-lane DP-only (kMuxDp4 = 2, normal orientation) sets DP_PHY+0xc8=0x14 and restores USB3-only (1) on unplug.
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxNone, 0, false)) == EngineStatus::Idle);
+    hal.rejectTps4 = false;
+    hal.rejectTps3 = false;
+    hal.dpcdBase[2] = 0xc4u; // 4-lane sink for Pin C test
+    hal.sinkMaxTrainLanes = 4;
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 3, true)) == EngineStatus::StreamingDpu);
+    CHECK(hal.qmp[kDpComPhyMode] == kMuxDp4 && hal.qmp[kQmpDpPhy + kDpPhySpare0] == 0x14u);
+    CHECK(eng.phyDump().plugCount == 4u && eng.phyDump().orientation == 0u && eng.phyDump().phySpare0 == 0x14u);
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxNone, 0, false)) == EngineStatus::Idle);
+    CHECK(hal.qmp[kDpComPhyMode] == kDpComModeUsb3);
+    hal.dpcdBase[2] = 0xc2u;
+    hal.sinkMaxTrainLanes = 2;
+
+    // Forced TrainFailed: verify TrainDiagSnapshot + PhyDumpSnapshot survive teardown AND subsequent HPD=1 recovers!
+    hal.forceTrainFail = true;
+    hal.reqSwing = 2;
+    hal.reqPre = 1;
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, true)) == EngineStatus::TrainFailed);
+    CHECK(eng.lastHotplugStatus() == DpHotplugStatus::TrainFailed);
+    CHECK(eng.trainDiag().valid && eng.trainDiag().retries == 1u && eng.trainDiag().attempts >= 1u);
+    CHECK(eng.trainDiag().hasFirstStatus && eng.trainDiag().hasLastStatus && eng.trainDiag().tps1Ready);
+    CHECK(eng.trainDiag().lastStatus[0] == 0x00u && !eng.trainDiag().crEverPassed);
+    CHECK(eng.trainDiag().lastSwing == 2u && eng.trainDiag().lastPre == 1u);
+    CHECK(eng.phyDump().valid && eng.phyDump().plugCount == 5u && eng.phyDump().tps1Ready);
+    CHECK(eng.phyDump().linkRcgParkOk && eng.phyDump().pixel0RcgParkOk);
+
+    // Next HPD=1 (WITHOUT intervening HPD=0) must NOT remain stuck in cached TrainFailed!
+    hal.forceTrainFail = false;
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxUsb3Dp, 4, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.dpuActive() && eng.activeMode().horizontal.active == 3440u);
+    CHECK(eng.phyDump().plugCount == 6u && eng.phyDump().tps1Ready);
   }
 }
 

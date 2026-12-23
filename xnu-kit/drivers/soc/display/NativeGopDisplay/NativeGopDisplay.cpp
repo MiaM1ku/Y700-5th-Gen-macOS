@@ -4613,6 +4613,8 @@ void NativeGopDisplay::applyExtDisconnect_gated()
     beginModeSwitch(true);
     clearExternalScanout(static_cast<uint32_t>(fVideo.v_rowBytes), static_cast<uint32_t>(fVideo.v_height));
     endModeSwitch(false);
+    // Drain any swaps still queued in kSwapQueue while fExtConnected == false and reconcile idle state.
+    swap_begin_gated();
     wakeSwapWaiters();
     if (fVBL)
         fVBL->cancelTimeout();
@@ -4683,6 +4685,9 @@ void NativeGopDisplay::applyExtConnect_gated(const baldurdp::BaldurDpDisplayInfo
     }
     setProperty("NativeGopExtConnected", kOSBooleanTrue);
     hotPlug_notify(1);
+    // Resume VBL immediately on reconnect if WindowServer kept the display powered on across unplug/replug.
+    if (fDisplayOn && (fVblStopped || fVblIdle))
+        swap_begin_gated();
     GOPLOG("external DP: connected \"%s\" (%s) gen=%u %ux%u@%uHz stride=%u (%u modes, hot plug 1)\n",
            fExtProductName, fExtMfgCode, info.generation, initMode.desc.hActive, initMode.desc.vActive,
            initMode.refreshHz, initMode.rowBytes, fExtModes.count);

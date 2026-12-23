@@ -68,6 +68,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include "BaldurGpuDiag.h"
+#include "BaldurGlSurface.h"
 #include <os/cpp_util.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -157,9 +158,12 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
 static volatile SInt32 agx_opens, agx_reads;
 static volatile SInt32 agx_open_refused, agx_method_refused, agx_gl_reads;
+static volatile SInt32 agx_gl_surf_opens, agx_gl_broker_opens, agx_gl_surf_active;
+static volatile SInt32 agx_gl_surf_ports, agx_gl_surf_locks, agx_gl_surf_presents, agx_gl_surf_events;
 static volatile uint32_t agx_glbundle_on, agx_last_refused_type, agx_last_refused_method, agx_last_refused_err;
 static char agx_last_refused_proc[20];
 static bool agx_set(OSDictionary * dictionary, const char * key, const char * value);
+static void agx_set_u32(OSDictionary * table, const char * key, uint32_t value);
 
 bool
 AGXAccelerator::start(IOService * provider)
@@ -1263,6 +1267,267 @@ agx_fence_page(void)
 	return agx_fence_md;
 }
 
+/* ---- OpenGL window-surface presentation (IOGPUSurfaceMTL type=0x20 + BaldurMetalGL broker type=0) -------------------- */
+
+namespace agx_gl_kpi {
+OSObject * agxIoSurfCreate(OSObject * root, task_t task, OSDictionary * dict)
+	__asm("__ZN13IOSurfaceRoot13createSurfaceEP4taskP12OSDictionary");
+IOReturn agxIoSurfCopyPortName(OSObject * root, task_t task, OSObject * surf, uint32_t * portOut)
+	__asm("__ZN13IOSurfaceRoot28copyPortNameForSurfaceInTaskEP4taskP9IOSurfacePj");
+void agxIoSurfReleaseAsync(OSObject * root, OSObject * surf)
+	__asm("__ZN13IOSurfaceRoot21release_surface_asyncEP9IOSurface");
+void agxIoSurfClientRetain(OSObject * surf)
+	__asm("__ZN9IOSurface12clientRetainEv");
+uint32_t agxIoSurfGetUnlockSeed(const OSObject * surf)
+	__asm("__ZNK9IOSurface13getUnlockSeedEv");
+IOReturn agxIoSurfDeviceLock(OSObject * surf, uint32_t options)
+	__asm("__ZN9IOSurface17deviceLockSurfaceEj");
+IOReturn agxIoSurfDeviceUnlock(OSObject * surf, uint32_t options)
+	__asm("__ZN9IOSurface19deviceUnlockSurfaceEj");
+OSObject * agxSharedEventRefGetEvent(const OSObject * ref)
+	__asm("__ZNK29IOSurfaceSharedEventReference14getSharedEventEv");
+void agxSharedEventSignalCompleted(OSObject * ev, uint64_t value)
+	__asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
+IOReturn agxCopyObjectForPortName(task_t task, uint32_t portName, OSObject ** outObj)
+	__asm("__ZN12IOUserClient27copyObjectForPortNameInTaskEP4taskjPP8OSObject");
+} // namespace agx_gl_kpi
+using namespace agx_gl_kpi;
+
+static IOService * agx_gl_surf_root;
+static IOLock * agx_gl_surf_lock;
+static uint64_t agx_gl_surf_gen_seq;
+
+struct BaldurGlSurfaceEntry {
+	bool used;
+	uint32_t sid;
+	uint32_t mode;
+	uint32_t bpp;
+	uint32_t fourcc;
+	uint32_t boundsW;
+	uint32_t boundsH;
+	uint32_t clipW;
+	uint32_t clipH;
+	uint32_t scaleOptions;
+	uint32_t scaledW;
+	uint32_t scaledH;
+	uint32_t bufW;
+	uint32_t bufH;
+	uint32_t bufBpp;
+	uint32_t bufFourcc;
+	uint64_t gen;
+	OSObject * surfs[2];    /* slot 0 = FRONT (GL idx 1 / 0x7fffffff), slot 1 = BACK (GL idx 0) */
+	uint32_t initialSeed[2];
+	uint32_t touchedMask;   /* bit 0 = slot 0 touched, bit 1 = slot 1 touched */
+	uint32_t ucRefs;        /* active type=0x20 userclient refs */
+	uint32_t brokerRefs;    /* active type=0 BaldurMetalGL drawable refs */
+	bool clientAttached;
+};
+
+static BaldurGlSurfaceEntry agx_gl_surfs[baldur_gl_surface::kGlSurfaceTableSlots];
+
+static IOLock *
+agx_gl_surf_lock_get(void)
+{
+	if (agx_gl_surf_lock == NULL) {
+		IOLock * lock = IOLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&agx_gl_surf_lock)) {
+			IOLockFree(lock);
+		}
+	}
+	return agx_gl_surf_lock;
+}
+
+static IOService *
+agx_iosurface_root(void)
+{
+	IOService * root = __atomic_load_n(&agx_gl_surf_root, __ATOMIC_ACQUIRE);
+	if (root != NULL) {
+		return root;
+	}
+	OSDictionary * matching = IOService::nameMatching("IOSurfaceRoot");
+	IOService * found = matching != NULL ? IOService::copyMatchingService(matching) : NULL;
+	OSSafeReleaseNULL(matching);
+	if (found == NULL) {
+		return NULL;
+	}
+	if (!found->metaCast("IOSurfaceRoot")) {
+		found->release();
+		return NULL;
+	}
+	IOService * expected = NULL;
+	if (!__atomic_compare_exchange_n(&agx_gl_surf_root, &expected, found, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+		found->release();
+		return expected;
+	}
+	return found;
+}
+
+static OSObject *
+agx_gl_create_iosurface(IOService * root, task_t task, const baldur_gl_surface::SurfaceBufferLayout & lay)
+{
+	OSDictionary * dict = OSDictionary::withCapacity(8);
+	if (dict == NULL) {
+		return NULL;
+	}
+	agx_set_u32(dict, "IOSurfaceWidth", lay.width);
+	agx_set_u32(dict, "IOSurfaceHeight", lay.height);
+	agx_set_u32(dict, "IOSurfaceBytesPerElement", lay.bpp);
+	agx_set_u32(dict, "IOSurfaceBytesPerRow", lay.bytesPerRow);
+	agx_set_u32(dict, "IOSurfaceAllocSize", static_cast<uint32_t>(lay.allocSize));
+	agx_set_u32(dict, "IOSurfacePixelFormat", lay.fourcc);
+	agx_set_u32(dict, "IOSurfaceCacheMode", kIOMapWriteCombineCache);
+
+	OSObject * surf = agxIoSurfCreate(root, task != NULL ? task : kernel_task, dict);
+	if (surf == NULL) {
+		dict->removeObject("IOSurfaceCacheMode");
+		surf = agxIoSurfCreate(root, task != NULL ? task : kernel_task, dict);
+	}
+	dict->release();
+	if (surf != NULL) {
+		agxIoSurfClientRetain(surf);
+	}
+	return surf;
+}
+
+static int
+agx_gl_find_slot_locked(uint32_t sid)
+{
+	if (sid == 0u) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < baldur_gl_surface::kGlSurfaceTableSlots; i++) {
+		if (agx_gl_surfs[i].used && agx_gl_surfs[i].sid == sid) {
+			return static_cast<int>(i);
+		}
+	}
+	return -1;
+}
+
+static int
+agx_gl_find_or_alloc_slot_locked(uint32_t sid)
+{
+	const int existing = agx_gl_find_slot_locked(sid);
+	if (existing >= 0 || sid == 0u) {
+		return existing;
+	}
+	for (uint32_t i = 0; i < baldur_gl_surface::kGlSurfaceTableSlots; i++) {
+		if (!agx_gl_surfs[i].used) {
+			bzero(&agx_gl_surfs[i], sizeof(agx_gl_surfs[i]));
+			agx_gl_surfs[i].used = true;
+			agx_gl_surfs[i].sid = sid;
+			agx_gl_surfs[i].mode = baldur_gl_surface::kGlSurfaceModeWindowedBit | 0x04u;
+			agx_gl_surfs[i].bpp = 4u;
+			agx_gl_surfs[i].fourcc = 0x42475241u; /* 'BGRA' */
+			OSIncrementAtomic(&agx_gl_surf_active);
+			return static_cast<int>(i);
+		}
+	}
+	return -1;
+}
+
+static void
+agx_gl_release_entry_buffers_locked(BaldurGlSurfaceEntry * e, OSObject * oldOut[2])
+{
+	oldOut[0] = e->surfs[0];
+	oldOut[1] = e->surfs[1];
+	e->surfs[0] = NULL;
+	e->surfs[1] = NULL;
+	e->initialSeed[0] = 0u;
+	e->initialSeed[1] = 0u;
+	e->bufW = 0u;
+	e->bufH = 0u;
+	e->bufBpp = 0u;
+	e->bufFourcc = 0u;
+	e->touchedMask = 0u;
+}
+
+static void
+agx_gl_release_iosurfaces_unlocked(IOService * root, OSObject * oldSurfs[2])
+{
+	if (root == NULL) {
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (oldSurfs[i] != NULL) {
+			agxIoSurfReleaseAsync(root, oldSurfs[i]);
+			oldSurfs[i] = NULL;
+		}
+	}
+}
+
+static void
+agx_gl_effective_dims_locked(const BaldurGlSurfaceEntry * e, uint32_t * outW, uint32_t * outH)
+{
+	uint32_t w = e->clipW ? e->clipW : e->boundsW;
+	uint32_t h = e->clipH ? e->clipH : e->boundsH;
+	if ((e->scaleOptions & baldur_gl_surface::kGlScaleFixedSourceBit) != 0u && e->scaledW != 0u && e->scaledH != 0u) {
+		w = e->scaledW;
+		h = e->scaledH;
+	}
+	*outW = w;
+	*outH = h;
+}
+
+/* Allocate or resize the two backing IOSurfaces (slot 0 FRONT, slot 1 BACK) for entry e when dimensions or format change. */
+static IOReturn
+agx_gl_ensure_buffers_locked(BaldurGlSurfaceEntry * e, task_t task, OSObject * oldOut[2])
+{
+	oldOut[0] = oldOut[1] = NULL;
+	uint32_t effW = 0u, effH = 0u;
+	agx_gl_effective_dims_locked(e, &effW, &effH);
+	if (effW == 0u || effH == 0u) {
+		return kIOReturnSuccess;
+	}
+	const uint32_t bpp = e->bpp ? e->bpp : 4u;
+	const uint32_t fourcc = e->fourcc ? e->fourcc : 0x42475241u;
+	if (e->surfs[0] != NULL && e->surfs[1] != NULL &&
+	    e->bufW == effW && e->bufH == effH && e->bufBpp == bpp && e->bufFourcc == fourcc) {
+		return kIOReturnSuccess;
+	}
+	baldur_gl_surface::SurfaceBufferLayout lay{};
+	if (!baldur_gl_surface::computeBufferLayout(effW, effH, bpp, fourcc, &lay)) {
+		return kIOReturnBadArgument;
+	}
+	IOService * root = agx_iosurface_root();
+	if (root == NULL) {
+		return kIOReturnNotReady;
+	}
+	OSObject * s0 = agx_gl_create_iosurface(root, task, lay);
+	OSObject * s1 = s0 != NULL ? agx_gl_create_iosurface(root, task, lay) : NULL;
+	if (s0 == NULL || s1 == NULL) {
+		if (s0 != NULL) {
+			agxIoSurfReleaseAsync(root, s0);
+		}
+		if (s1 != NULL) {
+			agxIoSurfReleaseAsync(root, s1);
+		}
+		return kIOReturnNoMemory;
+	}
+	agx_gl_release_entry_buffers_locked(e, oldOut);
+	e->surfs[0] = s0;
+	e->surfs[1] = s1;
+	e->initialSeed[0] = agxIoSurfGetUnlockSeed(s0);
+	e->initialSeed[1] = agxIoSurfGetUnlockSeed(s1);
+	e->bufW = lay.width;
+	e->bufH = lay.height;
+	e->bufBpp = lay.bpp;
+	e->bufFourcc = lay.fourcc;
+	e->touchedMask = 0u;
+	e->gen = ++agx_gl_surf_gen_seq;
+	return kIOReturnSuccess;
+}
+
+static void
+agx_gl_maybe_free_slot_locked(BaldurGlSurfaceEntry * e, OSObject * oldOut[2])
+{
+	oldOut[0] = oldOut[1] = NULL;
+	if (e->used && e->ucRefs == 0u && e->brokerRefs == 0u) {
+		agx_gl_release_entry_buffers_locked(e, oldOut);
+		bzero(e, sizeof(*e));
+		OSDecrementAtomic(&agx_gl_surf_active);
+	}
+}
+
 /*
  * AGXDeviceUserClient (the class name macOS's sandbox profiles admit: piano gpu-userspace.md:164-165). With the GPU up (the
  * A840's stage-6 API serving) a connection gets its own GPU space and every method of ABI v2. With no GPU it keeps g6b-0's
@@ -1273,6 +1538,9 @@ class AGXDeviceUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(AGXDeviceUserClient);
 	char name_[20];
+	uint32_t openType_;             /* kAGXOpenType (0x4147), kGlOpenTypeSurface2 (0x20), or kGlOpenTypeSurface1 (0) */
+	uint32_t glSurfSid_;            /* bound GL surface id for type=0x20 surface userclient */
+	uint8_t glBrokerSlotRefs_[baldur_gl_surface::kGlSurfaceTableSlots]; /* per-slot refs held by type=0 broker UC */
 	uint32_t refused_;              /* skeleton: methods refused once already, a bit each */
 	task_t task_;
 	IOLock * lock_;
@@ -1335,6 +1603,15 @@ class AGXDeviceUserClient : public IOUserClient
 	AGXDeviceUserClient * link_;
 	IOReturn run(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
+	IOReturn glSurfaceMethod(uint32_t selector, IOExternalMethodArguments * arguments);
+	IOReturn glSurfaceSetShape(IOExternalMethodArguments * arguments, uint64_t backingAddr);
+	IOReturn glSurfaceControl(uint32_t cmd, uint32_t arg, uint32_t * outVal);
+	IOReturn glSurfaceSignalEvent(uint64_t op, uint32_t portName, uint64_t value);
+	IOReturn glBrokerAttach(IOExternalMethodArguments * arguments);
+	IOReturn glBrokerPresent(IOExternalMethodArguments * arguments);
+	IOReturn glBrokerQuery(IOExternalMethodArguments * arguments);
+	IOReturn glBrokerUnreg(IOExternalMethodArguments * arguments);
+	void glSurfaceDetachAll(void);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
 	void unmapAll(bool wait);
@@ -1390,11 +1667,20 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	bzero(name_, sizeof(name_));
 	proc_selfname(name_, sizeof(name_));
 	pid_ = proc_selfpid();
+	openType_ = type;
+	glSurfSid_ = 0u;
+	bzero(glBrokerSlotRefs_, sizeof(glBrokerSlotRefs_));
 	refused_ = 0;
 	task_ = owningTask;
 	lock_ = IOLockAlloc();
 	space_ = ~0u;
 	fg_ = bg_ = -1;
+	if (type == baldur_gl_surface::kGlOpenTypeSurface2 || type == baldur_gl_surface::kGlOpenTypeSurface1) {
+		if (agx_nolock()) {
+			setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
+		}
+		return lock_ != NULL;
+	}
 	wcscan_ = 2;
 	(void)PE_parse_boot_argn("iceagx_wcscan", &wcscan_, sizeof(wcscan_));   /* render1: see the submission's walk */
 	{
@@ -2096,6 +2382,9 @@ AGXDeviceUserClient::shut(void)
 		count_ = 0;
 	}
 	IOLockUnlock(lock_);
+	if (openType_ == baldur_gl_surface::kGlOpenTypeSurface2 || openType_ == baldur_gl_surface::kGlOpenTypeSurface1) {
+		glSurfaceDetachAll();
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		(void)releaseBo(gone[i].memory, gone[i].view, gone[i].bytes, !gone[i].imported, gone[i].cc);
 	}
@@ -3339,6 +3628,655 @@ AGXDeviceUserClient::scopedClean(const AGXSubmitView * s)
 	}
 }
 
+void
+AGXDeviceUserClient::glSurfaceDetachAll(void)
+{
+	IOLock * slock = agx_gl_surf_lock_get();
+	if (slock == NULL) {
+		return;
+	}
+	IOService * root = agx_iosurface_root();
+	uint32_t detachSid = 0u;
+	uint8_t localRefs[baldur_gl_surface::kGlSurfaceTableSlots];
+
+	IOLockLock(lock_);
+	detachSid = glSurfSid_;
+	glSurfSid_ = 0u;
+	memcpy(localRefs, glBrokerSlotRefs_, sizeof(localRefs));
+	bzero(glBrokerSlotRefs_, sizeof(glBrokerSlotRefs_));
+	IOLockUnlock(lock_);
+
+	if (detachSid != 0u) {
+		OSObject * oldSurfs[2] = { NULL, NULL };
+		IOLockLock(slock);
+		const int idx = agx_gl_find_slot_locked(detachSid);
+		if (idx >= 0) {
+			BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+			if (e->ucRefs > 0u) {
+				e->ucRefs--;
+			}
+			agx_gl_maybe_free_slot_locked(e, oldSurfs);
+		}
+		IOLockUnlock(slock);
+		agx_gl_release_iosurfaces_unlocked(root, oldSurfs);
+	}
+	for (uint32_t i = 0; i < baldur_gl_surface::kGlSurfaceTableSlots; i++) {
+		if (localRefs[i] == 0u) {
+			continue;
+		}
+		OSObject * oldSurfs[2] = { NULL, NULL };
+		IOLockLock(slock);
+		BaldurGlSurfaceEntry * e = &agx_gl_surfs[i];
+		if (e->used) {
+			e->brokerRefs = e->brokerRefs > localRefs[i] ? (e->brokerRefs - localRefs[i]) : 0u;
+			agx_gl_maybe_free_slot_locked(e, oldSurfs);
+		}
+		IOLockUnlock(slock);
+		agx_gl_release_iosurfaces_unlocked(root, oldSurfs);
+	}
+}
+
+IOReturn
+AGXDeviceUserClient::glSurfaceSetShape(IOExternalMethodArguments * arguments, uint64_t backingAddr)
+{
+	IOLock * slock = agx_gl_surf_lock_get();
+	if (slock == NULL) {
+		return kIOReturnNoMemory;
+	}
+	const void * rgnPtr = NULL;
+	size_t rgnLen = 0u;
+	uint8_t * heapBuf = NULL;
+
+	if (arguments->structureInputDescriptor != NULL) {
+		IOMemoryDescriptor * desc = arguments->structureInputDescriptor;
+		const IOByteCount len = desc->getLength();
+		if (len > baldur_gl_surface::kGlSurfaceMaxRegionBytes) {
+			return kIOReturnBadArgument;
+		}
+		rgnLen = static_cast<size_t>(len);
+		if (rgnLen > 0u) {
+			heapBuf = IONewData(uint8_t, rgnLen);
+			if (heapBuf == NULL) {
+				return kIOReturnNoMemory;
+			}
+			if (desc->prepare(kIODirectionOut) != kIOReturnSuccess) {
+				IODeleteData(heapBuf, uint8_t, rgnLen);
+				return kIOReturnVMError;
+			}
+			const IOByteCount copied = desc->readBytes(0, heapBuf, rgnLen);
+			desc->complete(kIODirectionOut);
+			if (copied != rgnLen) {
+				IODeleteData(heapBuf, uint8_t, rgnLen);
+				return kIOReturnVMError;
+			}
+			rgnPtr = heapBuf;
+		}
+	} else {
+		rgnPtr = arguments->structureInput;
+		rgnLen = arguments->structureInputSize;
+	}
+
+	baldur_gl_surface::ParsedRegion parsed{};
+	const bool ok = baldur_gl_surface::parseDeviceRegion(rgnPtr, rgnLen, backingAddr, &parsed);
+	if (heapBuf != NULL) {
+		IODeleteData(heapBuf, uint8_t, rgnLen);
+	}
+	if (!ok) {
+		return kIOReturnBadArgument;
+	}
+
+	IOLockLock(lock_);
+	const uint32_t sid = glSurfSid_;
+	IOLockUnlock(lock_);
+	if (sid == 0u) {
+		return kIOReturnNotReady;
+	}
+
+	OSObject * oldSurfs[2] = { NULL, NULL };
+	IOReturn r = kIOReturnSuccess;
+	IOLockLock(slock);
+	const int idx = agx_gl_find_slot_locked(sid);
+	if (idx < 0) {
+		r = kIOReturnNotFound;
+	} else {
+		BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+		if (parsed.empty) {
+			e->boundsW = e->boundsH = 0u;
+			e->clipW = e->clipH = 0u;
+			agx_gl_release_entry_buffers_locked(e, oldSurfs);
+			e->gen = ++agx_gl_surf_gen_seq;
+		} else {
+			e->boundsW = parsed.boundsW;
+			e->boundsH = parsed.boundsH;
+			e->clipW = parsed.clipW;
+			e->clipH = parsed.clipH;
+			r = agx_gl_ensure_buffers_locked(e, task_, oldSurfs);
+		}
+	}
+	IOLockUnlock(slock);
+	agx_gl_release_iosurfaces_unlocked(agx_iosurface_root(), oldSurfs);
+	return r;
+}
+
+IOReturn
+AGXDeviceUserClient::glSurfaceControl(uint32_t cmd, uint32_t arg, uint32_t * outVal)
+{
+	using namespace baldur_gl_surface;
+	if (outVal == NULL) {
+		return kIOReturnBadArgument;
+	}
+	*outVal = 0u;
+	switch (cmd) {
+	case kCtrlSetBlocking:
+		return kIOReturnSuccess;
+	case kCtrlQueryFlag04:
+	case kCtrlQueryFlag13:
+		*outVal = 0u;
+		return kIOReturnSuccess;
+	case kCtrlUnsupported05:
+	case kCtrlUnsupported12:
+		*outVal = 0u;
+		return kIOReturnUnsupported;
+	case kCtrlSupportsIOSurface:
+		*outVal = 1u;
+		return kIOReturnSuccess;
+	case kCtrlGetBufferCount:
+		*outVal = 2u;
+		return kIOReturnSuccess;
+	case kCtrlCopyBufferPort: {
+		const int slot = convertGlIndexToSlot(arg);
+		if (slot < 0) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(lock_);
+		const uint32_t sid = glSurfSid_;
+		IOLockUnlock(lock_);
+		IOLock * slock = agx_gl_surf_lock_get();
+		IOService * root = agx_iosurface_root();
+		if (sid == 0u || slock == NULL || root == NULL) {
+			return kIOReturnNotReady;
+		}
+		uint32_t port = 0u;
+		IOReturn r = kIOReturnBadArgument;
+		IOLockLock(slock);
+		const int idx = agx_gl_find_slot_locked(sid);
+		if (idx >= 0 && agx_gl_surfs[idx].surfs[slot] != NULL) {
+			r = agxIoSurfCopyPortName(root, task_, agx_gl_surfs[idx].surfs[slot], &port);
+		}
+		IOLockUnlock(slock);
+		if (r == kIOReturnSuccess) {
+			*outVal = port;
+			OSIncrementAtomic(&agx_gl_surf_ports);
+		}
+		return r;
+	}
+	default:
+		return kIOReturnBadArgument;
+	}
+}
+
+IOReturn
+AGXDeviceUserClient::glSurfaceSignalEvent(uint64_t op, uint32_t portName, uint64_t value)
+{
+	if (op > 1ULL) {
+		return kIOReturnUnsupported;
+	}
+	OSObject * obj = NULL;
+	IOReturn r = agxCopyObjectForPortName(task_, portName, &obj);
+	if (r != kIOReturnSuccess || obj == NULL) {
+		OSSafeReleaseNULL(obj);
+		return kIOReturnBadArgument;
+	}
+	OSObject * evRef = static_cast<OSObject *>(obj->metaCast("IOSurfaceSharedEventReference"));
+	if (evRef == NULL) {
+		obj->release();
+		return kIOReturnBadArgument;
+	}
+	OSObject * ev = agxSharedEventRefGetEvent(evRef);
+	if (ev != NULL) {
+		agxSharedEventSignalCompleted(ev, value);
+		OSIncrementAtomic(&agx_gl_surf_events);
+		r = kIOReturnSuccess;
+	} else {
+		r = kIOReturnNotReady;
+	}
+	obj->release();
+	return r;
+}
+
+IOReturn
+AGXDeviceUserClient::glBrokerQuery(IOExternalMethodArguments * arguments)
+{
+	if (arguments->scalarInputCount < 1u || arguments->scalarOutputCount < 4u ||
+	    arguments->scalarInput == NULL || arguments->scalarOutput == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t sid = static_cast<uint32_t>(arguments->scalarInput[0]);
+	IOLock * slock = agx_gl_surf_lock_get();
+	if (slock == NULL) {
+		return kIOReturnNoMemory;
+	}
+	uint32_t found = 0u, w = 0u, h = 0u, mode = 0u;
+	IOLockLock(slock);
+	const int idx = agx_gl_find_slot_locked(sid);
+	if (idx >= 0) {
+		const BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+		found = 1u;
+		agx_gl_effective_dims_locked(e, &w, &h);
+		if (w == 0u) w = e->bufW;
+		if (h == 0u) h = e->bufH;
+		mode = e->mode;
+	}
+	IOLockUnlock(slock);
+	arguments->scalarOutput[0] = found;
+	arguments->scalarOutput[1] = w;
+	arguments->scalarOutput[2] = h;
+	arguments->scalarOutput[3] = mode;
+	arguments->scalarOutputCount = 4u;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AGXDeviceUserClient::glBrokerAttach(IOExternalMethodArguments * arguments)
+{
+	/* in:  [sid, mode, colorDepthMode, fixedSource, scaledW, scaledH, clientGen]
+	 * out: [effW, effH, surfW, surfH, outMode, gen, portIdx0 (BACK=surfs[1]), portIdx1 (FRONT=surfs[0])] */
+	if (arguments->scalarInputCount < 7u || arguments->scalarOutputCount < 8u ||
+	    arguments->scalarInput == NULL || arguments->scalarOutput == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t sid = static_cast<uint32_t>(arguments->scalarInput[0]);
+	const uint32_t reqMode = static_cast<uint32_t>(arguments->scalarInput[1]);
+	const uint32_t colorDepthMode = static_cast<uint32_t>(arguments->scalarInput[2]);
+	const uint32_t fixedSource = static_cast<uint32_t>(arguments->scalarInput[3]);
+	const uint32_t scaledW = static_cast<uint32_t>(arguments->scalarInput[4]);
+	const uint32_t scaledH = static_cast<uint32_t>(arguments->scalarInput[5]);
+	const uint64_t clientGen = arguments->scalarInput[6];
+	if (sid == 0u) {
+		return kIOReturnBadArgument;
+	}
+
+	IOLock * slock = agx_gl_surf_lock_get();
+	IOService * root = agx_iosurface_root();
+	if (slock == NULL || root == NULL) {
+		return kIOReturnNotReady;
+	}
+
+	OSObject * oldSurfs[2] = { NULL, NULL };
+	uint32_t outEffW = 0u, outEffH = 0u, outSurfW = 0u, outSurfH = 0u, outMode = 0u;
+	uint64_t outGen = 0ULL;
+	uint32_t portIdx0 = 0u, portIdx1 = 0u;
+	IOReturn r = kIOReturnSuccess;
+
+	IOLockLock(lock_);
+	IOLockLock(slock);
+	const int idx = agx_gl_find_or_alloc_slot_locked(sid);
+	if (idx < 0) {
+		r = kIOReturnNoResources;
+	} else {
+		BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+		if ((clientGen == 0ULL || glBrokerSlotRefs_[idx] == 0u) && glBrokerSlotRefs_[idx] < 255u) {
+			glBrokerSlotRefs_[idx]++;
+			e->brokerRefs++;
+		}
+		e->clientAttached = true;
+
+		/* If WindowServer has not shaped this surface yet, apply drawable's requested dimensions/format. */
+		if (e->boundsW == 0u && e->boundsH == 0u) {
+			e->boundsW = scaledW ? scaledW : 1u;
+			e->boundsH = scaledH ? scaledH : 1u;
+			e->clipW = e->boundsW;
+			e->clipH = e->boundsH;
+		}
+		if (fixedSource != 0u && scaledW != 0u && scaledH != 0u) {
+			e->scaleOptions |= baldur_gl_surface::kGlScaleFixedSourceBit;
+			e->scaledW = scaledW;
+			e->scaledH = scaledH;
+		}
+		if (e->ucRefs == 0u && (reqMode != 0u || colorDepthMode != 0u)) {
+			uint32_t bpp = 4u, fourcc = 0x42475241u;
+			const uint32_t depthArg = colorDepthMode ? colorDepthMode : reqMode;
+			if (baldur_gl_surface::decodeColorDepthMode(depthArg, false, &bpp, &fourcc)) {
+				e->bpp = bpp;
+				e->fourcc = fourcc;
+			}
+			if (reqMode != 0u) {
+				e->mode = (reqMode & ~baldur_gl_surface::kGlSurfaceModeSurface2Bit) |
+				    baldur_gl_surface::kGlSurfaceModeWindowedBit;
+			}
+		}
+
+		r = agx_gl_ensure_buffers_locked(e, task_, oldSurfs);
+		if (r == kIOReturnSuccess && e->surfs[0] != NULL && e->surfs[1] != NULL) {
+			outEffW = e->bufW;
+			outEffH = e->bufH;
+			outSurfW = e->boundsW ? e->boundsW : e->bufW;
+			outSurfH = e->boundsH ? e->boundsH : e->bufH;
+			outMode = e->mode;
+			outGen = e->gen;
+			/* Only mint new Mach ports on first attach or when backing generation changed. */
+			if (clientGen != e->gen) {
+				/* idx0 (GL BACK) = surfs[1], idx1 (GL FRONT / 0x7fffffff) = surfs[0] */
+				r = agxIoSurfCopyPortName(root, task_, e->surfs[1], &portIdx0);
+				if (r == kIOReturnSuccess) {
+					r = agxIoSurfCopyPortName(root, task_, e->surfs[0], &portIdx1);
+				}
+				if (r == kIOReturnSuccess) {
+					OSAddAtomic(2, &agx_gl_surf_ports);
+				}
+			}
+		}
+	}
+	IOLockUnlock(slock);
+	IOLockUnlock(lock_);
+	agx_gl_release_iosurfaces_unlocked(root, oldSurfs);
+
+	if (r != kIOReturnSuccess) {
+		return r;
+	}
+	arguments->scalarOutput[0] = outEffW;
+	arguments->scalarOutput[1] = outEffH;
+	arguments->scalarOutput[2] = outSurfW;
+	arguments->scalarOutput[3] = outSurfH;
+	arguments->scalarOutput[4] = outMode;
+	arguments->scalarOutput[5] = outGen;
+	arguments->scalarOutput[6] = portIdx0;
+	arguments->scalarOutput[7] = portIdx1;
+	arguments->scalarOutputCount = 8u;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AGXDeviceUserClient::glBrokerPresent(IOExternalMethodArguments * arguments)
+{
+	/* in: [sid, gen, op, touchedMask] */
+	if (arguments->scalarInputCount < 4u || arguments->scalarInput == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t sid = static_cast<uint32_t>(arguments->scalarInput[0]);
+	const uint64_t gen = arguments->scalarInput[1];
+	const uint64_t op = arguments->scalarInput[2];
+	const uint32_t touched = static_cast<uint32_t>(arguments->scalarInput[3]) & 3u;
+	IOLock * slock = agx_gl_surf_lock_get();
+	if (sid == 0u || slock == NULL) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(slock);
+	const int idx = agx_gl_find_slot_locked(sid);
+	if (idx >= 0) {
+		BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+		if (gen == 0ULL || e->gen == gen) {
+			const uint32_t mask = touched != 0u ? touched : 3u;
+			e->touchedMask |= mask;
+			/* Writing device lock+unlock with kIOSurfaceLockAvoidSync (2) bumps IOSurface::unlockSeed
+			 * and IOSurface::seed so WindowServer composites each newly rendered GPU frame. */
+			if (op != 0xffffffffULL) {
+				for (int s = 0; s < 2; s++) {
+					if ((mask & (1u << s)) != 0u && e->surfs[s] != NULL) {
+						if (agxIoSurfDeviceLock(e->surfs[s], 2u) == kIOReturnSuccess) {
+							(void)agxIoSurfDeviceUnlock(e->surfs[s], 2u);
+						}
+					}
+				}
+			}
+			OSIncrementAtomic(&agx_gl_surf_presents);
+		}
+	}
+	IOLockUnlock(slock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AGXDeviceUserClient::glBrokerUnreg(IOExternalMethodArguments * arguments)
+{
+	if (arguments->scalarInputCount < 1u || arguments->scalarInput == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t sid = static_cast<uint32_t>(arguments->scalarInput[0]);
+	IOLock * slock = agx_gl_surf_lock_get();
+	if (sid == 0u || slock == NULL) {
+		return kIOReturnSuccess;
+	}
+	OSObject * oldSurfs[2] = { NULL, NULL };
+	IOLockLock(lock_);
+	IOLockLock(slock);
+	const int idx = agx_gl_find_slot_locked(sid);
+	if (idx >= 0 && glBrokerSlotRefs_[idx] > 0u) {
+		glBrokerSlotRefs_[idx]--;
+		BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+		if (e->brokerRefs > 0u) {
+			e->brokerRefs--;
+		}
+		agx_gl_maybe_free_slot_locked(e, oldSurfs);
+	}
+	IOLockUnlock(slock);
+	IOLockUnlock(lock_);
+	agx_gl_release_iosurfaces_unlocked(agx_iosurface_root(), oldSurfs);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AGXDeviceUserClient::glSurfaceMethod(uint32_t selector, IOExternalMethodArguments * arguments)
+{
+	using namespace baldur_gl_surface;
+	if (closed_) {
+		return kIOReturnNotReady;
+	}
+	switch (selector) {
+	case kSelSurfReadLockOptions:
+	case kSelSurfWriteLockOptions:
+	case kSelSurfReadLock:
+	case kSelSurfWriteLock: {
+		if (arguments->structureOutput == NULL || arguments->structureOutputSize < sizeof(AccelSurfaceInfo)) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(lock_);
+		const uint32_t sid = glSurfSid_;
+		IOLockUnlock(lock_);
+		IOLock * slock = agx_gl_surf_lock_get();
+		if (sid == 0u || slock == NULL) {
+			return kIOReturnNotReady;
+		}
+		AccelSurfaceInfo info{};
+		IOReturn r = kIOReturnNotFound;
+		IOLockLock(slock);
+		const int idx = agx_gl_find_slot_locked(sid);
+		if (idx >= 0) {
+			const BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+			bool s0Valid = e->surfs[0] != NULL && agxIoSurfGetUnlockSeed(e->surfs[0]) != e->initialSeed[0];
+			bool s1Valid = e->surfs[1] != NULL && agxIoSurfGetUnlockSeed(e->surfs[1]) != e->initialSeed[1];
+			if (!s0Valid && !s1Valid) {
+				if (e->touchedMask != 0u) {
+					s0Valid = (e->touchedMask & 1u) != 0u && e->surfs[0] != NULL;
+					s1Valid = (e->touchedMask & 2u) != 0u && e->surfs[1] != NULL;
+				} else if (e->clientAttached) {
+					s0Valid = e->surfs[0] != NULL;
+					s1Valid = e->surfs[1] != NULL;
+				}
+			}
+			uint32_t w = 0u, h = 0u;
+			agx_gl_effective_dims_locked(e, &w, &h);
+			if (w == 0u) w = e->bufW;
+			if (h == 0u) h = e->bufH;
+			fillAccelSurfaceInfo(&info, s0Valid, s1Valid, w, h, e->mode);
+			r = kIOReturnSuccess;
+		}
+		IOLockUnlock(slock);
+		if (r == kIOReturnSuccess) {
+			memcpy(arguments->structureOutput, &info, sizeof(info));
+			arguments->structureOutputSize = sizeof(info);
+			OSIncrementAtomic(&agx_gl_surf_locks);
+		}
+		return r;
+	}
+	case kSelSurfReadUnlockOptions:
+	case kSelSurfWriteUnlockOptions:
+	case kSelSurfReadUnlock:
+	case kSelSurfWriteUnlock:
+	case kSelSurfQueryLock:
+		return kIOReturnSuccess;
+	case kSelSurfGetState:
+		if (arguments->scalarOutputCount < 1u || arguments->scalarOutput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		arguments->scalarOutput[0] = kGlSurfaceStateIdleBit;
+		arguments->scalarOutputCount = 1u;
+		return kIOReturnSuccess;
+	case kSelSurfRead:
+	case kSelSurfFlush:
+		return kIOReturnUnsupported;
+	case kSelSurfSetIDMode: {
+		if (arguments->scalarInputCount < 2u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		const uint32_t newSid = static_cast<uint32_t>(arguments->scalarInput[0]);
+		const uint32_t rawMode = static_cast<uint32_t>(arguments->scalarInput[1]);
+		uint32_t bpp = 4u, fourcc = 0x42475241u;
+		if (newSid == 0u || !decodeColorDepthMode(rawMode, true, &bpp, &fourcc)) {
+			return kIOReturnBadArgument;
+		}
+		IOLock * slock = agx_gl_surf_lock_get();
+		if (slock == NULL) {
+			return kIOReturnNoMemory;
+		}
+		OSObject * oldDetach[2] = { NULL, NULL };
+		OSObject * oldResize[2] = { NULL, NULL };
+		IOReturn r = kIOReturnSuccess;
+
+		IOLockLock(lock_);
+		const uint32_t prevSid = glSurfSid_;
+		IOLockLock(slock);
+		if (prevSid != 0u && prevSid != newSid) {
+			const int prevIdx = agx_gl_find_slot_locked(prevSid);
+			if (prevIdx >= 0) {
+				if (agx_gl_surfs[prevIdx].ucRefs > 0u) {
+					agx_gl_surfs[prevIdx].ucRefs--;
+				}
+				agx_gl_maybe_free_slot_locked(&agx_gl_surfs[prevIdx], oldDetach);
+			}
+			glSurfSid_ = 0u;
+		}
+		const int idx = agx_gl_find_or_alloc_slot_locked(newSid);
+		if (idx < 0) {
+			r = kIOReturnNoResources;
+		} else {
+			BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+			if (glSurfSid_ != newSid) {
+				e->ucRefs++;
+				glSurfSid_ = newSid;
+			}
+			e->mode = rawMode & ~kGlSurfaceModeSurface2Bit;
+			e->bpp = bpp;
+			e->fourcc = fourcc;
+			if (e->boundsW != 0u && e->boundsH != 0u) {
+				r = agx_gl_ensure_buffers_locked(e, task_, oldResize);
+			}
+		}
+		IOLockUnlock(slock);
+		IOLockUnlock(lock_);
+		IOService * root = agx_iosurface_root();
+		agx_gl_release_iosurfaces_unlocked(root, oldDetach);
+		agx_gl_release_iosurfaces_unlocked(root, oldResize);
+		return r;
+	}
+	case kSelSurfSetScale: {
+		if (arguments->scalarInputCount < 1u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		const uint32_t scaleOpts = static_cast<uint32_t>(arguments->scalarInput[0]);
+		uint32_t sw = 0u, sh = 0u;
+		if (arguments->structureInputSize != 0u) {
+			if (arguments->structureInput == NULL || arguments->structureInputSize < sizeof(AccelSurfaceScaling)) {
+				return kIOReturnBadArgument;
+			}
+			AccelSurfaceScaling sc{};
+			memcpy(&sc, arguments->structureInput, sizeof(sc));
+			if (sc.sourceW < 0 || sc.sourceH < 0 ||
+			    static_cast<uint32_t>(sc.sourceW) > kGlSurfaceMaxDim ||
+			    static_cast<uint32_t>(sc.sourceH) > kGlSurfaceMaxDim) {
+				return kIOReturnBadArgument;
+			}
+			sw = static_cast<uint32_t>(sc.sourceW);
+			sh = static_cast<uint32_t>(sc.sourceH);
+		}
+		IOLockLock(lock_);
+		const uint32_t sid = glSurfSid_;
+		IOLockUnlock(lock_);
+		IOLock * slock = agx_gl_surf_lock_get();
+		if (sid == 0u || slock == NULL) {
+			return kIOReturnNotReady;
+		}
+		OSObject * oldSurfs[2] = { NULL, NULL };
+		IOReturn r = kIOReturnNotFound;
+		IOLockLock(slock);
+		const int idx = agx_gl_find_slot_locked(sid);
+		if (idx >= 0) {
+			BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
+			e->scaleOptions = scaleOpts;
+			e->scaledW = sw;
+			e->scaledH = sh;
+			r = agx_gl_ensure_buffers_locked(e, task_, oldSurfs);
+		}
+		IOLockUnlock(slock);
+		agx_gl_release_iosurfaces_unlocked(agx_iosurface_root(), oldSurfs);
+		return r;
+	}
+	case kSelSurfSetShape:
+		if (arguments->scalarInputCount < 2u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		return glSurfaceSetShape(arguments, 0ULL);
+	case kSelSurfSetShapeBacking:
+		if (arguments->scalarInputCount < 4u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		return glSurfaceSetShape(arguments, arguments->scalarInput[2]);
+	case kSelSurfSetShapeBackingLen:
+		if (arguments->scalarInputCount < 5u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		return glSurfaceSetShape(arguments, arguments->scalarInput[2]);
+	case kSelSurfControl: {
+		if (arguments->scalarInputCount < 2u || arguments->scalarInput == NULL ||
+		    arguments->scalarOutputCount < 1u || arguments->scalarOutput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t outVal = 0u;
+		const IOReturn r = glSurfaceControl(
+		    static_cast<uint32_t>(arguments->scalarInput[0]),
+		    static_cast<uint32_t>(arguments->scalarInput[1]),
+		    &outVal);
+		arguments->scalarOutput[0] = outVal;
+		arguments->scalarOutputCount = 1u;
+		return r;
+	}
+	case kSelSurfSignalSharedEvent:
+		if (arguments->scalarInputCount < 3u || arguments->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		return glSurfaceSignalEvent(
+		    arguments->scalarInput[0],
+		    static_cast<uint32_t>(arguments->scalarInput[1]),
+		    arguments->scalarInput[2]);
+	case kSelBrokerQuery:
+		return glBrokerQuery(arguments);
+	case kSelBrokerRegPorts:
+		if (arguments->scalarOutputCount >= 1u && arguments->scalarOutput != NULL) {
+			arguments->scalarOutput[0] = 1ULL;
+			arguments->scalarOutputCount = 1u;
+		}
+		return kIOReturnSuccess;
+	case kSelBrokerUnreg:
+		return glBrokerUnreg(arguments);
+	case kSelBrokerAttach:
+		return glBrokerAttach(arguments);
+	case kSelBrokerPresent:
+		return glBrokerPresent(arguments);
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
 IOReturn
 AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * arguments, IOExternalMethodDispatch * dispatch,
     OSObject * target, void * reference)
@@ -3348,7 +4286,13 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	uint32_t outSize;
 	IOReturn r;
 
-	if (arguments == NULL || arguments->structureInputDescriptor != NULL || arguments->structureOutputDescriptor != NULL) {
+	if (arguments == NULL) {
+		return kIOReturnBadArgument;
+	}
+	if (openType_ == baldur_gl_surface::kGlOpenTypeSurface2 || openType_ == baldur_gl_surface::kGlOpenTypeSurface1) {
+		return glSurfaceMethod(selector, arguments);
+	}
+	if (arguments->structureInputDescriptor != NULL || arguments->structureOutputDescriptor != NULL) {
 		return kIOReturnBadArgument;    /* (every v2 record is inline: the largest, Submit's, is 3104 bytes) */
 	}
 	outSize = arguments->structureOutputSize;
@@ -3808,7 +4752,27 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 			r = kIOReturnBusy;      /* (as no free GPU space: mount's answer) */
 		}
 	}
-	if (client != 0 && type == kAGXOpenType && handler != NULL && listed) {
+	const bool glSurfOpen = (client != 0 && __atomic_load_n(&agx_glbundle_on, __ATOMIC_ACQUIRE) != 0u &&
+	    (type == baldur_gl_surface::kGlOpenTypeSurface2 || type == baldur_gl_surface::kGlOpenTypeSurface1));
+	if (glSurfOpen && handler != NULL) {
+		uc = AGXDeviceUserClient::make(owningTask, securityID, type, properties);
+		if (uc != NULL && uc->attach(this)) {
+			if (uc->start(this)) {
+				made = uc;
+				r = kIOReturnSuccess;
+				if (type == baldur_gl_surface::kGlOpenTypeSurface2) {
+					OSIncrementAtomic(&agx_gl_surf_opens);
+				} else {
+					OSIncrementAtomic(&agx_gl_broker_opens);
+				}
+			} else {
+				uc->detach(this);
+			}
+		}
+		if (made == NULL) {
+			OSSafeReleaseNULL(uc);
+		}
+	} else if (client != 0 && type == kAGXOpenType && handler != NULL && listed) {
 		uc = AGXDeviceUserClient::make(owningTask, securityID, type, properties);
 		if (uc != NULL && uc->attach(this)) {
 			if (uc->start(this) && (r = uc->mount()) == kIOReturnSuccess) {
@@ -3835,8 +4799,11 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 		if (name[0] == '\0') {
 			proc_selfname(name, sizeof(name));
 		}
-		IOLog("agx: %s opens type %#x: %s%s\n", name, (unsigned)type, made == NULL ? (!listed ? "refused (not on iceagx_clients)" : r == kIOReturnBusy ? "refused (no GPU space)" :
-		    "refused") : uc->isLive() ? "ABI v2 client" : "ABI v2 client (skeleton)",
+		const char * desc = made == NULL ? (!listed ? "refused (not on iceagx_clients)" : r == kIOReturnBusy ?
+		    "refused (no GPU space)" : "refused") : glSurfOpen ? (type == baldur_gl_surface::kGlOpenTypeSurface2 ?
+		    "GL surface client (0x20)" : "GL broker client (0x0)") : uc->isLive() ? "ABI v2 client" :
+		    "ABI v2 client (skeleton)";
+		IOLog("agx: %s opens type %#x: %s%s\n", name, (unsigned)type, desc,
 		    agx_is_render_server(name, sizeof(name)) ? " [render server]" : "");
 	}
 	if (made == NULL) {
@@ -3975,6 +4942,13 @@ agx_attach_baldur_diag(OSDictionary * table)
 	agx_set_u32(table, "BaldurGpuMethodRefused", static_cast<uint32_t>(agx_method_refused));
 	agx_set_u32(table, "BaldurGpuLastRefusedMethod", __atomic_load_n(&agx_last_refused_method, __ATOMIC_ACQUIRE));
 	agx_set_u32(table, "BaldurGpuLastRefusedErr", __atomic_load_n(&agx_last_refused_err, __ATOMIC_ACQUIRE));
+	agx_set_u32(table, "BaldurGpuGlSurfOpens", static_cast<uint32_t>(agx_gl_surf_opens));
+	agx_set_u32(table, "BaldurGpuGlBrokerOpens", static_cast<uint32_t>(agx_gl_broker_opens));
+	agx_set_u32(table, "BaldurGpuGlSurfActive", static_cast<uint32_t>(agx_gl_surf_active));
+	agx_set_u32(table, "BaldurGpuGlSurfPorts", static_cast<uint32_t>(agx_gl_surf_ports));
+	agx_set_u32(table, "BaldurGpuGlSurfLocks", static_cast<uint32_t>(agx_gl_surf_locks));
+	agx_set_u32(table, "BaldurGpuGlSurfPresents", static_cast<uint32_t>(agx_gl_surf_presents));
+	agx_set_u32(table, "BaldurGpuGlSurfEvents", static_cast<uint32_t>(agx_gl_surf_events));
 }
 
 /* the whole table (IORegistryEntryCreateCFProperties): publish live SM8850 telemetry and route agx-nmv2 processes */

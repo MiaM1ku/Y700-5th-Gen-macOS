@@ -1462,6 +1462,7 @@ constexpr uint8_t kAcmCmdAddCredential = 5;
 constexpr uint8_t kAcmCmdContextGetData = 41;
 constexpr uint32_t kAcmCredPasscodeValidated2 = 10;
 constexpr uint32_t kAcmScopeContext = 1;
+constexpr uint32_t kAcmSuidAny = 0xffffffffu;  // -1 (Util_AllocCredential default; passes _findValidCredential SUID check)
 constexpr uint32_t kAcmPasscodeValidatedFlagNotSet = 1u << 0;
 constexpr uint32_t kAcmDataPassphrase = 5;
 constexpr uint32_t kAcmDataPassphraseExtractable = 7;
@@ -1613,9 +1614,12 @@ IOReturn acmAddPasscodeValidated2(const uint8_t handle[kAcmHandleBytes], const u
     cmd[7] = kAcmVersion;
     memcpy(cmd + kAcmHeaderBytes, handle, kAcmHandleBytes);
 
-    // ACMCredential header (32 bytes) at cmd + 24; domain (+4) and timestamp (+16) are filled by ACM itself.
+    // ACMCredential header (32 bytes) at cmd + 24; domain (+4), timestamp (+16), and useCount (+24) are filled by ACM.
+    // suid (+12) must be -1 (0xffffffff, matching Util_AllocCredential), otherwise _findValidCredential rejects the
+    // credential with "session UUID does not match (credset), SUID=0, credSetSUID=501" on user-501 ACM contexts.
     uint8_t *cred = cmd + kAcmHeaderBytes + kAcmHandleBytes;
     putLe32(cred + 0, kAcmCredPasscodeValidated2);
+    putLe32(cred + 12, kAcmSuidAny);
     putLe32(cred + 28, static_cast<uint32_t>(kAcmPasscodeValidated2DataBytes));
 
     // ACMCredentialDataPasscodeValidated2 (52 bytes) at cred + 32:

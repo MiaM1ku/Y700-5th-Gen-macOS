@@ -11,8 +11,8 @@
 | Phase 0 | 9008 原厂固件解包、实时 FDT 提取、16GB DDR 内存图测绘 | ✅ 完成 | `boards/baldur/`、`firmware/baldur/vendor/SecParti.cfg` |
 | Phase 1 | SM8850 Mu-Silicium UEFI (`baldurPkg`) + UniXNU 引导链 + 锁 BL `efisp` 双槽方案 | ✅ 完成 | `boot_a` = Android，`boot_b` = macOS UEFI，`baldur-set-tries1` 自动回退 |
 | Phase 2 | XNU 27.3 SM8850 补丁适配、UFS 4.1 持久化 APFS 根盘、进入 macOS 桌面 | ✅ 完成 | 8 核 Oryon 全频运行（PDP SCMI 动态调频 + 55 路 TSENS 温控）；7-Zip (`7zz b`) 单核 **7,492 MIPS @ 4.39 GHz** / 多核 **42,452 MIPS @ 3.68 GHz** |
-| Phase 3 | 多档刷新率（60–165Hz）+ HiDPI、Adreno 840v2 1200 MHz DCVS/Metal、2× AW88461 双扬声器 + WCD9395 SoundWire 麦克风（`baldur-audio=3`）、Iris VPU 4.0 4K HEVC 硬解、PMK8850 离线硬件 RTC、PSCI `ret` cpuidle、NT36536 触控、`baldur-osk` Liquid Glass 控制中心与虚拟键盘、6 轴 IMU 自动旋屏、WCN7860 Wi-Fi（含自动回连）& 蓝牙、USB-C OTG 键鼠/Hub、PMIC-GLINK 电池、实体按键、AW99706A 背光 | ✅ 完成 | 均已在真机验证通过 |
-| Phase 4 | USB-C DP / HDMI 外接显示、S2idle 深度休眠唤醒恢复、复杂 3D / OpenGL 图形兼容 | 🔄 进行中 | DP 外接输出与 S2idle 唤醒恢复仍在持续调试 |
+| Phase 3 | 多档刷新率（60–165Hz）+ HiDPI、Adreno 840v2 1200 MHz DCVS/Metal + OpenGL-over-Metal 3D（CorelDRAW 2026 3D 实测通过）、USB-C DP/HDMI 外接显示与热插拔（3440×1440 / 1080p@120Hz）、隐私与安全「仍要打开」ACM 授权、2× AW88461 双扬声器 + WCD9395 SoundWire 麦克风（`baldur-audio=3`）、Iris VPU 4.0 4K HEVC 硬解、PMK8850 离线硬件 RTC、PSCI `ret` cpuidle、NT36536 触控、`baldur-osk` Liquid Glass 控制中心与虚拟键盘、6 轴 IMU 自动旋屏、WCN7860 Wi-Fi（含自动回连）& 蓝牙、USB-C OTG 键鼠/Hub、PMIC-GLINK 电池、实体按键、AW99706A 背光 | ✅ 完成 | 均已在真机验证通过 |
+| Phase 4 | S2idle 深度休眠唤醒恢复（USB OTG / 锁屏恢复）、GPU IFPC/ACD 省电优化 | 🔄 进行中 | 8 核 PSCI `ret` cpuidle 已验证，S2idle 唤醒恢复持续调试 |
 
 ---
 
@@ -28,14 +28,14 @@
 | **UFS 4.1 存储** | UFSHC `0x1d84000`，SMMU SID `0x60`，LUN0 按分区名挂载 `macos` / `macos_esp` / `macos_nvram` | `NativeUfs` | ✅ 正常 |
 | **显示 (DPU / GOP)** | 1904×3040 @ 60/90/120/165Hz（stride `7616`），支持 100%–250% HiDPI | `NativeGopDisplay` | ✅ 正常 |
 | **硬件背光** | Awinic AW99706A @ `0x76`（QUP2 SE4 / TLMM GPIO 208 SDA + GPIO 209 SCL；`0x04/0x05` 12-bit 亮度，`0x0D` 开关） | `BaldurBacklight` | ✅ 正常 |
-| **GPU** | Adreno 840v2（`chipid 0x44050a31`，18 OPP 最高 1200 MHz，DCVS + TSENS5 温控 + 硬件 IO 一致性） | `BaldurGpu` + `NativeAdrenoMetal` | ✅ 正常 |
+| **GPU & OpenGL 3D** | Adreno 840v2（`chipid 0x44050a31`，18 OPP 最高 1200 MHz，DCVS + TSENS5 温控 + 硬件 IO 一致性 + `IOGPUSurfaceMTL` `0x20` + AIR 元数据清洗） | `BaldurGpu` + `NativeAdrenoMetal` + `BaldurMetalGL` | ✅ 正常 |
 | **触控屏** | Novatek NT36536（SPI19 `0x1a80000`，INT GPIO158，RST GPIO66） | `BaldurTouch` | ✅ 正常 |
 | **虚拟键盘 & 控制中心** | 虚拟 HID `0x1af4:0x4b42` + Liquid Glass 控制中心、旋转 HUD、动态音量键与外接键盘自动隐藏 OSK | `tools/baldur-osk` | ✅ 正常 |
 | **传感器 & 自动旋屏** | ADSP FastRPC (`lsm6dsv` 6 轴 IMU + `stk3acx` 光感)，四向旋屏 + `CGDisplayFade` | `Sm8750Sensors` + `sm8750-rotated` | ✅ 正常 |
 | **Wi-Fi** | WCN7860（PCIe0，WLAN_EN GPIO16，PERST GPIO102，共享 PMU 供电轨） | `Sm8750Wifi` + `Sm8750AirLink` + `sm8750-wifi-join` | ✅ 正常 |
 | **蓝牙** | WCN7860（QUP3 SE5 UART18 `0x1994000`，BT_EN SPMI1 `0x98c`，FAT12 `bluetooth_a`） | `Sm8750Bluetooth` + `BaldurBtHciShim` | ✅ 正常 |
 | **USB-C OTG (双口)** | DWC3 `0xa600000`（SMMU 恒等映射 + 3 中断源 + Park Mode 关闭 + HIDRM 放行）+ `pmih0108` / `PTN3222` + 端口切换 `GPIO30` | `Sm8750UsbHost` + `Sm8750XhciHost` | ✅ 正常 |
-| **USB-C DP / HDMI** | DP0 `0x09ad2000` + DISPCC `0x09ba2000` + QMPv8 `0x088e8000` + DPU13 `0x09800000` + FSA4480（I2C5 `0x43`） | `Sm8750Dp` | 🔄 调试中 |
+| **USB-C DP / HDMI** | DP0 `0x09ad2000` + DISPCC `0x09ba2000` + QMPv8 `0x088e8000` + DPU13 `0x09800000` + FSA4480（I2C5 `0x43`），支持 3440×1440 / 1080p@120Hz 与热插拔恢复 | `Sm8750Dp` + `NativeGopDisplay` | ✅ 正常 |
 | **电池与电源** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) + `AppleSmartBattery` | `BaldurAdsp` + `BaldurPower` | ✅ 正常 |
 | **实体按键** | PMK8850 PON (`PPID 0x013`, Power / Vol-) + TLMM GPIO101 (Vol+)，支持内核级动态音量键换向 | `BaldurButtons` | ✅ 正常 |
 | **空闲省电 / S2idle** | PSCI `CPU_SUSPEND`（8 核 `ret` cpuidle 已验证；S2idle 唤醒 USB/锁屏修复中）+ PDC v3.2 + RPMh | `xnu-kit/kernel/patches/`（`baldur-sm8850-s2idle`） | 🔄 调试中 |
