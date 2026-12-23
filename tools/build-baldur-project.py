@@ -288,7 +288,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /bin/date
             /usr/sbin/sysctl hw.memsize kern.bootargs 2>&1
             echo "--- Firmware & libexec ---"
-            /bin/ls -la /Library/Firmware/WCN7860 /opt/baldur/libexec 2>&1
+            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/BaldurAudio /opt/baldur/libexec 2>&1
             echo "--- Launchd jobs ---"
             /bin/launchctl list 2>&1 | /usr/bin/grep -E "baldur|baldur" || true
             echo "--- LoginWindow & ScreenLock ---"
@@ -311,6 +311,11 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -l -r -c Sm8750Wifi -d 1 2>&1 | /usr/bin/grep -v '"sm8750-wifi-scan" =' | /usr/bin/head -n 60
             echo "--- IOReg Sm8750AirLinkController ---"
             /usr/sbin/ioreg -l -r -c Sm8750AirLinkController -d 1 2>&1 | /usr/bin/grep -v '"IOReportLegend" =' | /usr/bin/head -n 50
+            echo "--- BaldurAudio / CoreAudio ---"
+            /usr/sbin/ioreg -l -r -c BaldurAudio -d 1 2>&1 | /usr/bin/head -n 55
+            /usr/sbin/ioreg -l -r -c BaldurAudioOutput -d 1 2>&1 | /usr/bin/head -n 45
+            /usr/sbin/ioreg -l -r -c Sm8750AudioDevice -d 1 2>&1 | /usr/bin/head -n 45
+            /usr/sbin/system_profiler SPAudioDataType 2>&1 | /usr/bin/head -n 45 || true
             echo "--- IOReg Sm8750Sensors ---"
             /usr/sbin/ioreg -l -r -c Sm8750Sensors -d 1 2>&1 | /usr/bin/head -n 80
             echo "--- Battery & Power (pmset / BaldurPower / AppleSmartBattery) ---"
@@ -338,6 +343,8 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
                     /usr/bin/tail -n 40 "$lf" 2>&1
                 fi
             done
+            echo "--- dmesg (BaldurAudio dedicated trace) ---"
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "BaldurAudio|Sm8750Audio" | /usr/bin/tail -n 80
             echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
             /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
             echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / RAM; Wi-Fi scan spam omitted) ---"
@@ -530,9 +537,24 @@ def main() -> None:
         *((wifi_fw_dir / f, f"Library/Firmware/WCN7860/{f}", 0o644) for f in wifi_fw_names),
     ]
 
+    project_mounts = [
+        "System/Library/Extensions",
+        "System/Library/LaunchDaemons",
+        "System/Library/LaunchAgents",
+        "Library/Firmware/novatek",
+        "Library/Firmware/WCN7860",
+        "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610",
+        "opt/baldur",
+    ]
+    audio_fw = FW / "audio/aw882xx_acf.bin"
+    if audio_fw.is_file():
+        base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))
+        project_mounts.append("Library/Firmware/BaldurAudio")
+
     all_files = base_files + seed_files
+    mounts_toml = ", ".join(f'"{m}"' for m in project_mounts)
     lines = [
-        'project_mounts = ["System/Library/Extensions", "System/Library/LaunchDaemons", "System/Library/LaunchAgents", "Library/Firmware/novatek", "Library/Firmware/WCN7860", "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610", "opt/baldur"]',
+        f"project_mounts = [{mounts_toml}]",
         "",
     ]
     for src, dst, mode in all_files:

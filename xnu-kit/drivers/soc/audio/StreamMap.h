@@ -6,6 +6,15 @@ namespace baldur {
 using namespace sm8750wifi::iova;
 constexpr unsigned count = sizeof(baldur_audio_sids) / sizeof(*baldur_audio_sids);
 struct Match { unsigned slot; uint32_t oldSmr, oldS2cr, desired; };
+inline bool isForbiddenAudioBank(unsigned b) {
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    // On SM8850 apps-smmu@15000000, CB 0/3/7/8 and >= 78 are platform/hypervisor reserved.
+    return b == 0u || b == 3u || b == 7u || b == 8u || b > BALDUR_AUDIO_SMMU_MAX_CB;
+#else
+    (void)b;
+    return false;
+#endif
+}
 template<class Registers>
 bool findAudioBank(Registers &mmu, Match (&matches)[count], unsigned &nMatches, unsigned &bank, unsigned &cb, unsigned &oas) {
     const unsigned id0 = mmu.read(kIdr0), id1 = mmu.read(kIdr1), id2 = mmu.read(kIdr2);
@@ -17,7 +26,9 @@ bool findAudioBank(Registers &mmu, Match (&matches)[count], unsigned &nMatches, 
     bool used[128] = {}, covered[count] = {};
     unsigned freeSlots[count], nFree = 0;
     nMatches = 0;
-    for (unsigned i=0; i<groups; ++i) {
+    // Scan descending so newly allocated SMR slots come from the high end (127..), matching VideoSmmu.h
+    // and staying clear of low bootloader/handoff/hypervisor SMR groups.
+    for (unsigned i = groups; i-- > 0;) {
         unsigned smr = mmu.read(smrOffset(i)), s2cr = mmu.read(s2crOffset(i));
         if (!(smr >> 31)) { if (nFree < count) freeSlots[nFree++] = i; continue; }
         const unsigned type = (s2cr >> 16) & 3, assigned = s2cr & 255, mask = (smr >> 16) & 0x7fff;
@@ -32,7 +43,7 @@ bool findAudioBank(Registers &mmu, Match (&matches)[count], unsigned &nMatches, 
         if (!hit) continue;
         // A masked firmware entry can be redirected only if ALL its IDs belong to audio.
         if (hit != (1u << __builtin_popcount(mask)) || nMatches == count ||
-            (type == 0 && (assigned >= banks || (mmu.read((pages+assigned)*4096) & kSctlrM)))) return false;
+            (type == 0 && (assigned >= banks || isForbiddenAudioBank(assigned) || (mmu.read((pages+assigned)*4096) & kSctlrM)))) return false;
         matches[nMatches++] = {i,smr,s2cr,smr};
     }
     for (unsigned i=0; i<count; ++i) if (!covered[i]) {
@@ -43,8 +54,15 @@ bool findAudioBank(Registers &mmu, Match (&matches)[count], unsigned &nMatches, 
     // Stage-2-only banks precede the stage-1 banks. Allocate from the high end like Sm8750Wifi and Sm8750Sensors.
     const unsigned firstS1 = (id1 >> 16) & 255;
     for (unsigned b = banks - 1; b-- > firstS1;) {
-        if (used[b] || (mmu.read((pages+b)*4096) & kSctlrM)) continue;
-        bank = b; cb = (pages+b)*4096;
+        if (isForbiddenAudioBank(b)) continue;
+        if (used[b]) continue;
+        const unsigned off = (pages + b) * 4096;
+        if (mmu.read(off) & kSctlrM) continue;
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+        const uint32_t cbar = mmu.read(cbarOffset(b));
+        if ((cbar != 0u && ((cbar >> 16) & 3u) != 1u) || (mmu.read(off + kCbFsr) & kFsrFaults)) continue;
+#endif
+        bank = b; cb = off;
         return true;
     }
     return false;

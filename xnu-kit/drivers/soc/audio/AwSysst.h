@@ -8,3 +8,11 @@
 static inline bool aw88261_sysst_ready(unsigned value) {
     return (value & AW88261_BIT_PLL_CHECK) == AW88261_BIT_PLL_CHECK;
 }
+
+// AW88461 (PID 0x2308) SYSST check after AMPPD is released (aw_dev_sysst_check):
+// BSTS (bit 9) | CLKS (bit 4) | PLLS (bit 0) when noise gate is enabled (NGCTRL3 bit 0 = 1),
+// plus SWS (bit 8) when noise gate is disabled.
+static inline bool aw2308_sysst_ready(unsigned value, bool noiseGateEnabled) {
+    const unsigned check = noiseGateEnabled ? 0x0211u : 0x0311u;
+    return ((value & 0x4b3fu) & check) == check;
+}

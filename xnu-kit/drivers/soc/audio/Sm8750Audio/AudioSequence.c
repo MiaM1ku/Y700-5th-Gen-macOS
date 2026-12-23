@@ -178,15 +178,24 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
     s->state = ArSeqUnwinding;
 }
 
-/* ---------------------------------------------------------------------------------------------------- piano's speaker plan */
+/* ---------------------------------------------------------------------------------------------------- speaker plan */
 static const ArSpeakerPlan *plan(const ArSeq *s) {return (const ArSpeakerPlan *)s->context;}
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_PRI_MI2S_IBIT, AR_I2S_BIT_CLOCK);}
+static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_PRI_MI2S_IBIT, 0);}
+#else
 static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
 static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
+#endif
 static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_device(o, c, s->port, t);}
 static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);}
 static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_logger(o, c, s->port, t);}
 static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_mfc(o, c, s->port, t, &plan(s)->slots);}
-static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->slots);}
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+static uint32_t dev_ep(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_i2s(o, c, s->port, t, &plan(s)->i2s, &plan(s)->slots);}
+#else
+static uint32_t dev_ep(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->slots);}
+#endif
 static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t);}
 static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);}
 static uint32_t str_shmem(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_shmem(o, c, s->port, t, &plan(s)->stream);}
@@ -215,8 +224,8 @@ static int amps_off(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p-
 #define SPEAKER_GRAPH_STEPS \
     {CMD("open speaker device graph", open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device MFC 32-bit stereo slots", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device Primary MI2S interface", dev_ep, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
@@ -229,18 +238,18 @@ static int amps_off(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p-
     {"amplifiers on", 0, 0, 0, amps_on, 0, 0, 0, amps_off, 0}
 
 static const ArStep kSpeaker[] = {
-    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    {CMD("Primary MI2S bit clock 3.072 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
 };
 
 static const ArStep kSpeakerHoldClock[] = {
-    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
+    {CMD("Primary MI2S bit clock 3.072 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
     SPEAKER_GRAPH_STEPS,
 };
 
 /* The bit clock an earlier session held, released at this close. */
 static const ArStep kSpeakerReleaseHeld[] = {
-    {"tdm bit clock 6.144 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    {"Primary MI2S bit clock 3.072 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
 };
 
@@ -270,9 +279,15 @@ const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, uns
 void ar_speaker_defaults(ArSpeakerPlan *p)
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    ar_sm8850_i2s(&p->i2s);
+    p->stream.rate = BALDUR_AUDIO_SAMPLE_RATE; p->stream.bits = 16; p->stream.channels = BALDUR_AUDIO_I2S_CHANNELS;
+    p->slots.rate = BALDUR_AUDIO_SAMPLE_RATE; p->slots.bits = BALDUR_AUDIO_SLOT_WIDTH; p->slots.channels = BALDUR_AUDIO_I2S_CHANNELS;
+#else
     ar_sm8750_tdm(&p->tdm);
     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 4;
     p->slots.rate = 48000; p->slots.bits = 32; p->slots.channels = BALDUR_AUDIO_TDM_SLOTS;
+#endif
     p->stream_id = 0x1001;
 }
 

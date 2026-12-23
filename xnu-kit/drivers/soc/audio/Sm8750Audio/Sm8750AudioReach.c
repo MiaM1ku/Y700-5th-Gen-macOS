@@ -22,6 +22,7 @@
 #define PROP_PORT_INFO 0x08001015u
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+#define PARAM_I2S_INTF 0x08001019u
 #define PARAM_TDM_INTF 0x0800101Bu
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
@@ -135,6 +136,14 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
     return finish(&w);
 }
 
+void ar_sm8850_i2s(ArI2s *i)
+{
+    i->lpaif_type = LPAIF;
+    i->intf_idx = 0; /* I2S_INTF_TYPE_PRIMARY */
+    i->sd_line_idx = BALDUR_AUDIO_I2S_SD_LINE; /* 2 = SD_LINE_IDX_I2S_SD1 (GPIO 124) */
+    i->ws_src = 1; /* CONFIG_I2S_WS_SRC_INTERNAL */
+}
+
 void ar_sm8750_tdm(ArTdm *t)
 {
     t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = (1u << BALDUR_AUDIO_TDM_SLOTS) - 1;
@@ -161,8 +170,13 @@ uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, 
 {
     static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
     static const Container c = {AR_SG_SPEAKER, POS_STREAM};
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_I2S_SINK, AR_IID_SPK_I2S, 1, 0}};
+    static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_I2S}};
+#else
     static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_TDM_SINK, AR_IID_SPK_TDM, 1, 0}};
     static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_TDM}};
+#endif
     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
 }
 
@@ -255,11 +269,30 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
+#else
     mfc_output(&w, AR_IID_SPK_MFC, f, 0);
     const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
     for (unsigned i = 0; i < sizeof(baldur_speaker_mix) / sizeof(*baldur_speaker_mix); ++i)
         put32(&w, baldur_speaker_mix[i]);
     param_end(&w, mixing);
+#endif
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_config_speaker_i2s(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArI2s *i, const ArFormat *f)
+{
+    if (!i || !format_ok(f) || (f->channels != 1 && f->channels != 2) || !i->sd_line_idx) return 0;
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_IID_SPK_I2S, PARAM_I2S_INTF);
+    put32(&w, i->lpaif_type); put32(&w, i->intf_idx); put16(&w, i->sd_line_idx); put16(&w, i->ws_src);
+    param_end(&w, at);
+    hw_ep_mf(&w, AR_IID_SPK_I2S, f);
+    frame_size_factor(&w, AR_IID_SPK_I2S);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

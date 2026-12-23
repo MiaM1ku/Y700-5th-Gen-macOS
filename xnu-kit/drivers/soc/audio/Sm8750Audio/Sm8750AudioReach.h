@@ -40,23 +40,33 @@ extern "C" {
 #define AR_MOD_PCM_CNV 0x07001003u
 #define AR_MOD_PCM_ENC 0x07001004u
 #define AR_MOD_PCM_DEC 0x07001005u
+#define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_MOD_TDM_SINK 0x0700100Eu
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 
-/* piano's subgraphs and the instance ids the topology gives their modules. */
+/* Subgraphs and module instance ids matching the board topology (LENOVO-TB323FU on SM8850). */
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_CAPTURE 0x4003u
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+#define AR_SG_SPEAKER 0x4006u
+#define AR_IID_SPK_LOG 0x6060u
+#define AR_IID_SPK_MFC 0x6061u
+#define AR_IID_SPK_I2S 0x6062u
+#define AR_IID_SPK_TDM AR_IID_SPK_I2S
+#else
 #define AR_SG_SPEAKER 0x4010u
+#define AR_IID_SPK_LOG 0x6100u
+#define AR_IID_SPK_MFC 0x6101u
+#define AR_IID_SPK_TDM 0x6102u
+#define AR_IID_SPK_I2S AR_IID_SPK_TDM
+#endif
 #define AR_SG_MIC 0x4009u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
 #define AR_IID_PLAY_LOG 0x6004u
-#define AR_IID_SPK_LOG 0x6100u
-#define AR_IID_SPK_MFC 0x6101u
-#define AR_IID_SPK_TDM 0x6102u
 #define AR_IID_CAP_LOG 0x6020u
 #define AR_IID_CAP_MFC 0x6021u
 #define AR_IID_CAP_CNV 0x6022u
@@ -67,7 +77,7 @@ extern "C" {
 #define AR_LOG_CODE_DEVICE 0x19abu   /* the topology's logger codes (tap point 1, mode 0) */
 #define AR_LOG_CODE_STREAM 0x19afu
 
-/* PCM channel types (the AudioReach API's) of a 4-channel stream. */
+/* PCM channel types (the AudioReach API's). */
 #define AR_CH_FL 1u
 #define AR_CH_FR 2u
 #define AR_CH_LS 4u
@@ -75,9 +85,19 @@ extern "C" {
 
 typedef struct {
     uint32_t rate;           /* Hz */
-    uint16_t bits;           /* 16 (streams) or 32 (the TDM slots) */
+    uint16_t bits;           /* 16 (streams) or 32 (I2S/TDM slots) */
     uint16_t channels;       /* 1, 2 or 4 */
 } ArFormat;
+
+/* The I2S sink's interface (PARAM_ID_I2S_INTF_CFG 0x08001019). */
+typedef struct {
+    uint32_t lpaif_type;     /* 0 LPAIF */
+    uint32_t intf_idx;       /* 0 PRIMARY MI2S */
+    uint16_t sd_line_idx;    /* 2 SD_LINE_IDX_I2S_SD1 (TLMM GPIO 124 on baldur) */
+    uint16_t ws_src;         /* 1 CONFIG_I2S_WS_SRC_INTERNAL */
+} ArI2s;
+void ar_sm8850_i2s(ArI2s *i);
+#define AR_I2S_BIT_CLOCK (BALDUR_AUDIO_SAMPLE_RATE * BALDUR_AUDIO_I2S_CHANNELS * BALDUR_AUDIO_SLOT_WIDTH)
 
 /* The TDM sink's interface (PARAM_ID_TDM_INTF_CFG): which LPAIF interface and the frame. */
 typedef struct {
@@ -101,8 +121,10 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
  * port: the GPR port the answers come back to; token: echoed in the answer. */
 uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t ar_config_speaker_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-/* f: the slots' format (48000, 32, 4); the MFC's output channel map is the default map of f->channels. */
+/* f: the slots' format (48000, 32, 2 on SM8850 I2S); the MFC's output channel map is the default map of f->channels. */
 uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* The I2S interface, hardware endpoint media format (f) and frame size factor, in one packet. */
+uint32_t ar_config_speaker_i2s(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArI2s *i, const ArFormat *f);
 /* The TDM interface, the hardware endpoint's media format (f) and its frame size factor, in one packet. */
 uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArTdm *t, const ArFormat *f);
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
@@ -148,6 +170,7 @@ int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
 #define AR_OP_PRM_RELEASE 0x01001010u
 #define AR_OP_PRM_REQUEST_DONE 0x02001002u
 #define AR_OP_PRM_RELEASE_DONE 0x02001003u
+#define AR_CLK_PRI_MI2S_IBIT 0x100u  /* Primary MI2S internal bit clock (Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT) */
 #define AR_CLK_SEC_TDM_IBIT 0x202u   /* the secondary TDM's internal bit clock: PRM's id (the DT's index is 37 = 0x25) */
 #define AR_CLK_VA_CORE_MCLK 0x307u   /* PRM's VA core mclk: not what piano's VA macro names (below) */
 /* piano's VA macro (DT codec@7660000) names <q6prmcc 0x39 1> as its "mclk": DT index 57 = LPASS_CLK_ID_TX_CORE_MCLK, PRM's 0x30c

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Board routing: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2,
-// sm8750-baldur.dts, lpass-{va,tx,rx}-macro.c and the WCD9390 TX SoundWire DAI.
+// Board routing: SM8850 (TB-323FU / baldur) live-fdt.dtb & tb323fu-linux baldur-audio.dtsi,
+// lpass-{va,tx,rx}-macro.c (including decimator filter tuning block) and WCD9395 TX SoundWire DAI.
 #include <IOKit/IOService.h>
 #include "CaptureHardware.h"
 #include "Wcd9390.h"
 #include "BaldurMicBoard.h"
-#include "SpmiObserver.h"
 
 extern "C" int baldur_adsp_vrm_enable(const char *resource, uint32_t millivolts);
 
@@ -89,11 +88,20 @@ void hpf(unsigned reg,unsigned value) {
     bits(txMacro,reg+0x18,3,2);
     bits(txMacro,reg+0x18,3,1);
 }
+unsigned swrMicMux(unsigned adc) {
+    // Master port 2 carries SWR_MIC0..3 (mux 1..4), port 3 carries SWR_MIC4..7 (mux 5..8), etc.
+    const unsigned masterPort = micboard::tx_port_mapping[0];
+    return (masterPort >= 2u ? (masterPort - 2u) * 4u : 0u) + adc;
+}
 bool enableDecimators() {
     decimatorsOn=true;
     for (auto p:micboard::paths) {
         const unsigned reg=0x400+0x80*p.dec, mux=0x100+8*p.dec;
-        bits(txMacro,mux,15,p.adc);
+        const unsigned tuningBase=0x800+0x80*p.dec;
+        // Board decimator filter tuning (0x800 + 0x80*dec): lost across LPASS power cycles,
+        // so programmed on every enable (live-fdt adapt-tuning-reg-values / tb323fu patch 0035).
+        for (auto pair:micboard::dec_tuning) txMacro.write(tuningBase+pair.offset, pair.value);
+        bits(txMacro,mux,15,swrMicMux(p.adc));
         bits(txMacro,mux+4,3,1);
         bits(txMacro,reg+4,6,0); // ADC_DEFAULT
         bits(txMacro,reg,0x3f,0x34); // 48 kHz, muted, clock enabled
@@ -109,7 +117,7 @@ bool enableDecimators() {
     for (auto p:micboard::paths) {
         const unsigned reg=0x400+0x80*p.dec, mux=0x100+8*p.dec;
         hpf(reg,1);
-        if ((txMacro.read(reg)&0x3f)!=0x24 || (txMacro.read(mux)&15)!=p.adc ||
+        if ((txMacro.read(reg)&0x3f)!=0x24 || (txMacro.read(mux)&15)!=swrMicMux(p.adc) ||
             (txMacro.read(mux+4)&3)!=1 || (txMacro.read(reg+4)&0x60)!=0x20 ||
             (txMacro.read(reg+12)&255)!=micboard::decimator_gain_db) return false;
     }
@@ -133,34 +141,9 @@ void reportBus(IOService *s,SoundWire &bus,bool tx) {
     s->setProperty(tx?"CaptureTxLinkStatus":"CaptureRxLinkStatus",bus.master.read(0x5064),32);
     s->setProperty(tx?"CaptureTxSlaveStatus":"CaptureRxSlaveStatus",bus.master.read(0x1090),32);
 }
-unsigned observeCodecLdos(uint32_t *levels) {
-    if (!levels) return 0;
-    Mmio maps[3] = {};
-    unsigned valid = 0;
-    if (maps[0].open(sm8750power::kSpmiCore, sm8750power::kSpmiCoreBytes) &&
-        maps[1].open(sm8750power::kSpmiCnfg, sm8750power::kSpmiCnfgBytes) &&
-        maps[2].open(sm8750power::kSpmiObsv, sm8750power::kSpmiObsvBytes)) {
-        sm8750power::Io io = {maps,
-            [](void *p, sm8750power::Window w, uint32_t off) { return static_cast<Mmio *>(p)[unsigned(w)].read(off); },
-            [](void *p, sm8750power::Window w, uint32_t off, uint32_t v) { static_cast<Mmio *>(p)[unsigned(w)].write(off, v); },
-            [](void *, unsigned us) { IODelay(us); }};
-        const auto arb = sm8750power::spmiArbiter(io);
-        for (unsigned i = 0; arb.v7 && i < sizeof(micboard::ldo_ppids) / sizeof(*micboard::ldo_ppids); ++i) {
-            const unsigned rail = i / 2;
-            if (valid & (1u << rail)) continue;
-            const auto apid = sm8750power::spmiFindApid(io, arb, micboard::ldo_ppids[i]).apid;
-            uint8_t type, mv[2], enable, status;
-            auto read = [&](uint8_t reg, uint8_t *dest, unsigned n) {
-                return sm8750power::spmiReadOnce(io, apid, reg, dest, n) == sm8750power::ReadResult::ok;
-            };
-            if (!read(4, &type, 1) || type != 4 || !read(0x40, mv, 2) ||
-                !read(0x46, &enable, 1) || !read(0x08, &status, 1)) continue;
-            levels[rail] = (uint32_t(status) << 24) | (uint32_t(enable) << 16) | (uint32_t(mv[1]) << 8) | mv[0];
-            valid |= 1u << rail;
-        }
-    }
-    for (auto &w : maps) w.close();
-    return valid;
+bool resetPinSafe() {
+    const uint32_t ctl = resetPin.read(0);
+    return !((ctl & (1u << 11)) && !(ctl & (1u << 12)));
 }
 int fail(IOService *s,const char *phase,int error=-5) {
     s->setProperty("CaptureHardwarePhase",phase);
@@ -175,6 +158,8 @@ int captureHardwareOn(void *owner) {
     if (online) return 0;
     if (clocksOn) return -16;
     if (!mapRegisters()) return fail(s,"register mapping failed");
+    s->setProperty("CaptureResetPin",micboard::reset_pin,32);
+    s->setProperty("CaptureSwrMasterPort",micboard::tx_port_mapping[0],32);
     if (!railsOn) {
         unsigned votes = 0;
         int rc = 0;
@@ -184,16 +169,12 @@ int captureHardwareOn(void *owner) {
         }
         s->setProperty("CaptureSupplyVotes", votes, 32);
         if (rc) return fail(s, "codec supply vote failed", rc);
-        uint32_t observed[2] = {};
-        const unsigned valid = observeCodecLdos(observed);
-        s->setProperty("CaptureLdoReadMask", valid, 32);
-        s->setProperty("CaptureLdo15B", observed[0], 32);
-        s->setProperty("CaptureLdo2I", observed[1], 32);
         railsOn = true;
     }
     if (!resetReleased) {
+        if (!resetPinSafe()) return fail(s,"WCD reset GPIO routed to island TLMM");
         bits(resetPin,4,2,0);
-        bits(resetPin,0,0x3ff,(1u<<9)|(2u<<6)); // GPIO output, 6 mA
+        bits(resetPin,0,0x3ff,(1u<<9)|(micboard::reset_drive_ma_code<<6)); // GPIO output, 16 mA, bias-disable
         IODelay(20);
         bits(resetPin,4,2,2);
         IODelay(20);
@@ -224,9 +205,10 @@ int captureHardwareOn(void *owner) {
     portTouched=true;
     if (!txBus.stream(true)) return fail(s,"SoundWire capture port failed");
     if (!enableDecimators()) return fail(s,"LPASS decimator readback failed");
+    s->setProperty("CaptureDecTuningCount",unsigned(sizeof(micboard::dec_tuning)/sizeof(*micboard::dec_tuning)),32);
     online=true;
     s->setProperty("CaptureHardwareStarts",++starts,32);
-    s->setProperty("CaptureHardwarePhase","ADC1/ADC4 and DEC0/DEC1 active");
+    s->setProperty("CaptureHardwarePhase","ADC1/ADC3 and DEC0/DEC1 active");
     return 0;
 }
 int captureHardwareOff(void *owner) {

@@ -54,15 +54,27 @@ python3 ./xnu-kit/tools/apple-sdk --inputs ../inputs \
   /path/to/Xcode_26.1_Apple_silicon.xip
 ```
 
-### 3. 从本机提取厂商固件（放入 `build/baldur-fw/`）
+### 3. 从本机提取厂商固件（放入 `build/baldur-fw/`，已被 `.gitignore` 忽略，严禁提交到 Git）
 
 在已 Root 的 `TB-323FU` Android 系统中提取以下固件文件并放置到对应路径：
 
-| 路径 | 来源 |
-| --- | --- |
-| `build/baldur-fw/WCN7860/` | `amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` |
-| `build/baldur-fw/touch/novatek_ts_fw.bin` | 本机 `/vendor/firmware/novatek_ts_fw.bin` |
-| `build/baldur-fw/baldur-sensors-fallback.pack` | 使用 `tools/baldur-pack-sensors.c` 打包本机 `/mnt/vendor/persist/sensors/` 与 `/vendor/etc/sensors/` |
+| 路径 | 来源 | 用途 |
+| --- | --- | --- |
+| `build/baldur-fw/WCN7860/` | `amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` | WCN7860 Wi-Fi / 蓝牙固件 |
+| `build/baldur-fw/touch/novatek_ts_fw.bin` | 本机 `/vendor/firmware/novatek_ts_fw.bin` | Novatek NT36536 触控固件 |
+| `build/baldur-fw/audio/aw882xx_acf.bin` | 本机 `/vendor/firmware/aw882xx_acf.bin` | 2× AW88461 扬声器功放 ACF 配置（打包进 Project `/Library/Firmware/BaldurAudio/aw882xx_acf.bin`，配合 `baldur-audio=3` 启用内置双扬声器与 WCD9395 麦克风） |
+| `build/baldur-fw/video/vpu40_2v.mbn` | 本机 `/vendor/firmware/vpu40_2v.mbn` | Iris VPU 4.0 视频硬解固件（打包进 Project `/Library/Firmware/Sm8750Video/vpu40_2v.mbn`） |
+| `build/baldur-fw/baldur-sensors-fallback.pack` | 使用 `tools/baldur-pack-sensors.c` 打包本机 `/mnt/vendor/persist/sensors/` 与 `/vendor/etc/sensors/` | ADSP 6 轴 IMU 传感器校准数据 |
+
+从本机 Android Root 提取音频与视频固件示例：
+
+```bash
+adb shell "su -c 'cp /vendor/firmware/aw882xx_acf.bin /vendor/firmware/vpu40_2v.mbn /data/local/tmp/ && chmod 644 /data/local/tmp/aw882xx_acf.bin /data/local/tmp/vpu40_2v.mbn'"
+mkdir -p build/baldur-fw/audio build/baldur-fw/video
+adb pull /data/local/tmp/aw882xx_acf.bin build/baldur-fw/audio/aw882xx_acf.bin
+adb pull /data/local/tmp/vpu40_2v.mbn build/baldur-fw/video/vpu40_2v.mbn
+adb shell "su -c 'rm -f /data/local/tmp/aw882xx_acf.bin /data/local/tmp/vpu40_2v.mbn'"
+```
 
 ---
 
@@ -174,7 +186,7 @@ sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
 | XNU 12377 编译期私有头文件 | **可以** | `xnu-kit/tools/build-support/kdk-headers.py` 仅从 `KDK_SDK.pkg/Payload` 与 `KDK.pkg/Payload` 提取 `CoreEntitlements`、`TrustCache`、`CodeSignature`、`TrustedExecutionMonitor` 四个头文件目录作为 headers-only `KDKROOT`。该脚本刻意跳过 KDK 静态库（`.a`）与 `25F84` 内核二进制。 |
 | 最终 macOS 27.3（`26C5035r`）KernelCollection 底座 | **不能** | 目标运行系统是 **macOS 27.3（`26C5035r` / `Mac17,11`）**，不是 `26.5.2`。链接最终 fileset `kernelcollection-persistent.bin` 必须依赖 `26C5035r` IPSW 的 `kernelcache.release.mac17j`（`desktop_collection`）与 `26A434` 的 `kernelcache.release.vma2`（`display_reference`），由 `xnu-kit/tools/fetch-inputs.py` 从 Apple CDN 自动分段拉取。 |
 | `iPhoneOS26.5.sdk` 与 `MacOSX26.1.sdk` | **不能** | 这两份 SDK 分别来自 Xcode 26.5 与 Xcode 26.1，必须登录 Apple Developer 下载并由 `xnu-kit/tools/apple-sdk` 解包；KDK `25F84` 不包含这两份 SDK。 |
-| 本机闭源厂商固件（`build/baldur-fw/`） | **不能** | WCN7860 Wi-Fi/BT 固件、NT36536 触控固件与传感器校准包必须从本机 `TB-323FU` 提取，不进入 Git 仓库。 |
+| 本机闭源厂商固件（`build/baldur-fw/`） | **不能** | WCN7860 Wi-Fi/BT 固件、NT36536 触控固件、AW88461 音频 ACF（`aw882xx_acf.bin`）、Iris VPU 4.0（`vpu40_2v.mbn`）与传感器校准包必须从本机 `TB-323FU` 提取，不进入 Git 仓库。 |
 | GitHub 免费托管 `ubuntu-24.04` Runner 直接端到端出包 | **不能** | `xnu-kit/tools/build-support/preflight.py` 要求 **≥ 8 vCPU**、**≥ 14 GiB 容器内存**、**≥ 75 GiB 可用磁盘**（首次编译）、支持 `SYS_ADMIN`/`SYS_PTRACE`/`seccomp=unconfined` 的 Docker 守护进程以及 **`/dev/kvm`**（APFS 辅助虚拟机）。GitHub 免费托管 Runner 仅提供 4 vCPU、受限磁盘且默认无上述 Xcode SDK 与 `/dev/kvm` 完整环境。 |
 
 ### 2. 仓库已配置的两套 GitHub Actions 工作流

@@ -4,7 +4,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #include <LogLine.h>
+#include "BaldurAudioBoard.h"
 #include "Hardware.h"
 #include "HardwareJobs.h"
 #include "AudioRecovery.h"
@@ -19,15 +21,23 @@ extern "C" void baldur_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64
 namespace {
 using namespace baldur;
 // Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
-constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t), depth=4;
-constexpr unsigned queueSize=40, slots=16;
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+constexpr unsigned playbackChannels=BALDUR_AUDIO_I2S_CHANNELS;
+#else
+constexpr unsigned playbackChannels=4;
+#endif
+constexpr unsigned periodFrames=480, periodBytes=periodFrames*playbackChannels*sizeof(int16_t), depth=4;
+// Kaanapali ADSP responses on adsp_apps can exceed 512 bytes (tb323fu-linux patch 0077).
+constexpr unsigned queueSize=40, slots=16, rxMaxBytes=1024u;
 // Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
 constexpr unsigned answerMs=5000, spfPauseMs=500;
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
+static_assert(rxMaxBytes<=SM8750_ADSP_MAX_MESSAGE,"GLINK intent size must fit BaldurAdsp contract");
 IOService *service;
 IOLock *lock;
 Sm8750AdspChannel *channel;
-struct Message { uint8_t bytes[GPR_MAX_PACKET]; unsigned size; uint64_t rxTime; };
+unsigned gAudioMode=3u;
+struct Message { uint8_t bytes[rxMaxBytes]; unsigned size; uint64_t rxTime; };
 RxRing<Message,queueSize> rx;
 uint64_t rxOversize;
 DspLink link;
@@ -81,17 +91,17 @@ void linkState(void *,int state) {
 void receive(void *,const uint8_t *data,uint32_t size) {
     const uint64_t rxTime=mach_absolute_time();
     IOLockLock(lock);
-    Message *m=size>GPR_MAX_PACKET?nullptr:rx.reserve();
-    if(size>GPR_MAX_PACKET) ++rxOversize;
+    Message *m=size>rxMaxBytes?nullptr:rx.reserve();
+    if(size>rxMaxBytes) ++rxOversize;
     if(m) { m->size=size; m->rxTime=rxTime; memcpy(m->bytes,data,size); rx.commit(); }
     wake(); IOLockUnlock(lock);
 }
 void running(void *,int out,int input) {
     IOLockLock(lock);
     const bool wasOut=requested;
-    requested=out;
-    if(out && !wasOut) ++playbackEpoch;
-    baldurcapture::requestLocked(input);
+    requested=gAudioMode>=2u && out!=0;
+    if(requested && !wasOut) ++playbackEpoch;
+    if(gAudioMode>=3u) baldurcapture::requestLocked(input);
     wake(); IOLockUnlock(lock);
 }
 unsigned play(void *,const int16_t *,unsigned count) {
@@ -160,11 +170,15 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     IOLockUnlock(lock);
     const int32_t gain=muted?0:baldur_output_volume_q15(int(vol));
     for(unsigned j=0;j<n;++j) {
-        int left=baldur_output_scale_sample(stereo[2*j],gain);
-        int right=baldur_output_scale_sample(stereo[2*j+1],gain);
+        const int16_t left=int16_t(baldur_output_scale_sample(stereo[2*j],gain));
+        const int16_t right=int16_t(baldur_output_scale_sample(stereo[2*j+1],gain));
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+        *dst++=left; *dst++=right;
+#else
         *dst++=left; *dst++=right; *dst++=left; *dst++=right;
+#endif
     }
-    if(n<periodFrames) bzero(dst,(periodFrames-n)*8);
+    if(n<periodFrames) bzero(dst,(periodFrames-n)*playbackChannels*sizeof(int16_t));
     dmaClean(pcmAt(slot*periodBytes),periodBytes);
 }
 void abortGraph(int error, bool disconnected) {
@@ -195,6 +209,7 @@ bool beginGraph(uint32_t epoch) {
     }
     if(amps.probeAtOpen()) {
         amps.probed(ampsProbe());
+        ampsReportDiagnostics(service);
         service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
         if(!amps.ready) return false;
     }
@@ -265,6 +280,7 @@ void closeGraph(uint32_t currentEpoch) {
     service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
     service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
     service->setProperty("PlaybackUnconfirmedClose",leftovers.uncertain?kOSBooleanTrue:kOSBooleanFalse);
+    ampsReportDiagnostics(service);
     uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
     baldur_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
     baldur_log::logf("BaldurAudio: ",
@@ -371,11 +387,11 @@ void packet(const Message &m) {
             }
         }
     }
-    baldurcapture::packet(m.bytes,m.size,answer,kind);
+    if(gAudioMode>=3u) baldurcapture::packet(m.bytes,m.size,answer,kind);
 }
 void worker(void *,wait_result_t) {
     service->setProperty("PlaybackStartupPhase","waiting for channel registration");
-    IOLog("BaldurAudio: playback worker entered\n");
+    IOLog("BaldurAudio: playback worker entered (mode=%u)\n",gAudioMode);
     IOLockLock(lock);
     while (!gChannelRegistrationComplete)
         IOLockSleep(lock,&gChannelRegistrationComplete,THREAD_UNINT);
@@ -389,7 +405,14 @@ void worker(void *,wait_result_t) {
     }
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
     service->setProperty("PlaybackStartupPhase","waiting for channel up");
-    const bool captureResources=baldurcapture::initialize(service,lock,channel,wake);
+    const bool enablePlayback = gAudioMode >= 2u;
+    const bool enableCapture = gAudioMode >= 3u;
+    const bool captureResources = enableCapture ? baldurcapture::initialize(service,lock,channel,wake) : false;
+    if(!enableCapture) {
+        service->setProperty("CaptureStartupPhase",
+                             gAudioMode==1u ? "disabled by baldur-audio=1 (probe-only)"
+                                            : "disabled by baldur-audio=2 (speaker-only)");
+    }
     bool spfAnnounced=false;
     uint64_t dspCheck=0, droppedSeen=0;
     Sm8750AdspHealth health={};
@@ -400,7 +423,7 @@ void worker(void *,wait_result_t) {
         uint32_t epoch;
         uint64_t dropped;
         IOLockLock(lock);
-        has=rx.pop(m); seen=link; output=requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
+        has=rx.pop(m); seen=link; output=enablePlayback && requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
         IOLockUnlock(lock);
         if(dropped!=droppedSeen) {
             droppedSeen=dropped;
@@ -414,16 +437,18 @@ void worker(void *,wait_result_t) {
                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
             if(started) abortGraph(ArSeqErrDspDown,true);
-            baldurcapture::disconnect(true);
+            if(enableCapture) {
+                baldurcapture::disconnect(true);
+                service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
+            }
             service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
-            service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
         }
         if(events&DspSession::Back) {
             IOLog("BaldurAudio: adsp_apps link up: probing SPF\n");
             gpr_spf_init(&probe,GPR_PORT_APM,0);
             probeDeadline=0; spfAnnounced=false;
             leftovers.reset();
-            baldurcapture::reconnect();
+            if(enableCapture) baldurcapture::reconnect();
             service->setProperty("PlaybackStartupPhase","probing SPF");
         }
         if(has) packet(m);
@@ -445,35 +470,48 @@ void worker(void *,wait_result_t) {
         }
         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
             spfAnnounced=true;
-            if(captureResources) service->setProperty("CaptureStartupPhase","idle");
-            if(amps.probeAtOpen()) {
-                amps.probed(ampsProbe());
-                service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+            if(gAudioMode==1u) {
+                const bool probeOk=ampsProbeReadOnly();
+                ampsReportDiagnostics(service);
+                service->setProperty("PlaybackAmplifiers",probeOk?"probe-only ok":"probe-only incomplete");
+                service->setProperty("PlaybackStartupPhase","probe-only");
+                IOLog("BaldurAudio: SPF ready; baldur-audio=1 read-only probe %s (transports not published)\n",
+                      probeOk?"ok":"incomplete");
+            } else {
+                if(captureResources) service->setProperty("CaptureStartupPhase","idle");
+                if(amps.probeAtOpen()) {
+                    amps.probed(ampsProbe());
+                    ampsReportDiagnostics(service);
+                    service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+                }
+                service->setProperty("PlaybackStartupPhase","ready");
+                IOLog("BaldurAudio: AudioReach transports ready (mode=%u, amplifiers %s)\n",
+                      gAudioMode,amps.ready?"ready":"probed again at the next open");
             }
-            service->setProperty("PlaybackStartupPhase","ready");
-            IOLog("BaldurAudio: AudioReach transports ready (amplifiers %s)\n",amps.ready?"ready":"probed again at the next open");
         }
-        const bool ready=!dsp.down && spfAnnounced;
+        const bool ready=!dsp.down && spfAnnounced && enablePlayback;
         if(ready && output && !started && attemptedEpoch!=epoch && !beginGraph(epoch)) {
             releasePlaybackHardware();
             failedEpoch=epoch;
             notifyStopped();
         }
-        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!baldurcapture::commandPending(),epoch);
+        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,
+                            !enableCapture || !baldurcapture::commandPending(),epoch);
         if(output && !started && !ready && failedEpoch!=epoch) {
             failedEpoch=epoch;
             notifyStopped();
         }
-        if(probe.state==SpfReady || baldurcapture::active())
+        if(enableCapture && (probe.state==SpfReady || baldurcapture::active()))
             baldurcapture::advance(now,!started || seq.state!=ArSeqWaiting);
-        publishReady(ready,ready && baldurcapture::usable());
+        publishReady(ready,ready && enableCapture && baldurcapture::usable());
         IOLockLock(lock);
         // Run a pending new open after its previous graph has finished unwinding.
+        const bool captureActive=enableCapture && baldurcapture::active();
         bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
-                       (inputAvailable && !baldurcapture::active() && baldurcapture::needsStartLocked());
+                       (inputAvailable && !captureActive && baldurcapture::needsStartLocked());
         if(!wakeup && !rx.count && !needStart) {
-            if(started || baldurcapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
-                const unsigned waitMs=(started||baldurcapture::active())?10:100;
+            if(started || captureActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
+                const unsigned waitMs=(started||captureActive)?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
@@ -502,9 +540,29 @@ class BaldurAudio : public IOService {
 public:
     bool start(IOService *provider) override {
         if(!IOService::start(provider)||service) return false;
+        uint32_t skipLegacy=0;
+        (void)PE_parse_boot_argn("baldur-skip-legacy",&skipLegacy,sizeof(skipLegacy));
+        uint32_t mode=skipLegacy?0u:3u;
+        uint32_t argMode=0;
+        if(PE_parse_boot_argn("baldur-audio",&argMode,sizeof(argMode))) {
+            mode=argMode>3u?3u:argMode;
+        }
+        gAudioMode=mode;
+        if(gAudioMode==0u) {
+            IOLog("BaldurAudio: disabled by boot-arg (baldur-skip-legacy=%u, baldur-audio=0)\n",skipLegacy);
+            return false;
+        }
+        uint32_t atten=BALDUR_AUDIO_DEFAULT_ATTEN;
+        if(PE_parse_boot_argn("baldur-audio-atten",&atten,sizeof(atten))) {
+            ampsSetAttenuation(atten);
+        }
+        IOLog("BaldurAudio: starting mode=%u atten=%u (floor=%u)\n",
+              gAudioMode,ampsAttenuation(),BALDUR_AUDIO_MIN_ATTEN);
         lock=IOLockAlloc(); if(!lock) return false;
         static const Sm8750AdspClient client={linkState,receive};
         service=this;
+        setProperty("BaldurAudioMode",uint64_t(gAudioMode),32);
+        setProperty("PlaybackAtten",uint64_t(ampsAttenuation()),32);
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
@@ -516,7 +574,7 @@ public:
         }
         thread_deallocate(th);
         // The contract may notify synchronously and retains registered clients for the boot.
-        Sm8750AdspChannel *registered=sm8750_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
+        Sm8750AdspChannel *registered=sm8750_adsp_channel("adsp_apps",rxMaxBytes,16,0,&client,nullptr);
         if(registered) retain();
         IOLockLock(lock);
         channel=registered; gChannelRegistrationComplete=true;

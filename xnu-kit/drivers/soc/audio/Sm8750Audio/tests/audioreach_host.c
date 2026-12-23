@@ -43,10 +43,11 @@ int main(void)
 {
     uint8_t b[GPR_MAX_PACKET];
     uint32_t iid[8], id[8], off[8], sz[8];
-    const ArFormat stream4 = {48000, 16, 4}, slots = {48000, 32, BALDUR_AUDIO_TDM_SLOTS}, mic = {48000, 16, 2};
+    const ArFormat stream2 = {48000, 16, 2}, stream4 = {48000, 16, 4};
+    const ArFormat slots = {48000, 32, BALDUR_AUDIO_TDM_SLOTS}, mic = {48000, 16, 2};
     GprPacket p;
 
-    /* ---- the speaker device graph: LOG -> MFC -> TDM sink; subgraph TX, playback, low latency; container at the stream position. */
+    /* ---- the speaker device graph: LOG -> MFC -> I2S sink (SM8850) or TDM sink (SM8750); subgraph TX, playback, low latency. */
     uint32_t n = ar_open_speaker_device(b, sizeof b, AR_PORT_APM, 7);
     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_GRAPH_OPEN && p.dst_port == AR_APM_IID && p.src_port == 1 && p.token == 7);
     CHECK(p.dst_domain == GPR_DOMAIN_ADSP && p.src_domain == GPR_DOMAIN_APPS);
@@ -59,12 +60,21 @@ int main(void)
     CHECK(le32(b + off[1] + 48) == 8192 && le32(b + off[1] + 60) == 2);
     CHECK(le32(b + off[2] + 12) == 3 && le32(b + off[2] + 16) == AR_MOD_LOG && le32(b + off[2] + 20) == AR_IID_SPK_LOG);
     CHECK(le32(b + off[2] + 24) == AR_MOD_MFC && le32(b + off[2] + 28) == AR_IID_SPK_MFC);
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    CHECK(le32(b + off[2] + 32) == AR_MOD_I2S_SINK && le32(b + off[2] + 36) == AR_IID_SPK_I2S);
+    CHECK(le32(b + off[3]) == 3);
+    CHECK(le32(b + off[3] + 4 + 48) == AR_IID_SPK_I2S && le32(b + off[3] + 4 + 64) == 1 && le32(b + off[3] + 4 + 68) == 0);   /* sink: 1 in, 0 out */
+    CHECK(le32(b + off[4]) == 2);
+    link_at(b, off[4], 0, AR_IID_SPK_LOG, AR_IID_SPK_MFC);
+    link_at(b, off[4], 1, AR_IID_SPK_MFC, AR_IID_SPK_I2S);
+#else
     CHECK(le32(b + off[2] + 32) == 0x0700100E && le32(b + off[2] + 36) == AR_IID_SPK_TDM);
     CHECK(le32(b + off[3]) == 3);
     CHECK(le32(b + off[3] + 4 + 48) == AR_IID_SPK_TDM && le32(b + off[3] + 4 + 64) == 1 && le32(b + off[3] + 4 + 68) == 0);   /* sink: 1 in, 0 out */
     CHECK(le32(b + off[4]) == 2);
     link_at(b, off[4], 0, AR_IID_SPK_LOG, AR_IID_SPK_MFC);
     link_at(b, off[4], 1, AR_IID_SPK_MFC, AR_IID_SPK_TDM);
+#endif
 
     /* ---- the playback stream graph: WR_SH (no input, output port 1) -> DEC -> CNV -> LOG, and the link into the device's logger. */
     n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8);
@@ -78,6 +88,33 @@ int main(void)
     link_at(b, off[4], 2, AR_IID_PLAY_CNV, AR_IID_PLAY_LOG);
     link_at(b, off[4], 3, AR_IID_PLAY_LOG, AR_IID_SPK_LOG);
 
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    /* ---- the SM8850 Primary MI2S RX sink: PARAM_I2S_INTF (0x08001019), HW_EP_MF (48k 32-bit 2ch), frame size factor. */
+    ArI2s i2s;
+    ar_sm8850_i2s(&i2s);
+    CHECK(i2s.lpaif_type == 0 && i2s.intf_idx == 0 && i2s.sd_line_idx == 2 && i2s.ws_src == 1);
+    CHECK(AR_I2S_BIT_CLOCK == 48000u * 2u * 32u);
+    n = ar_config_speaker_i2s(b, sizeof b, AR_PORT_APM, 9, &i2s, &slots);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 3);
+    CHECK(iid[0] == AR_IID_SPK_I2S && id[0] == 0x08001019 && sz[0] == 16);
+    CHECK(le32(b + off[0]) == 0 && le32(b + off[0] + 4) == 0 && le16(b + off[0] + 8) == 2 && le16(b + off[0] + 10) == 1);
+    CHECK(iid[1] == AR_IID_SPK_I2S && id[1] == 0x08001017 && sz[1] == 16);
+    CHECK(le32(b + off[1]) == 48000 && le16(b + off[1] + 4) == 32 && le16(b + off[1] + 6) == 2 && le32(b + off[1] + 8) == 1);
+    CHECK(iid[2] == AR_IID_SPK_I2S && id[2] == 0x08001018 && sz[2] == 8 && le32(b + off[2]) == 1);
+    CHECK(ar_config_speaker_i2s(b, sizeof b, AR_PORT_APM, 9, &i2s, &stream4) == 0);   /* I2S sink is 1 or 2 channels */
+    ArI2s bad_sd = i2s; bad_sd.sd_line_idx = 0;
+    CHECK(ar_config_speaker_i2s(b, sizeof b, AR_PORT_APM, 9, &bad_sd, &slots) == 0);
+    CHECK(ar_config_speaker_i2s(b, 60, AR_PORT_APM, 9, &i2s, &slots) == 0);
+
+    /* ---- the SM8850 MFC: 48 kHz 32-bit 2ch FL/FR output format, no 8-channel mix matrix. */
+    n = ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &slots);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_SPK_MFC && id[0] == 0x08001024 && sz[0] == 12);
+    CHECK(le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 32 && le16(b + off[0] + 6) == 2);
+    CHECK(le16(b + off[0] + 8) == AR_CH_FL && le16(b + off[0] + 10) == AR_CH_FR);
+    const ArFormat bad = {48000, 24, 2}, three_ch = {48000, 16, 3};
+    CHECK(ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &bad) == 0 && ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &three_ch) == 0);
+    (void)stream2;
+#else
     /* ---- the TDM sink: interface, hardware endpoint format, frame size factor, clock and lane settings. */
     ArTdm t;
     ar_sm8750_tdm(&t);
@@ -98,6 +135,7 @@ int main(void)
     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &t, &stream4) == 0);   /* 16-bit data does not fit 32-bit slots */
     ArTdm three = t; three.slots = 3;
     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &three, &slots) == 0);
+    CHECK(ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
 
     /* ---- the MFC: the slots' format and channel types, then board.toml's mix of the stream into the slots. */
     n = ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &slots);
@@ -109,6 +147,8 @@ int main(void)
     for (unsigned i = 0; i < sizeof baldur_speaker_mix / sizeof *baldur_speaker_mix; ++i) CHECK(le32(b + off[1] + 4 * i) == baldur_speaker_mix[i]);
     const ArFormat bad = {48000, 24, 4}, three_ch = {48000, 16, 3};
     CHECK(ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &bad) == 0 && ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &three_ch) == 0);
+    (void)stream2;
+#endif
 
     /* ---- the loggers: exact 12-byte bodies, the topology's codes, tap point 1, mode 0. */
     n = ar_config_speaker_logger(b, sizeof b, AR_PORT_APM, 11);
@@ -158,10 +198,21 @@ int main(void)
     n = ar_graph_command(b, sizeof b, AR_PORT_APM, 7, AR_OP_GRAPH_START, AR_SG_SPEAKER);
     const uint8_t start[64] = {0x60, 0x40, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0x02, 0x10, 0x00, 0x01,
                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0,
-                               1, 0, 0, 0, 0x05, 0x10, 0x00, 0x08, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x40, 0, 0};
+                               1, 0, 0, 0, 0x05, 0x10, 0x00, 0x08, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                               (uint8_t)(AR_SG_SPEAKER & 0xffu), (uint8_t)(AR_SG_SPEAKER >> 8), 0, 0};
     CHECK(n == 64 && !memcmp(b, start, 64));
 
-    /* ---- the PRM: the secondary TDM's bit clock at 12.288 MHz, couple-no, default root; its release; byte for byte. */
+    /* ---- the PRM: Primary MI2S bit clock 3.072 MHz (SM8850) or secondary TDM 12.288 MHz (SM8750), byte for byte. */
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+    n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x21, AR_CLK_PRI_MI2S_IBIT, AR_I2S_BIT_CLOCK);
+    const uint8_t clk[76] = {0x60, 0x4c, 0, 0, 2, 3, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0x21, 0, 0, 0, 0x0f, 0x10, 0x00, 0x01,
+                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0,
+                             2, 0, 0, 0, 0x2c, 0x10, 0x00, 0x08, 20, 0, 0, 0, 0, 0, 0, 0,
+                             1, 0, 0, 0, 0x00, 0x01, 0, 0, 0x00, 0xe0, 0x2e, 0x00, 1, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(n == 76 && !memcmp(b, clk, 76));
+    n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x22, AR_CLK_PRI_MI2S_IBIT, 0);
+    CHECK(n == 24 + 16 + 16 + 8 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_PRM_RELEASE && le32(b + 60) == 0x100);
+#else
     n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x21, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);
     const uint8_t clk[76] = {0x60, 0x4c, 0, 0, 2, 3, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0x21, 0, 0, 0, 0x0f, 0x10, 0x00, 0x01,
                              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0,
@@ -170,6 +221,7 @@ int main(void)
     CHECK(n == 76 && !memcmp(b, clk, 76));
     n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x22, AR_CLK_SEC_TDM_IBIT, 0);
     CHECK(n == 24 + 16 + 16 + 8 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_PRM_RELEASE && le32(b + 60) == 0x202);
+#endif
     n = ar_prm_vote(b, sizeof b, AR_PORT_PRM, 0x23, AR_HW_MACRO, 1);
     CHECK(n == 24 + 16 + 20 && le32(b + 44) == 0x08001032 && le32(b + 48) == 4 && le32(b + 56) == 1);
 
@@ -209,7 +261,7 @@ int main(void)
     }
 
     /* ---- every builder refuses a buffer that is too small, and stays within one intent. */
-    CHECK(ar_open_playback_stream(b, 100, 1, 1) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0 && ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
+    CHECK(ar_open_playback_stream(b, 100, 1, 1) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0);
     CHECK(ar_open_capture_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET && ar_open_playback_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET);
     uint8_t map[8];
     CHECK(ar_channel_map(1, map) == 1 && map[0] == 1 && ar_channel_map(2, map) == 2 && map[1] == 2 && ar_channel_map(3, map) == 0);

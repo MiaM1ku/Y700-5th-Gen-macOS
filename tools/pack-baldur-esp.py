@@ -115,7 +115,7 @@ def main() -> None:
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1 baldur-cpuidle=1"
-                " baldur-video=6 baldur-video-vt=1"
+                " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
                 if project_image else ""
             )
         ),

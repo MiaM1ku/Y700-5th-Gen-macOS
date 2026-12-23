@@ -82,14 +82,15 @@ const char *ar_seq_step_name(const ArSeq *s, int step);
  * LOG) opened and configured, the period buffer mapped, both prepared and started, then the amplifiers powered up with the bit clock
  * running; undone in reverse (the amplifiers first, while the clock still runs). */
 typedef struct {
-    ArTdm tdm;
-    ArFormat stream;         /* what the kernel writes: 48000, 16, 4 (FL FR LS RS) */
-    ArFormat slots;          /* the TDM slots: 48000, 32, 4 */
+    ArI2s i2s;               /* SM8850 Primary MI2S RX on SD1 (3.072 MHz BCLK) */
+    ArTdm tdm;               /* Legacy SM8750 Secondary TDM8 */
+    ArFormat stream;         /* what the kernel writes: 48000, 16, 2 (FL FR on SM8850) */
+    ArFormat slots;          /* the hardware slots: 48000, 32, 2 (SM8850 I2S) */
     uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB, 4 KiB aligned) and size; mapped for the DSP as */
     uint32_t buffer_bytes;   /* ar_dsp_address(buffer_phys, stream_id) */
     uint32_t stream_id;      /* the DSP's SMMU stream for PCM buffers: 0x1001 */
     void *owner;
-    int (*amps_on)(void *owner);    /* start the four amplifiers (the bit clock runs); 0 or an error */
+    int (*amps_on)(void *owner);    /* start the amplifiers (the bit clock runs); 0 or an error */
     int (*amps_off)(void *owner);   /* shut them down; must not fail silently: its error is counted, never stops the unwinding */
 } ArSpeakerPlan;
 /* The speaker plan's steps (static, ArSpeakerPlan as the sequence's context) and their number. */

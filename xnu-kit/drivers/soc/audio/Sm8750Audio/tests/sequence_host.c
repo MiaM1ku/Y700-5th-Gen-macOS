@@ -87,12 +87,21 @@ static void drive(ArSeq *s, struct Dsp *d)
     CHECK(0);   // never more than 100 packets
 }
 
+#if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+static const char *kUp[] = {"PRM REQ 0x100 3072000", "OPEN 0x4006", "CFG 0x6060", "CFG 0x6061", "CFG 0x6062", "OPEN 0x4001",
+                            "CFG 0x6001", "CFG 0x6002", "CFG 0x6004", "MAP 0x19f000000", "PREPARE 0x4006", "PREPARE 0x4001",
+                            "START 0x4006", "START 0x4001", "AMPS ON"};
+// What undoes step i (by the step list), or null.
+static const char *kUndo[] = {"PRM REL 0x100", "CLOSE 0x4006", 0, 0, 0, "CLOSE 0x4001", 0, 0, 0, "UNMAP 0x77", 0, 0, "STOP 0x4006",
+                              "STOP 0x4001", "AMPS OFF"};
+#else
 static const char *kUp[] = {"PRM REQ 0x202 12288000", "OPEN 0x4010", "CFG 0x6100", "CFG 0x6101", "CFG 0x6102", "OPEN 0x4001",
                             "CFG 0x6001", "CFG 0x6002", "CFG 0x6004", "MAP 0x19f000000", "PREPARE 0x4010", "PREPARE 0x4001",
                             "START 0x4010", "START 0x4001", "AMPS ON"};
 // What undoes step i (by the step list), or null.
 static const char *kUndo[] = {"PRM REL 0x202", "CLOSE 0x4010", 0, 0, 0, "CLOSE 0x4001", 0, 0, 0, "UNMAP 0x77", 0, 0, "STOP 0x4010",
                               "STOP 0x4001", "AMPS OFF"};
+#endif
 enum {kSteps = sizeof kUp / sizeof kUp[0]};
 
 static ArSpeakerPlan plan;
@@ -139,7 +148,7 @@ static void testUpAndStop(void)
     drive(&s, &d);
     CHECK(s.state == ArSeqDown && s.error == ArSeqOk && owner.amps_off_calls == 1 && s.undo_errors == 0);
     expect_unwind(kSteps, kSteps, 1);
-    CHECK(!strcmp(lg[kSteps], "AMPS OFF") && !strcmp(lg[kSteps + 1], "STOP 0x4001") && !strcmp(lg[lines - 1], "PRM REL 0x202"));
+    CHECK(!strcmp(lg[kSteps], "AMPS OFF") && !strcmp(lg[kSteps + 1], "STOP 0x4001") && !strcmp(lg[lines - 1], kUndo[0]));
     ar_seq_stop(&s);   // down: a no-op
     CHECK(s.state == ArSeqDown && ar_seq_next(&s, pkt, sizeof pkt) == 0);
 }

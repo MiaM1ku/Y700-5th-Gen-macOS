@@ -13,7 +13,7 @@
 ---
 
 > **不是远程桌面、VNC 或模拟器。**
-> 本项目直接在高通 **SM8850（骁龙 8 Elite Gen 5 · 8 核 Oryon）+ UFS 4.1** 上原生启动苹果 **macOS 27.3（`26C5035r` / `Mac17,11`）XNU 内核（EL1）**，完整复用本机 165Hz 显示屏、Novatek NT36536 多点直触、AW99706A 硬件背光、ADSP 6 轴 IMU 四向自动旋屏、WCN7860 Wi-Fi 7、PMIC-GLINK 真实电池遥测与 iPadOS 风格 Liquid Glass 悬浮/停靠双形态虚拟键盘（`baldur-osk`），并保留原厂 Android（ZUI / ColorOS）通过 A/B 槽位安全一键回退。
+> 本项目直接在高通 **SM8850（骁龙 8 Elite Gen 5 · 8 核 Oryon）+ UFS 4.1** 上原生启动苹果 **macOS 27.3（`26C5035r` / `Mac17,11`）XNU 内核（EL1）**，完整复用本机 165Hz 显示屏、Novatek NT36536 多点直触、AW99706A 硬件背光、2× AW88461 双扬声器与 WCD9395 麦克风、Iris VPU 4.0 4K 视频硬解、ADSP 6 轴 IMU 四向自动旋屏、WCN7860 Wi-Fi 7 与蓝牙、PMIC-GLINK 真实电池遥测与 iPadOS 风格 Liquid Glass 悬浮/停靠双形态虚拟键盘（`baldur-osk`），并保留原厂 Android（ZUI / ColorOS）通过 A/B 槽位安全一键回退。
 
 ---
 
@@ -40,7 +40,7 @@
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD 并支持随旋屏动态换向；**短按电源键**息屏/亮屏；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
-| **扬声器 / 麦克风** | 2 × AW882xx + WCD9395 + ADSP | ❌ 暂不支持 | 尚未完成 SM8850 音频拓扑与功放驱动适配（可通过 USB/蓝牙音频过渡） |
+| **扬声器 / 麦克风** | 2 × AW88461 (`i2c4 0x34/0x37`) + WCD9395 SoundWire + ADSP SPF | ✅ 可用 | 硬件实测可用（`baldur-audio=3`）：内置双扬声器（2× AW88461 功放，加载 Music ACF）与内置麦克风（WCD9395 SoundWire）均已接入 macOS 默认内置音频设备；功放配置文件需用户从原厂安卓 `/vendor/firmware/aw882xx_acf.bin` 自行提取至 `build/baldur-fw/audio/aw882xx_acf.bin`（已加入 `.gitignore`，本仓不含任何闭源固件） |
 | **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC (`3840×2160`) VideoToolbox 硬件解码**（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
 | **摄像头 / 闪光灯** | CAMSS (S5KJN5 / GC08A8) | ❌ 暂不支持 | 未适配 |
 | **microSD 读卡器** | SDHCI | ❌ 暂不支持 | macOS 侧暂无 SDHCI 驱动（建议用于 Android/共享备份） |
@@ -108,7 +108,7 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 ├── firmware/baldur/          # SM8850 Mu-Silicium UEFI (baldurPkg) 与内存映射校验器
 ├── xnu-kit/                  # XNU 12377.121.6 补丁集、SM8850/Baldur 全部内核驱动与用户态服务
 │   ├── drivers/board/baldur/ # BaldurBacklight (AW99706A)、BaldurButtons、BaldurTouch (NT36536)
-│   ├── drivers/soc/          # BaldurGpu (Adreno 840)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
+│   ├── drivers/soc/          # BaldurGpu (Adreno 840)、BaldurAudio (AW88461+WCD9395)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
 │   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列（含 PMK8850 RTC / PSCI cpuidle）
 │   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
 ├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本
@@ -130,7 +130,7 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 
 ## 赞助支持
 
-如果这个项目对你有帮助，欢迎请作者喝杯咖啡，支持后续持续完善 Adreno 840v2 GPU、USB-C DP/HDMI 输出与音频等驱动适配！
+如果这个项目对你有帮助，欢迎请作者喝杯咖啡，支持后续持续完善 Adreno 840v2 GPU、USB-C DP/HDMI 输出与 S2idle 休眠等驱动适配！
 
 <div align="center">
   <img src="assets/sponsor-wechat.jpg" alt="MiaM1ku 的赞赏码" width="260" />
