@@ -33,7 +33,8 @@
 namespace sm8750video {
 
 struct Options {
-  unsigned level = 0;                     // sm8750-video
+  SocProfile soc = SocProfile::Sm8750;    // baldur-video=1 selects SocProfile::Sm8850 (Iris VPU 4.0)
+  unsigned level = 0;                     // sm8750-video / baldur-video
   unsigned cycles = 1;                    // sm8750-video-cycles (V1, V2)
   unsigned holdMs = 50;                   // sm8750-video-hold-ms (V1, V2)
   unsigned idleMs = kIdleCollapseMs;      // sm8750-video-idle-ms (V3)
@@ -119,6 +120,10 @@ class Bringup {
   session::Layout layout;
   session::Result v4;
   unsigned lifecycleEvent = 0;
+  SocProfile socProfile() const { return opt.soc; }
+  bool isSm8850() const { return opt.soc == SocProfile::Sm8850; }
+  uint64_t irisBase() const { return irisBaseOf(opt.soc); }
+  uint64_t videoCcBase() const { return videoCcBaseOf(opt.soc); }
   void phase(const char *name, int rc) { hw.note("V3 lifecycle %u %s result %d", ++lifecycleEvent, name, rc); }
   bool domainPowerReady() const { return pst.on && pst.railsUp && pst.busOn && pst.axi0 && power.codecReadable(); }
   void powerTrace()
@@ -127,6 +132,19 @@ class Bringup {
             unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(power.controllerReadable()), unsigned(power.codecReadable()),
             unsigned(pst.axi0), unsigned(pst.axi1), unsigned(pst.pll), unsigned(pst.rcg));
     if (!domainPowerReady()) return;
+    if (isSm8850()) {
+      hw.note("V3 power raw GCC ahb %08x axi0 %08x axi1 %08x PLL0 %08x PLL1 %08x RCG mvs0c %08x mvs0 %08x",
+              ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + sm8850::kGccVideoAxi1),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcPll0), ops.rd(sm8850::kVideoCc + sm8850::kCcPll1),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0cRcg), ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0Rcg));
+      hw.note("V3 power raw GDSC mvs0c %08x mvs0 %08x vpp0 %08x vpp1 %08x mvs0a %08x branches ctrl %08x/%08x codec %08x/%08x",
+              ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0cGdsc), ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0Gdsc),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcVpp0Gdsc), ops.rd(sm8850::kVideoCc + sm8850::kCcVpp1Gdsc),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0aGdsc), ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0cClk),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun), ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0Clk),
+              ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0Freerun));
+      return;
+    }
     hw.note("V3 power raw GCC ahb %08x axi0 %08x axi1 %08x PLL %08x RCG %08x", ops.rd(kGcc + kGccVideoAhb),
             ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + kGccVideoAxi1), ops.rd(kVideoCc + kCcPll0),
             ops.rd(kVideoCc + kCcMvs0Rcg));
@@ -140,8 +158,8 @@ class Bringup {
   {
     if (plan.error || plan.bank == ~0u) return;
     const uint64_t cb = kSmmu + plan.cb();
-    for (unsigned k = 0; k < 2; ++k)
-      hw.note("V3 bank %s group %u sid %#x smr %08x s2cr %08x", when, plan.group[k], vsmmu::kStreams[k],
+    for (unsigned k = 0; k < plan.streamCount; ++k)
+      hw.note("V3 bank %s group %u sid %#x smr %08x s2cr %08x", when, plan.group[k], plan.streams[k],
               ops.rd(kSmmu + vsmmu::smrOffset(plan.group[k])), ops.rd(kSmmu + vsmmu::s2crOffset(plan.group[k])));
     hw.note("V3 bank %s bank %u sctlr %08x cbar %08x cba2r %08x tcr %08x tcr2 %08x", when,
             plan.bank, ops.rd(cb + vsmmu::kSctlr), ops.rd(kSmmu + vsmmu::cbarOffset(plan.bank)),
@@ -169,7 +187,8 @@ class Bringup {
       hw.note("V3 core %s: MMIO skipped (controller not readable)", when);
       return;
     }
-    const uint32_t irq = ops.rd(kIris + kWrapperIntrStatus);
+    const uint64_t iris = irisBase();
+    const uint32_t irq = ops.rd(iris + kWrapperIntrStatus);
     watchdogSeen |= irq & (1u << 3);
     ++watchdogSamples;
     if (opt.level == 6 && watchdogSeen) {
@@ -177,9 +196,9 @@ class Bringup {
       return;
     }
     hw.note("V3 core %s us %llu ctrl %08x tz %08x irq %08x mask %08x watchdog %u cpu-noc %08x/%08x video-noc %08x/%08x", when,
-            (unsigned long long)hw.nowUs(), ops.rd(kIris + kCtrlStatus), ops.rd(kIris + kTzCpuStatus), irq,
-            ops.rd(kIris + kWrapperIntrMask), unsigned(watchdogSeen != 0), ops.rd(kIris + kCpuNocLpiCtl),
-            ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiCtl), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
+            (unsigned long long)hw.nowUs(), ops.rd(iris + kCtrlStatus), ops.rd(iris + kTzCpuStatus), irq,
+            ops.rd(iris + kWrapperIntrMask), unsigned(watchdogSeen != 0), ops.rd(iris + kCpuNocLpiCtl),
+            ops.rd(iris + kCpuNocLpiStatus), ops.rd(iris + kAonVideoCtlNocLpiCtl), ops.rd(iris + kAonVideoCtlNocLpiStatus));
   }
   void sfrTrace(const char *when)
   {
@@ -226,6 +245,11 @@ class Bringup {
   int run(const Options &o)
   {
     opt = o;
+    pst.soc = o.soc;
+    firmware.soc = o.soc;
+    votes.rscBase = rscDrv2BaseOf(o.soc);
+    if (o.soc == SocProfile::Sm8850 && firmware.pinBytes == kFirmwareBytes && firmware.pinSha == kFirmwareSha256)
+      firmware.pinBytes = 0;
     rep = Report{};
     rep.level = int(o.level);
     if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below sm8750-video=2: nothing is read or written
@@ -319,22 +343,33 @@ class Bringup {
     bool any = false;
     if (power.ccReadable()) {
       any = true;
-      hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x mvs0c %08x mvs0c-fr %08x mvs0 %08x mvs0-fr %08x",
-              ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + kGccVideoAxi1),
-              ops.rd(kVideoCc + kCcMvs0cGdsc), ops.rd(kVideoCc + kCcMvs0Gdsc), ops.rd(kVideoCc + kCcMvs0cClk),
-              ops.rd(kVideoCc + kCcMvs0cFreerun), ops.rd(kVideoCc + kCcMvs0Clk), ops.rd(kVideoCc + kCcMvs0Freerun));
+      if (isSm8850())
+        hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x vpp0 %08x vpp1 %08x mvs0a %08x",
+                ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + sm8850::kGccVideoAxi1),
+                ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0cGdsc), ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0Gdsc),
+                ops.rd(sm8850::kVideoCc + sm8850::kCcVpp0Gdsc), ops.rd(sm8850::kVideoCc + sm8850::kCcVpp1Gdsc),
+                ops.rd(sm8850::kVideoCc + sm8850::kCcMvs0aGdsc));
+      else
+        hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x mvs0c %08x mvs0c-fr %08x mvs0 %08x mvs0-fr %08x",
+                ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + kGccVideoAxi1),
+                ops.rd(kVideoCc + kCcMvs0cGdsc), ops.rd(kVideoCc + kCcMvs0Gdsc), ops.rd(kVideoCc + kCcMvs0cClk),
+                ops.rd(kVideoCc + kCcMvs0cFreerun), ops.rd(kVideoCc + kCcMvs0Clk), ops.rd(kVideoCc + kCcMvs0Freerun));
     }
+    const uint64_t iris = irisBase();
     if (power.controllerReadable()) {
       any = true;
       hw.note("failure raw: iris ctrl-init %08x ctrl-status %08x core-power %08x core-clock %08x cpu-lpi %08x video-lpi %08x",
-              ops.rd(kIris + kCtrlInit), ops.rd(kIris + kCtrlStatus), ops.rd(kIris + kCorePowerStatus), ops.rd(kIris + kCoreClockConfig),
-              ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
+              ops.rd(iris + kCtrlInit), ops.rd(iris + kCtrlStatus), ops.rd(iris + kCorePowerStatus), ops.rd(iris + kCoreClockConfig),
+              ops.rd(iris + kCpuNocLpiStatus), ops.rd(iris + kAonVideoCtlNocLpiStatus));
     }
     if (power.codecReadable()) {
       any = true;
+      const unsigned pipes = vppPipesOf(opt.soc);
       hw.note("failure raw: iris codec-power %08x tz-cpu %08x idle0 %08x idle1 %08x idle2 %08x idle3 %08x",
-              ops.rd(kIris + kCorePowerStatus), ops.rd(kIris + kTzCpuStatus), ops.rd(kIris + kVcodecIdleStatus),
-              ops.rd(kIris + kVcodecIdleStatus + 4), ops.rd(kIris + kVcodecIdleStatus + 8), ops.rd(kIris + kVcodecIdleStatus + 12));
+              ops.rd(iris + kCorePowerStatus), ops.rd(iris + kTzCpuStatus), ops.rd(iris + kVcodecIdleStatus),
+              pipes > 1 ? ops.rd(iris + kVcodecIdleStatus + 4) : 0u,
+              pipes > 2 ? ops.rd(iris + kVcodecIdleStatus + 8) : 0u,
+              pipes > 3 ? ops.rd(iris + kVcodecIdleStatus + 12) : 0u);
     }
     if (routed.bank) {
       any = true;
@@ -349,13 +384,13 @@ class Bringup {
     hw.stage(kStepReadout, "the readout with the gate open");
     unsigned loads = 0;
     auto ld = [this](uint64_t pa) { return ops.rd(pa); };
-    const Clocks c = surveyClocks(ld, 1, &loads);
+    const Clocks c = surveyClocks(ld, 1, &loads, opt.soc);
     const Core r = surveyCore(c, ld, &loads);
     rep.ctrlStatus = r.ctrlStatus;
     hw.note("readout: pll0 %s %llu MHz, mvs0 %llu MHz (OPP %d); gdsc mvs0c %08x mvs0 %08x; core version %08x ctrl status %08x power "
             "status %08x (codec %s) intr mask %08x tz cpu %08x",
             pllLocked(c.pllMode) ? "locked" : "NOT locked", (unsigned long long)(pllHz(c.pllL, c.pllAlpha) / 1000000),
-            (unsigned long long)(mvs0Hz(c) / 1000000), oppIndex(mvs0Hz(c)), c.mvs0cGdsc, c.mvs0Gdsc, r.hwVersion, r.ctrlStatus,
+            (unsigned long long)(mvs0Hz(c) / 1000000), oppIndex(mvs0Hz(c), opt.soc), c.mvs0cGdsc, c.mvs0Gdsc, r.hwVersion, r.ctrlStatus,
             r.powerStatus, (r.powerStatus & kCorePowered) ? "powered" : "collapsed", r.intrMask, r.tzCpuStatus);
     if (firmwareExpected) return c.codec && r.codecRead ? nullptr : "the codec's gate is closed after the power-on";
     return poweredVerdict(c, r);
@@ -417,7 +452,7 @@ class Bringup {
         off();
         return rc;
       }
-      const uint32_t status = ops.rd(kIris + kCtrlStatus), tz = ops.rd(kIris + kTzCpuStatus);
+      const uint32_t status = ops.rd(irisBase() + kCtrlStatus), tz = ops.rd(irisBase() + kTzCpuStatus);
       hw.note("V2: cycle %u: the firmware is authenticated; CTRL_STATUS %08x (no HFI yet), tz cpu status %08x", c, status, tz);
       hw.sleepMs(opt.holdMs);
       const int un = firmware.unload();
@@ -493,7 +528,7 @@ class Bringup {
     hw.note("V3 teardown PAS %s result %d loaded %u init %u", hadPas ? "performed" : "skipped-never-started", un,
             unsigned(fst.loaded), unsigned(fst.initDone));
     phase("device-quiesced", un);
-    const bool touched = routed.bank || routed.group[0] || routed.group[1];
+    const bool touched = routed.bank || routed.anyGroup();
     bool detached = !touched;
     if (!un && touched && domainPowerReady()) {
       hw.stage(kStepSmmuTeardown, "video routes invalid, legal S1 release while power/NoC held");
@@ -555,7 +590,7 @@ class Bringup {
   {
     if (customLayout) return layout.bytes != 0 && layout.arenaBytes() != 0;
     if (!avcWidth) return layout.init();
-    return layout.initCodec(codec, avcWidth, avcHeight, bitdepth, minDpb);
+    return layout.initCodec(codec, avcWidth, avcHeight, bitdepth, minDpb, isSm8850());
   }
   bool mapArena()
   {
@@ -718,7 +753,7 @@ class Bringup {
       if (const int rc = resumeResident()) return rc;
     }
     if (!domainPowerReady()) return kErrHfi;
-    watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+    watchdogSeen |= ops.rd(irisBase() + kWrapperIntrStatus) & (1u << 3);
     ++watchdogSamples;
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
@@ -812,15 +847,25 @@ class Bringup {
   int smmuApply()
   {
     if (!domainPowerReady()) return smmuFail(kStepSmmuRoute, kErrSmmu);
-    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
-    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
-            plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
-            int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
+    if (isSm8850()) {
+      hw.stage(kStepSmmuPlan, "SMMU: four free groups and a free bank for 0x1940/0x1943/0x1944/0x1a20");
+      plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); }, sm8850::kStreams, sm8850::kStreamCount, true);
+      hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d/%d/%d bank %d PASize %u%s%s",
+              plan.idr0, plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]),
+              int(plan.group[1]), int(plan.group[2]), int(plan.group[3]), int(plan.bank), plan.pasize, plan.error ? ": " : "",
+              plan.error ? plan.error : "");
+    } else {
+      hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
+      plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
+      hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
+              plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
+              int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
+    }
     if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
-    hw.stage(kStepSmmuRoute, "SMMU: the bank, then the two streams through it");
+    hw.stage(kStepSmmuRoute, isSm8850() ? "SMMU: the bank, then the four streams through it"
+                                        : "SMMU: the bank, then the two streams through it");
     bankTrace("before-apply");
-    if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed)) {
+    if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed, isSm8850() ? sm8850::kSmmuActlr : 0u)) {
       hw.note("smmu: %s", why);
       return smmuFail(kStepSmmuRoute, kErrSmmu);
     }
@@ -833,7 +878,7 @@ class Bringup {
 
   void ring()
   {
-    ops.wr(kIris + kCpuIcSoftInt, kSoftIntH2a, "IC_SOFTINT: doorbell");
+    ops.wr(irisBase() + kCpuIcSoftInt, kSoftIntH2a, "IC_SOFTINT: doorbell");
     ++doorbells;
     if (opt.level != 6) hw.note("V3 doorbell %u tx %u cmd read %u write %u", doorbells, txEvents,
             mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite));
@@ -906,7 +951,7 @@ class Bringup {
         }
       }
       drainDebug();
-      const uint32_t irq = ops.rd(kIris + kWrapperIntrStatus);
+      const uint32_t irq = ops.rd(irisBase() + kWrapperIntrStatus);
       ++watchdogSamples;
       watchdogSeen |= irq & (1u << 3);
       if (watchdogSeen) { result = kErrWatchdog; break; }
@@ -961,7 +1006,7 @@ class Bringup {
     hw.stage(kStepBoot, "the boot words: UC region, queue table, SFR, SPARE_0, CTRL_INIT");
     coreTrace("before-CTRL_INIT");
     uint32_t status = 0;
-    const int rc = hfi::boot(ops, kIovaBase, &status);
+    const int rc = hfi::boot(ops, kIovaBase, &status, irisBase());
     hw.stage(kStepCtrlStatus, "CTRL_STATUS");
     rep.ctrlStatus = status;
     hw.note("hfi: CTRL_STATUS %08x: %s", status,
@@ -970,9 +1015,10 @@ class Bringup {
             : status ? "nonzero status failed the init/error rule" : "no answer in the bounded 100 ms poll");
     coreTrace("after-CTRL_STATUS");
     if (rc) return rc;
-    hw.stage(kStepHwMode, "MVS0 GDSC to hardware mode");
+    hw.stage(kStepHwMode, isSm8850() ? "MVS0/VPP/APV GDSCs to hardware mode" : "MVS0 GDSC to hardware mode");
     power.hardwareMode();
-    const uint32_t gdsc = ops.rd(kVideoCc + kCcMvs0Gdsc);
+    const uint32_t gdscOff = isSm8850() ? sm8850::kCcMvs0Gdsc : kCcMvs0Gdsc;
+    const uint32_t gdsc = ops.rd(videoCcBase() + gdscOff);
     hw.note("V3 hardware-mode result %u mvs0-gdsc %08x", unsigned((gdsc & kGdscHwControl) != 0), gdsc);
     if (!(gdsc & kGdscHwControl)) return kErrGdsc;
     return checkFault();
@@ -981,10 +1027,11 @@ class Bringup {
   int collapse()
   {
     hw.stage(kStepPcPrep, "prepare power collapse");
+    const uint64_t iris = irisBase();
     bool ready = false;
     for (unsigned attempt = 0; attempt < 10 && !ready; ++attempt) {
-      const uint32_t s = ops.rd(kIris + kCtrlStatus);
-      const uint32_t wfi = ops.rd(kIris + kTzCpuStatus) & 1u;
+      const uint32_t s = ops.rd(iris + kCtrlStatus);
+      const uint32_t wfi = ops.rd(iris + kTzCpuStatus) & 1u;
       hw.note("V3 PC attempt %u ctrl %08x PC_READY %u WFI %u", attempt + 1, s, unsigned((s & kCtrlStatusPcReady) != 0), wfi);
       if (s & kCtrlStatusPcReady) {
         ready = true;
@@ -998,8 +1045,8 @@ class Bringup {
       if (send(hfi::pcPrep(tx, ids), "SYS_PC_PREP")) return kErrHfi;
       uint32_t ctrl = 0, tz = 0;
       const uint64_t start = hw.nowUs();
-      const bool pc = ops.poll(kIris + kCtrlStatus, kCtrlStatusPcReady, kCtrlStatusPcReady, kPcPollUs, kPcStepUs, &ctrl);
-      const bool asleep = pc && ops.poll(kIris + kTzCpuStatus, 1, 1, kPcPollUs, kPcStepUs, &tz);
+      const bool pc = ops.poll(iris + kCtrlStatus, kCtrlStatusPcReady, kCtrlStatusPcReady, kPcPollUs, kPcStepUs, &ctrl);
+      const bool asleep = pc && ops.poll(iris + kTzCpuStatus, 1, 1, kPcPollUs, kPcStepUs, &tz);
       ready = pc && asleep;
       hw.note("V3 PC poll result %u PC_READY %u WFI %u ctrl %08x tz %08x elapsed %llu us", unsigned(ready), unsigned(pc),
               unsigned(asleep), ctrl, tz, (unsigned long long)(hw.nowUs() - start));

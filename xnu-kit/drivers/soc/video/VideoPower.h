@@ -37,16 +37,24 @@
 namespace sm8750video {
 
 struct PowerState {
+  SocProfile soc = SocProfile::Sm8750;
   bool pasUnloaded = false; // PAS shutdown revokes CPU_CS access on this board.
   bool ccConfigured = false;     // VIDEO_CC's probe-time set-up done (kept across cycles, as Linux does it once)
   bool gccAhbOn = false, gccXoOn = false;   // we turned them on (and leave them on)
   bool railsUp = false, busOn = false;
   bool ctrlGdsc = false, axi1 = false, pll = false, rcg = false, ctrlFreerun = false, ctrlClk = false;
   bool codecGdsc = false, axi0 = false, codecFreerun = false, codecClk = false, hwMode = false;
+  // SM8850 Iris VPU 4.0 extra PLLs, RCGs, GDSCs, clocks, and EFUSE monitor snapshot.
+  uint32_t efuse = 0;
+  bool pll1 = false, pll2 = false, pll3 = false;
+  bool rcgMvs0 = false, rcgMvs0b = false, rcgMvs0a = false;
+  bool vpp0Gdsc = false, vpp1Gdsc = false, apvGdsc = false;
+  bool bseClk = false, vpp0Clk = false, vpp1Clk = false, apvClk = false;
+  bool hwModeVpp0 = false, hwModeVpp1 = false, hwModeApv = false;
   bool on = false;               // everything of 10-18 done
-  unsigned oppIndex = 0;         // last confirmed PLL0 kVideoOpps index (0 = 240 MHz)
+  unsigned oppIndex = 0;         // last confirmed PLL kVideoOpps index (0 = 240 MHz)
   unsigned railOppIndex = 0;     // last confirmed RPMh rail kVideoOpps index
-  bool pllDirty = false;         // PLL0 MMIO L/ALPHA may diverge from oppIndex after a fault
+  bool pllDirty = false;         // PLL MMIO L/ALPHA may diverge from oppIndex after a fault
   int failedStep = 0, error = kOk;
   uint32_t failedValue = 0;      // the register value the failed wait last read
   // Off-side events (Linux goes on past them; they are reported).
@@ -65,11 +73,18 @@ class Power {
   int stopAt = 0;   // sm8750-video-stop: power everything down after this step
   bool traceOff = false;   // V3 only: raw observations, no change to the V2 power contract
 
+  bool isSm8850() const { return st.soc == SocProfile::Sm8850; }
+  uint64_t iris() const { return irisBaseOf(st.soc); }
+  uint64_t vcc() const { return videoCcBaseOf(st.soc); }
+  bool vpp0Enabled() const { return !(st.efuse & sm8850::kEfuseDisableVpp0); }
+  bool vpp1Enabled() const { return !(st.efuse & sm8850::kEfuseDisableVpp1); }
+  bool apvEnabled() const { return !(st.efuse & sm8850::kEfuseDisableApv); }
+
   bool controllerReadable() const { return st.ctrlGdsc && st.axi1 && st.ctrlFreerun && st.ctrlClk; }
   // VIDEO_CC can be read (its rails voted, its probe-time set-up done: GCC's video AHB is on from step 12).
   bool ccReadable() const { return st.ccConfigured && st.railsUp; }
   // A GDSC out of collapse by software request, whoever made it so.
-  bool requestedOn(uint32_t gdscr) { return ccReadable() && !(ops.rd(kVideoCc + gdscr) & kGdscCollapse); }
+  bool requestedOn(uint32_t gdscr) { return ccReadable() && !(ops.rd(vcc() + gdscr) & kGdscCollapse); }
   bool codecReadable() const { return controllerReadable() && st.codecGdsc && st.axi0 && st.codecFreerun && st.codecClk; }
 
   // Power::on() unwinds immediately on an error.  Capture the registers while the rails and
@@ -77,25 +92,38 @@ class Power {
   void failureRaw(int stepNo, int rc)
   {
     ops.hw.note("failure raw: stage %d rc %d", stepNo, rc);
-    if (ccReadable())
-      ops.hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x mvs0c %08x mvs0c-fr %08x mvs0 %08x mvs0-fr %08x",
-                  ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + kGccVideoAxi1),
-                  ops.rd(kVideoCc + kCcMvs0cGdsc), ops.rd(kVideoCc + kCcMvs0Gdsc), ops.rd(kVideoCc + kCcMvs0cClk),
-                  ops.rd(kVideoCc + kCcMvs0cFreerun), ops.rd(kVideoCc + kCcMvs0Clk), ops.rd(kVideoCc + kCcMvs0Freerun));
+    if (ccReadable()) {
+      if (isSm8850())
+        ops.hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x vpp0-gdsc %08x vpp1-gdsc %08x "
+                    "mvs0a-gdsc %08x mvs0c %08x mvs0 %08x mvs0b %08x",
+                    ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + sm8850::kGccVideoAxi1),
+                    ops.rd(vcc() + sm8850::kCcMvs0cGdsc), ops.rd(vcc() + sm8850::kCcMvs0Gdsc),
+                    ops.rd(vcc() + sm8850::kCcVpp0Gdsc), ops.rd(vcc() + sm8850::kCcVpp1Gdsc),
+                    ops.rd(vcc() + sm8850::kCcMvs0aGdsc), ops.rd(vcc() + sm8850::kCcMvs0cClk),
+                    ops.rd(vcc() + sm8850::kCcMvs0Clk), ops.rd(vcc() + sm8850::kCcMvs0bClk));
+      else
+        ops.hw.note("failure raw: gcc ahb %08x axi0 %08x axi1 %08x; videocc mvs0c-gdsc %08x mvs0-gdsc %08x mvs0c %08x mvs0c-fr %08x mvs0 %08x mvs0-fr %08x",
+                    ops.rd(kGcc + kGccVideoAhb), ops.rd(kGcc + kGccVideoAxi0), ops.rd(kGcc + kGccVideoAxi1),
+                    ops.rd(kVideoCc + kCcMvs0cGdsc), ops.rd(kVideoCc + kCcMvs0Gdsc), ops.rd(kVideoCc + kCcMvs0cClk),
+                    ops.rd(kVideoCc + kCcMvs0cFreerun), ops.rd(kVideoCc + kCcMvs0Clk), ops.rd(kVideoCc + kCcMvs0Freerun));
+    }
     if (controllerReadable())
       ops.hw.note("failure raw: iris ctrl-status %08x core-power %08x core-clock %08x cpu-lpi %08x video-lpi %08x",
-                  ops.rd(kIris + kCtrlStatus), ops.rd(kIris + kCorePowerStatus), ops.rd(kIris + kCoreClockConfig),
-                  ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
-    if (codecReadable())
+                  ops.rd(iris() + kCtrlStatus), ops.rd(iris() + kCorePowerStatus), ops.rd(iris() + kCoreClockConfig),
+                  ops.rd(iris() + kCpuNocLpiStatus), ops.rd(iris() + kAonVideoCtlNocLpiStatus));
+    if (codecReadable()) {
+      const unsigned pipes = vppPipesOf(st.soc);
       ops.hw.note("failure raw: iris codec-power %08x tz-cpu %08x idle0 %08x idle1 %08x idle2 %08x idle3 %08x",
-                  ops.rd(kIris + kCorePowerStatus), ops.rd(kIris + kTzCpuStatus), ops.rd(kIris + kVcodecIdleStatus),
-                  ops.rd(kIris + kVcodecIdleStatus + 4), ops.rd(kIris + kVcodecIdleStatus + 8), ops.rd(kIris + kVcodecIdleStatus + 12));
+                  ops.rd(iris() + kCorePowerStatus), ops.rd(iris() + kTzCpuStatus),
+                  ops.rd(iris() + kVcodecIdleStatus), pipes > 1 ? ops.rd(iris() + kVcodecIdleStatus + 4) : 0u,
+                  pipes > 2 ? ops.rd(iris() + kVcodecIdleStatus + 8) : 0u, pipes > 3 ? ops.rd(iris() + kVcodecIdleStatus + 12) : 0u);
+    }
   }
 
   // ----------------------------------------------------------------------------------------------------------------- on
   int on()
   {
-    int rc = onSteps();
+    int rc = isSm8850() ? onStepsSm8850() : onSteps();
     if (rc) {
       failureRaw(st.failedStep, rc);
       ops.hw.note("power: %s at step %d (last value %08x): powering everything down", errorName(rc), st.failedStep, st.failedValue);
@@ -113,18 +141,36 @@ class Power {
   int off()
   {
     st.on = false;
-    step(kStepCodecOff, "codec power-off (Linux iris_vpu35_power_off_hw)");
-    codecOff();
+    step(kStepCodecOff, isSm8850() ? "codec power-off (Linux iris_vpu4x_power_off_hardware)"
+                                   : "codec power-off (Linux iris_vpu35_power_off_hw)");
+    if (isSm8850()) codecOffSm8850();
+    else codecOff();
     step(kStepCtrlOff, "controller power-off (Linux iris_vpu35_vpu4x_power_off_controller)");
-    controllerOff();
+    if (isSm8850()) controllerOffSm8850();
+    else controllerOff();
     int rc = kOk;
     if (st.ccConfigured && st.railsUp && branchOn(ops.rd(kGcc + kGccVideoAhb))) {
-      step(kStepOffCheck, "both GDSCs collapsed");
-      const uint32_t c = ops.rd(kVideoCc + kCcMvs0cGdsc), d = ops.rd(kVideoCc + kCcMvs0Gdsc);
-      if (traceOff) ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x collapsed %u", c, d, unsigned(!gdscOn(c) && !gdscOn(d)));
-      if (gdscOn(c) || gdscOn(d)) {
-        ops.hw.note("power: a GDSC is still on after the power-off: mvs0c %08x mvs0 %08x", c, d);
-        rc = kErrOffCheck;
+      step(kStepOffCheck, isSm8850() ? "all video GDSCs collapsed" : "both GDSCs collapsed");
+      if (isSm8850()) {
+        const uint32_t c = ops.rd(vcc() + sm8850::kCcMvs0cGdsc), d = ops.rd(vcc() + sm8850::kCcMvs0Gdsc);
+        const uint32_t v0 = ops.rd(vcc() + sm8850::kCcVpp0Gdsc), v1 = ops.rd(vcc() + sm8850::kCcVpp1Gdsc);
+        const uint32_t apv = ops.rd(vcc() + sm8850::kCcMvs0aGdsc);
+        const bool allOff = !gdscOn(c) && !gdscOn(d) && !gdscOn(v0) && !gdscOn(v1) && !gdscOn(apv);
+        if (traceOff)
+          ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x vpp0 %08x vpp1 %08x mvs0a %08x collapsed %u",
+                      c, d, v0, v1, apv, unsigned(allOff));
+        if (!allOff) {
+          ops.hw.note("power: a GDSC is still on after power-off: mvs0c %08x mvs0 %08x vpp0 %08x vpp1 %08x mvs0a %08x",
+                      c, d, v0, v1, apv);
+          rc = kErrOffCheck;
+        }
+      } else {
+        const uint32_t c = ops.rd(kVideoCc + kCcMvs0cGdsc), d = ops.rd(kVideoCc + kCcMvs0Gdsc);
+        if (traceOff) ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x collapsed %u", c, d, unsigned(!gdscOn(c) && !gdscOn(d)));
+        if (gdscOn(c) || gdscOn(d)) {
+          ops.hw.note("power: a GDSC is still on after the power-off: mvs0c %08x mvs0 %08x", c, d);
+          rc = kErrOffCheck;
+        }
       }
     }
     step(kStepVotesOff, "MM1 off, then the rails");
@@ -186,22 +232,24 @@ class Power {
   }
   bool gdscEnable(uint32_t off, const char *name, uint32_t *last)
   {
-    const uint32_t before = ops.rd(kVideoCc + off);
+    const uint64_t base = vcc();
+    const uint32_t before = ops.rd(base + off);
     ops.hw.note("power: GDSC %s raw before %08x", name, before);
-    ops.clear(kVideoCc + off, kGdscCollapse, name);
-    const bool ok = ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1, last);
-    const uint32_t after = ops.rd(kVideoCc + off);
-    ops.hw.note("power: GDSC %s raw after %08x cfg %08x (%s)", name, after, last ? *last : ops.rd(kVideoCc + off + kGdscCfg),
+    ops.clear(base + off, kGdscCollapse, name);
+    const bool ok = ops.poll(base + off + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1, last);
+    const uint32_t after = ops.rd(base + off);
+    ops.hw.note("power: GDSC %s raw after %08x cfg %08x (%s)", name, after, last ? *last : ops.rd(base + off + kGdscCfg),
                 ok ? "power-up complete" : "power-up timeout");
     if (!ok) return false;
     ops.hw.delayUs(1);
-    ops.set(kVideoCc + off, kGdscRetainFf, name);
+    ops.set(base + off, kGdscRetainFf, name);
     return true;
   }
   void gdscDisable(uint32_t off, const char *name)
   {
-    ops.set(kVideoCc + off, kGdscCollapse, name);
-    if (!ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerDownComplete, kGdscPowerDownComplete, kGdscPollUs, 1)) warn(name);
+    const uint64_t base = vcc();
+    ops.set(base + off, kGdscCollapse, name);
+    if (!ops.poll(base + off + kGdscCfg, kGdscPowerDownComplete, kGdscPowerDownComplete, kGdscPollUs, 1)) warn(name);
   }
   void reset(uint64_t pa, const char *what)
   {
@@ -210,60 +258,69 @@ class Power {
     ops.clear(pa, kCbcrAres, what);
   }
 
-  bool pllRunning()
+  bool pllRunningAt(uint32_t pllOff)
   {
-    return (ops.rd(kVideoCc + kCcPll0 + kPllOpmode) & kPllRun) && (ops.rd(kVideoCc + kCcPll0) & kPllOutctrl);
+    const uint64_t p = vcc() + pllOff;
+    return (ops.rd(p + kPllOpmode) & kPllRun) && (ops.rd(p) & kPllOutctrl);
   }
-  // alpha_pll_lucid_evo_enable
-  bool pllEnable(uint32_t *last)
+  bool pllRunning() { return pllRunningAt(kCcPll0); }
+  // alpha_pll_lucid_evo_enable (shared by SM8750 Taycan ELU and SM8850 Taycan EKO_T PLL0..3)
+  bool pllEnableAt(uint32_t pllOff, const char *what, uint32_t *last)
   {
-    const uint64_t p = kVideoCc + kCcPll0;
+    const uint64_t p = vcc() + pllOff;
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun)   // FSM mode: the vote is the hardware's; wait for the lock
       return ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last);
-    if (pllRunning()) return true;
-    ops.set(p, kPllResetN, "pll0 MODE: RESET_N");
-    ops.wr(p + kPllOpmode, kPllRun, "pll0 OPMODE: run");
+    if (pllRunningAt(pllOff)) return true;
+    ops.set(p, kPllResetN, what);
+    ops.wr(p + kPllOpmode, kPllRun, what);
     if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last)) return false;
-    ops.set(p + kPllUserCtl, kPllOutMask, "pll0 USER_CTL: outputs on");
-    ops.set(p, kPllOutctrl, "pll0 MODE: OUTCTRL");
+    ops.set(p + kPllUserCtl, kPllOutMask, what);
+    ops.set(p, kPllOutctrl, what);
     return true;
   }
+  bool pllEnable(uint32_t *last) { return pllEnableAt(kCcPll0, "pll0 enable", last); }
   // _alpha_pll_lucid_evo_disable (no reset)
-  void pllDisable()
+  void pllDisableAt(uint32_t pllOff, const char *what)
   {
-    const uint64_t p = kVideoCc + kCcPll0;
+    const uint64_t p = vcc() + pllOff;
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun) return;
-    ops.clear(p, kPllOutctrl, "pll0 MODE: OUTCTRL off");
-    ops.clear(p + kPllUserCtl, kPllOutMask, "pll0 USER_CTL: outputs off");
-    ops.wr(p + kPllOpmode, kPllStandby, "pll0 OPMODE: standby");
+    ops.clear(p, kPllOutctrl, what);
+    ops.clear(p + kPllUserCtl, kPllOutMask, what);
+    ops.wr(p + kPllOpmode, kPllStandby, what);
   }
+  void pllDisable() { pllDisableAt(kCcPll0, "pll0 disable"); }
   // alpha_pll_lucid_5lpe_set_rate -> __alpha_pll_trion_set_rate (clk-alpha-pll.c:1811-1840):
-  // live glitch-free Taycan ELU / Lucid EVO rate change via LATCH_INPUT / ACK_LATCH.
-  bool pllSetRate(uint32_t targetL, uint32_t targetAlpha, uint32_t *last)
+  // live glitch-free Taycan ELU / EKO_T (Lucid EVO ops) rate change via LATCH_INPUT / ACK_LATCH.
+  bool pllSetRateAt(uint32_t pllOff, uint32_t targetL, uint32_t targetAlpha, const char *what, uint32_t *last)
   {
-    const uint64_t p = kVideoCc + kCcPll0;
+    const uint64_t p = vcc() + pllOff;
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun) return false;
-    ops.update(p + kPllL, kPllLValMask, targetL & kPllLValMask, "pll0 L_VAL: OPP");
-    ops.wr(p + kPllAlpha, targetAlpha & 0xffffu, "pll0 ALPHA_VAL: OPP");
-    ops.set(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT");
+    ops.update(p + kPllL, kPllLValMask, targetL & kPllLValMask, what);
+    ops.wr(p + kPllAlpha, targetAlpha & 0xffffu, what);
+    ops.set(p, kPllLatchInput, what);
     ops.hw.delayUs(1); // clk-alpha-pll.c:1820: wait 2 ref cycles before checking ACK_LATCH
     const uint32_t mode = ops.rd(p);
     if (last) *last = mode;
     const bool acked = (mode & kPllAckLatch) != 0;
-    ops.clear(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT clear");
+    ops.clear(p, kPllLatchInput, what);
     if (!acked) return false;
-    if (pllRunning()) {
+    if (pllRunningAt(pllOff)) {
       if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last)) return false;
     }
     ops.hw.delayUs(100); // clk-alpha-pll.c:1839: wait for PLL output to stabilize
     return true;
   }
-  // Scale VPU PLL0 OPP with strict voltage-before-clock (up) and clock-before-voltage (down) order.
+  bool pllSetRate(uint32_t targetL, uint32_t targetAlpha, uint32_t *last)
+  {
+    return pllSetRateAt(kCcPll0, targetL, targetAlpha, "pll0 OPP", last);
+  }
+  // Scale VPU PLL OPP(s) with strict voltage-before-clock (up) and clock-before-voltage (down) order.
   // Tracks railOppIndex, oppIndex, and pllDirty independently so any RPMh or PLL latch/lock fault
   // stays visible to subsequent setOpp(0), controllerOff(), and power.on() recovery paths.
   int setOpp(unsigned target)
   {
     if (!st.on || !st.pll || !st.railsUp || !ccReadable()) return kErrArgument;
+    if (isSm8850()) return setOppSm8850(target);
     if (target >= kVideoOppCount) target = kVideoOppCount - 1u;
     if (!st.pllDirty && target == st.oppIndex && target == st.railOppIndex) return kOk;
     const unsigned prevPll = st.oppIndex;
@@ -297,21 +354,59 @@ class Power {
                 prevPll, target, curPll.coreMHz, dst.coreMHz, dst.pllL, dst.pllAlpha, dst.mxcVlvl, dst.mmcxVlvl);
     return kOk;
   }
-  // clk_rcg2_shared_enable with the 720 MHz entry / clk_rcg2_shared_disable (parked on XO).
-  bool rcgSet(uint32_t cfg, const char *what, uint32_t *last)
+  int setOppSm8850(unsigned target)
   {
-    const uint64_t r = kVideoCc + kCcMvs0Rcg;
-    ops.set(r, kRcgRootEn, "mvs0_clk_src CMD: ROOT_EN (forced on)");
+    if (target >= sm8850::kVideoOppCount) target = sm8850::kVideoOppCount - 1u;
+    if (!st.pllDirty && target == st.oppIndex && target == st.railOppIndex) return kOk;
+    const unsigned prevPll = st.oppIndex;
+    const sm8850::VideoOpp &curPll = sm8850::kVideoOpps[prevPll];
+    const sm8850::VideoOpp &curRail = sm8850::kVideoOpps[st.railOppIndex];
+    const sm8850::VideoOpp &dst = sm8850::kVideoOpps[target];
+    uint32_t last = 0;
+    if (dst.mxcVlvl > curRail.mxcVlvl || dst.mmcxVlvl > curRail.mmcxVlvl) {
+      if (rpmh::railsLevel(ops, res, votes, dst.mxcVlvl, dst.mmcxVlvl)) return kErrRpmh;
+      st.railOppIndex = target;
+    }
+    if (st.pllDirty || target != st.oppIndex) {
+      st.pllDirty = true;
+      bool ok = pllSetRateAt(sm8850::kCcPll0, dst.pll0L, dst.pll0Alpha, "pll0 (mvs0c) OPP", &last);
+      if (ok && st.pll1) ok = pllSetRateAt(sm8850::kCcPll1, dst.pll123L, dst.pll123Alpha, "pll1 (mvs0) OPP", &last);
+      if (ok && st.pll2) ok = pllSetRateAt(sm8850::kCcPll2, dst.pll123L, dst.pll123Alpha, "pll2 (mvs0b) OPP", &last);
+      if (ok && st.pll3) ok = pllSetRateAt(sm8850::kCcPll3, dst.pll123L, dst.pll123Alpha, "pll3 (mvs0a) OPP", &last);
+      if (!ok) {
+        ops.hw.note("power: SM8850 PLL OPP %u -> %u (%u MHz) latch/lock failed (mode %08x); railOpp=%u kept",
+                    prevPll, target, dst.coreMHz, last, st.railOppIndex);
+        return kErrPll;
+      }
+      st.oppIndex = target;
+      st.pllDirty = false;
+    }
+    const sm8850::VideoOpp &nowRail = sm8850::kVideoOpps[st.railOppIndex];
+    if (dst.mxcVlvl < nowRail.mxcVlvl || dst.mmcxVlvl < nowRail.mmcxVlvl) {
+      if (rpmh::railsLevel(ops, res, votes, dst.mxcVlvl, dst.mmcxVlvl)) return kErrRpmh;
+    }
+    st.railOppIndex = target;
+    ops.hw.note("power: SM8850 OPP %u -> %u (%u -> %u MHz, PLL0 %#x/%#x PLL1..3 %#x/%#x, MXC %#x MMCX %#x)",
+                prevPll, target, curPll.coreMHz, dst.coreMHz, dst.pll0L, dst.pll0Alpha, dst.pll123L, dst.pll123Alpha,
+                dst.mxcVlvl, dst.mmcxVlvl);
+    return kOk;
+  }
+  // clk_rcg2_shared_enable / clk_rcg2_shared_disable (parked on XO).
+  bool rcgSetAt(uint32_t rcgOff, uint32_t cfg, const char *what, uint32_t *last)
+  {
+    const uint64_t r = vcc() + rcgOff;
+    ops.set(r, kRcgRootEn, "rcg CMD: ROOT_EN (forced on)");
     bool ok = ops.poll(r, kRcgRootOff, 0, kRcgUpdateUs, 1, last);
     if (ok) {
       const uint32_t old = ops.rd(r + 4);
       ops.wr(r + 4, cfg == kRcgCfgXo ? kRcgCfgXo : (old & ~kRcgCfgMask) | cfg, what);
-      ops.set(r, kRcgUpdate, "mvs0_clk_src CMD: UPDATE");
+      ops.set(r, kRcgUpdate, "rcg CMD: UPDATE");
       ok = ops.poll(r, kRcgUpdate, 0, kRcgUpdateUs, 1, last);
     }
-    ops.clear(r, kRcgRootEn, "mvs0_clk_src CMD: ROOT_EN released");
+    ops.clear(r, kRcgRootEn, "rcg CMD: ROOT_EN released");
     return ok;
   }
+  bool rcgSet(uint32_t cfg, const char *what, uint32_t *last) { return rcgSetAt(kCcMvs0Rcg, cfg, what, last); }
 
   int onSteps()
   {
@@ -625,9 +720,497 @@ class Power {
     }
   }
 
-  // MVS0 to hardware control after the firmware boots (iris_vpu_set_hwmode: no poll) and back (in codecOff).
+  // ----------------------------------------------------------------------------------------------- SM8850 (Iris VPU 4.0)
+  void configurePllSm8850(uint32_t pllOff, uint32_t lVal, uint32_t alphaVal, const char *what)
+  {
+    const uint64_t p = sm8850::kVideoCc + pllOff;
+    if (pllRunningAt(pllOff)) {
+      ops.hw.note("power: %s already runs (L %#x): configuration left as found", what, ops.rd(p + kPllL) & 0xffffu);
+      return;
+    }
+    ops.wr(p + kPllL, lVal | sm8850::kPllCalL, what);
+    ops.wr(p + kPllAlpha, alphaVal, what);
+    ops.wr(p + kPllConfigCtl, sm8850::kPllConfigCtl, what);
+    ops.wr(p + kPllConfigCtlU, sm8850::kPllConfigCtlU, what);
+    ops.wr(p + kPllConfigCtlU1, sm8850::kPllConfigCtlU1, what);
+    ops.wr(p + kPllUserCtl, sm8850::kPllUserCtl, what);
+    ops.wr(p + kPllUserCtlU, sm8850::kPllUserCtlU, what);
+    ops.wr(p + kPllTestCtl, 0u, what);
+    ops.wr(p + kPllTestCtlU, 0u, what);
+    ops.clear(p, kPllOutctrl, what);
+    ops.wr(p + kPllOpmode, kPllStandby, what);
+    ops.set(p, kPllResetN, what);
+  }
+  bool startPllSm8850(uint32_t pllOff, uint32_t wantL, uint32_t wantAlpha, const char *what, uint32_t *last)
+  {
+    const uint64_t p = sm8850::kVideoCc + pllOff;
+    if (!pllRunningAt(pllOff)) {
+      if ((ops.rd(p + kPllL) & kPllLValMask) != wantL || (ops.rd(p + kPllAlpha) & 0xffffu) != wantAlpha || st.pllDirty) {
+        ops.wr(p + kPllL, wantL | sm8850::kPllCalL, what);
+        ops.wr(p + kPllAlpha, wantAlpha, what);
+      }
+    }
+    if (ops.rd(p) & kPllPcalNotDone) {
+      if (!pllEnableAt(pllOff, what, last)) return false;
+      pllDisableAt(pllOff, what);
+    }
+    if (!pllEnableAt(pllOff, what, last)) return false;
+    const uint32_t l = ops.rd(p + kPllL) & 0xffffu, a = ops.rd(p + kPllAlpha) & 0xffffu;
+    if (l != wantL || a != wantAlpha) {
+      ops.hw.note("power: %s runs at L %#x alpha %#x (want %#x/%#x): refused", what, l, a, wantL, wantAlpha);
+      if (last) *last = l;
+      return false;
+    }
+    return true;
+  }
+  void stopPllSm8850(uint32_t pllOff, uint32_t defL, uint32_t defAlpha, const char *what)
+  {
+    const uint64_t p = sm8850::kVideoCc + pllOff;
+    const bool needsReset = st.oppIndex != 0 || st.pllDirty || (ops.rd(p + kPllL) & kPllLValMask) != defL ||
+                            (ops.rd(p + kPllAlpha) & 0xffffu) != defAlpha;
+    if (needsReset) {
+      if (!pllSetRateAt(pllOff, defL, defAlpha, what, nullptr)) {
+        warn(what);
+        st.pllDirty = true;
+      }
+    }
+    pllDisableAt(pllOff, what);
+  }
+  void bridgeSyncReset(uint32_t regOff, const char *what)
+  {
+    const uint64_t pa = sm8850::kIris + regOff;
+    ops.wr(pa, kBridgeSwReset | kBridgeHwResetDisable, what);
+    ops.wr(pa, kBridgeHwResetDisable, what);
+    ops.wr(pa, 0, what);
+  }
+  bool mvpNocLpiHandshakeAndReset(uint32_t resetMask, const char *what)
+  {
+    bool done = false, busy = false;
+    for (unsigned n = 0; n < kLpiRetries; ++n) {
+      ops.wr(sm8850::kIris + kAonNocLpiCtl, kLpiReq, "AON MVP NoC LPI: power-down request");
+      ops.hw.delayUs(kLpiRetryUsCtl);
+      const uint32_t v = ops.rd(sm8850::kIris + kAonNocLpiStatus);
+      done = (v & kLpiDone) != 0;
+      busy = (v & (kLpiDeny | kLpiActive)) != 0;
+      if (done || !busy) break;
+      ops.wr(sm8850::kIris + kAonNocLpiCtl, 0, "AON MVP NoC LPI: request withdrawn");
+      ops.hw.delayUs(kLpiRetryUsCtl);
+    }
+    if (!done && busy) warn("MVP NoC low-power handshake denied 1000 times");
+    // TB-323FU patch 0088: release MVP NoC LPI request after handshake so next collapse/resume does not hang firmware.
+    ops.wr(sm8850::kIris + kAonNocLpiCtl, 0, "AON MVP NoC LPI: request withdrawn (vpu4x)");
+    ops.wr(sm8850::kIris + kAonNocResetReq, resetMask, what);
+    if (!ops.pollFor(sm8850::kIris + kAonNocResetAck, [resetMask](uint32_t v) { return (v & resetMask) != 0; }, kLpiPollUs,
+                     kLpiStepUs)) {
+      warn(what);
+      return false;
+    }
+    ops.wr(sm8850::kIris + sm8850::kAonNocResetSync, 0, "AON MVP NoC RESET_SYNCRST: 0");
+    ops.wr(sm8850::kIris + kAonNocResetReq, 0, "AON MVP NoC RESET_REQ: clear");
+    if (!ops.poll(sm8850::kIris + kAonNocResetAck, ~0u, 0, kLpiPollUs, kLpiStepUs)) {
+      warn("AON MVP NoC reset ack did not clear");
+      return false;
+    }
+    return true;
+  }
+
+  int onStepsSm8850()
+  {
+    st.pasUnloaded = false;
+    uint32_t last = 0;
+    // 10, 11: RPMh rails (MXC LOW_SVS, MMCX max(LOW_SVS, display floor)) and BCM MM1.
+    step(kStepRails, "rails: MXC low_svs, MMCX at the display floor (SM8850 RPMh)");
+    if (!st.railsUp) {
+      if (rpmh::railsUp(ops, res, votes, sm8850::kMxcNeed, sm8850::kMmcxNeed)) return fail(kStepRails, kErrRpmh, votes.last.status);
+      st.railsUp = true;
+      st.railOppIndex = 0;
+    }
+    if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
+    step(kStepBus, "bus: BCM MM1 on");
+    if (!st.busOn) {
+      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, votes.last.status);
+      st.busOn = true;
+    }
+    if (stopHere(kStepBus)) return fail(kStepBus, kErrStopped, 0);
+    // 12: GCC video AHB (0x32004) and XO (0x32040).
+    step(kStepGcc, "GCC video AHB and XO branches (SM8850)");
+    const uint32_t gccCritical[] = {sm8850::kGccVideoAhb, sm8850::kGccVideoXo};
+    for (uint32_t o : gccCritical) {
+      const uint32_t v = ops.rd(kGcc + o);
+      if (branchOn(v) && (v & kCbcrEnable)) continue;
+      if (!branchEnable(kGcc + o, kHaltSkip, false, o == sm8850::kGccVideoAhb ? "gcc_video_ahb_clk: on" : "gcc_video_xo_clk: on", &last))
+        return fail(kStepGcc, kErrGcc, last);
+      (o == sm8850::kGccVideoAhb ? st.gccAhbOn : st.gccXoOn) = true;
+    }
+    if (stopHere(kStepGcc)) return fail(kStepGcc, kErrStopped, 0);
+    // 13: VIDEO_CC probe-time set-up (videocc-kaanapali.c: 4 PLLs, 4 critical CBCRs, 0x9f24, 5 GDSC CFG3 & waits).
+    step(kStepCcInit, "VIDEO_CC set-up (SM8850: PLL0..3, critical branches, 5 GDSC CFG3/waits)");
+    if (!st.ccConfigured) {
+      configurePllSm8850(sm8850::kCcPll0, sm8850::kPll0DefaultL, sm8850::kPll0DefaultAlpha, "pll0 config (360 MHz)");
+      configurePllSm8850(sm8850::kCcPll1, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll1 config (480 MHz)");
+      configurePllSm8850(sm8850::kCcPll2, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll2 config (480 MHz)");
+      configurePllSm8850(sm8850::kCcPll3, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll3 config (480 MHz)");
+      const uint32_t critical[] = {sm8850::kCcAhbClk, sm8850::kCcSleepClk, sm8850::kCcTsXoClk, sm8850::kCcXoClk};
+      for (uint32_t o : critical) ops.set(sm8850::kVideoCc + o, kCbcrEnable, "SM8850 critical branch: CLK_EN");
+      ops.set(sm8850::kVideoCc + sm8850::kCcSpare9f24, 1u, "SM8850 VIDEO_CC_SPARE1 0x9f24 bit 0");
+      const uint32_t cfg3s[] = {sm8850::kCcMvs0aCfg3, sm8850::kCcMvs0Cfg3, sm8850::kCcVpp1Cfg3, sm8850::kCcVpp0Cfg3,
+                                sm8850::kCcMvs0cCfg3};
+      for (uint32_t c3 : cfg3s) ops.set(sm8850::kVideoCc + c3, sm8850::kAccuCfgMask, "SM8850 GDSC CFG3 ACCU_CFG");
+      const struct { uint32_t gdsc, waits; } gdscs[] = {
+          {sm8850::kCcMvs0cGdsc, sm8850::kGdscWaitsCore}, {sm8850::kCcMvs0Gdsc, sm8850::kGdscWaitsCore},
+          {sm8850::kCcVpp0Gdsc, sm8850::kGdscWaitsPipe},  {sm8850::kCcVpp1Gdsc, sm8850::kGdscWaitsPipe},
+          {sm8850::kCcMvs0aGdsc, sm8850::kGdscWaitsPipe},
+      };
+      for (const auto &g : gdscs) {
+        ops.update(sm8850::kVideoCc + g.gdsc, kGdscHwControl | kGdscSwOverride | kGdscWaitMask, g.waits,
+                   "SM8850 GDSC: wait values, HW control off");
+        if (gdscOn(ops.rd(sm8850::kVideoCc + g.gdsc))) ops.set(sm8850::kVideoCc + g.gdsc, kGdscRetainFf, "SM8850 GDSC: RETAIN_FF");
+      }
+      st.ccConfigured = true;
+    }
+    if (stopHere(kStepCcInit)) return fail(kStepCcInit, kErrStopped, 0);
+    // 14: controller GDSC MVS0C (0x814c).
+    step(kStepCtrlGdsc, "controller GDSC MVS0C on (SM8850)");
+    if (!st.ctrlGdsc) {
+      st.ctrlGdsc = true;
+      if (!gdscEnable(sm8850::kCcMvs0cGdsc, "mvs0c GDSC: out of collapse", &last)) return fail(kStepCtrlGdsc, kErrGdsc, last);
+    }
+    if (stopHere(kStepCtrlGdsc)) return fail(kStepCtrlGdsc, kErrStopped, 0);
+    // 15: controller clocks (GCC AXI1 0x3202c, PLL0 360 MHz, mvs0c_clk_src, mvs0c_freerun, mvs0c).
+    step(kStepCtrlClocks, "controller clocks: GCC AXI1, PLL0 360 MHz, mvs0c_clk_src, MVS0C");
+    if (!st.axi1) {
+      branchEnable(kGcc + sm8850::kGccVideoAxi1, kHaltSkip, true, "gcc_video_axi1_clk: on", &last);
+      st.axi1 = true;
+    }
+    if (!st.pll) {
+      st.pll = true;
+      if (!startPllSm8850(sm8850::kCcPll0, sm8850::kPll0DefaultL, sm8850::kPll0DefaultAlpha, "pll0 (mvs0c)", &last))
+        return fail(kStepCtrlClocks, kErrPll, last);
+    }
+    if (!st.rcg) {
+      st.rcg = true;
+      if (!rcgSetAt(sm8850::kCcMvs0cRcg, sm8850::kMvs0cCfgRun, "mvs0c_clk_src CFG: PLL0 / 1 (360 MHz)", &last))
+        return fail(kStepCtrlClocks, kErrRcg, last);
+    }
+    if (!st.ctrlFreerun) {
+      st.ctrlFreerun = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, kHalt, false, "video_cc_mvs0c_freerun_clk: on", &last))
+        return fail(kStepCtrlClocks, kErrBranch, last);
+    }
+    if (!st.ctrlClk) {
+      st.ctrlClk = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0cClk, kHaltVoted, true, "video_cc_mvs0c_clk: on", &last))
+        return fail(kStepCtrlClocks, kErrBranch, last);
+    }
+    if (stopHere(kStepCtrlClocks)) return fail(kStepCtrlClocks, kErrStopped, 0);
+    // 16: EFUSE monitor + hardware GDSCs (MVS0, VPP0, VPP1 per iris_vpu4x_power_on_hardware).
+    step(kStepCodecGdsc, "codec GDSCs MVS0/VPP0/VPP1 on (SM8850 EFUSE-gated)");
+    st.efuse = ops.rd(sm8850::kIris + sm8850::kWrapperEfuseMonitor);
+    ops.hw.note("power: SM8850 EFUSE %08x (vpp0 %u vpp1 %u apv %u)", st.efuse, unsigned(vpp0Enabled()), unsigned(vpp1Enabled()),
+                unsigned(apvEnabled()));
+    if (!st.codecGdsc) {
+      st.codecGdsc = true;
+      if (!gdscEnable(sm8850::kCcMvs0Gdsc, "mvs0 GDSC: out of collapse", &last)) return fail(kStepCodecGdsc, kErrGdsc, last);
+    }
+    if (vpp0Enabled() && !st.vpp0Gdsc) {
+      st.vpp0Gdsc = true;
+      if (!gdscEnable(sm8850::kCcVpp0Gdsc, "mvs0_vpp0 GDSC: out of collapse", &last)) return fail(kStepCodecGdsc, kErrGdsc, last);
+    }
+    if (vpp1Enabled() && !st.vpp1Gdsc) {
+      st.vpp1Gdsc = true;
+      if (!gdscEnable(sm8850::kCcVpp1Gdsc, "mvs0_vpp1 GDSC: out of collapse", &last)) return fail(kStepCodecGdsc, kErrGdsc, last);
+    }
+    if (stopHere(kStepCodecGdsc)) return fail(kStepCodecGdsc, kErrStopped, 0);
+    // 17: hardware clocks (PLL1/PLL2 480 MHz -> mvs0/mvs0b 240 MHz, AXI0, mvs0_freerun+mem, mvs0, mvs0b, vpp0, vpp1, APV).
+    step(kStepCodecClocks, "codec clocks: PLL1..3, GCC AXI0, MVS0/BSE/VPP0/VPP1/APV (240 MHz)");
+    if (!st.pll1) {
+      st.pll1 = true;
+      if (!startPllSm8850(sm8850::kCcPll1, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll1 (mvs0)", &last))
+        return fail(kStepCodecClocks, kErrPll, last);
+    }
+    if (!st.rcgMvs0) {
+      st.rcgMvs0 = true;
+      if (!rcgSetAt(sm8850::kCcMvs0Rcg, sm8850::kMvs0CfgRun, "mvs0_clk_src CFG: PLL1 / 2 (240 MHz)", &last))
+        return fail(kStepCodecClocks, kErrRcg, last);
+    }
+    if (!st.pll2) {
+      st.pll2 = true;
+      if (!startPllSm8850(sm8850::kCcPll2, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll2 (mvs0b)", &last))
+        return fail(kStepCodecClocks, kErrPll, last);
+    }
+    if (!st.rcgMvs0b) {
+      st.rcgMvs0b = true;
+      if (!rcgSetAt(sm8850::kCcMvs0bRcg, sm8850::kMvs0CfgRun, "mvs0b_clk_src CFG: PLL2 / 2 (240 MHz)", &last))
+        return fail(kStepCodecClocks, kErrRcg, last);
+    }
+    if (!st.axi0) {
+      branchEnable(kGcc + sm8850::kGccVideoAxi0, kHaltSkip, true, "gcc_video_axi0_clk: on", &last);
+      st.axi0 = true;
+    }
+    if (!st.codecFreerun) {
+      st.codecFreerun = true;
+      ops.clear(sm8850::kVideoCc + sm8850::kCcMvs0FreerunMem, kMemEnable, "video_cc_mvs0_freerun_clk memory: enabled");
+      if (!ops.pollFor(sm8850::kVideoCc + sm8850::kCcMvs0FreerunMem, [](uint32_t v) { return (v & kMemAck) != 0; }, kBranchHaltUs, 1, &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, kHalt, false, "video_cc_mvs0_freerun_clk: on", &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+    }
+    if (!st.codecClk) {
+      st.codecClk = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0Clk, kHaltVoted, true, "video_cc_mvs0_clk: on", &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+    }
+    if (!st.bseClk) {
+      st.bseClk = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0bClk, kHaltVoted, true, "video_cc_mvs0b_clk: on", &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+    }
+    if (vpp0Enabled() && !st.vpp0Clk) {
+      st.vpp0Clk = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcVpp0Clk, kHaltVoted, true, "video_cc_mvs0_vpp0_clk: on", &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+    }
+    if (vpp1Enabled() && !st.vpp1Clk) {
+      st.vpp1Clk = true;
+      if (!branchEnable(sm8850::kVideoCc + sm8850::kCcVpp1Clk, kHaltVoted, true, "video_cc_mvs0_vpp1_clk: on", &last))
+        return fail(kStepCodecClocks, kErrBranch, last);
+    }
+    if (apvEnabled()) {
+      if (!st.apvGdsc) {
+        st.apvGdsc = true;
+        if (!gdscEnable(sm8850::kCcMvs0aGdsc, "mvs0a GDSC: out of collapse", &last)) return fail(kStepCodecClocks, kErrGdsc, last);
+      }
+      if (!st.pll3) {
+        st.pll3 = true;
+        if (!startPllSm8850(sm8850::kCcPll3, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll3 (mvs0a)", &last))
+          return fail(kStepCodecClocks, kErrPll, last);
+      }
+      if (!st.rcgMvs0a) {
+        st.rcgMvs0a = true;
+        if (!rcgSetAt(sm8850::kCcMvs0aRcg, sm8850::kMvs0CfgRun, "mvs0a_clk_src CFG: PLL3 / 2 (240 MHz)", &last))
+          return fail(kStepCodecClocks, kErrRcg, last);
+      }
+      if (!st.apvClk) {
+        st.apvClk = true;
+        if (!branchEnable(sm8850::kVideoCc + sm8850::kCcMvs0aClk, kHaltVoted, true, "video_cc_mvs0a_clk: on", &last))
+          return fail(kStepCodecClocks, kErrBranch, last);
+      }
+    }
+    st.oppIndex = 0;
+    st.pllDirty = false;
+    if (stopHere(kStepCodecClocks)) return fail(kStepCodecClocks, kErrStopped, 0);
+    // 18: core preset.
+    step(kStepPreset, "WRAPPER_CORE_CLOCK_CONFIG = 0 (SM8850 core clock runs)");
+    ops.wr(sm8850::kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: run");
+    if (stopHere(kStepPreset)) return fail(kStepPreset, kErrStopped, 0);
+    return kOk;
+  }
+
+  // iris_vpu4x_power_off_hardware (+ TB-323FU patch 0088 MVP NoC LPI release fix).
+  void codecOffSm8850()
+  {
+    auto leaveHwMode = [&](bool &flag, uint32_t gdsc, const char *what) {
+      if (!flag) return;
+      ops.clear(sm8850::kVideoCc + gdsc, kGdscHwControl, what);
+      ops.hw.delayUs(1);
+      if (!ops.poll(sm8850::kVideoCc + gdsc + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1)) warn(what);
+      flag = false;
+    };
+    leaveHwMode(st.hwMode, sm8850::kCcMvs0Gdsc, "mvs0 GDSC: software mode");
+    leaveHwMode(st.hwModeVpp0, sm8850::kCcVpp0Gdsc, "vpp0 GDSC: software mode");
+    leaveHwMode(st.hwModeVpp1, sm8850::kCcVpp1Gdsc, "vpp1 GDSC: software mode");
+    leaveHwMode(st.hwModeApv, sm8850::kCcMvs0aGdsc, "mvs0a GDSC: software mode");
+
+    // APV power-off (iris_vpu4x_power_off_apv).
+    if (st.apvGdsc || st.apvClk || st.rcgMvs0a || st.pll3 || requestedOn(sm8850::kCcMvs0aGdsc)) {
+      if (codecReadable() && st.apvGdsc && st.apvClk) {
+        if (ops.rd(sm8850::kIris + kCoreClockConfig) & sm8850::kApvClkHalt)
+          ops.wr(sm8850::kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: clear APV halt");
+        if (mvpNocLpiHandshakeAndReset(sm8850::kApvNocResetMask, "AON MVP NoC APV reset") && !st.pasUnloaded)
+          bridgeSyncReset(sm8850::kApvBridgeSyncReset, "APV bridge sync reset");
+      }
+      if (st.apvClk) {
+        branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0aClk, kHaltVoted, true, "video_cc_mvs0a_clk: off");
+        st.apvClk = false;
+      }
+      if (st.rcgMvs0a) {
+        if (!rcgSetAt(sm8850::kCcMvs0aRcg, kRcgCfgXo, "mvs0a_clk_src CFG: XO (parked)", nullptr)) warn("mvs0a_clk_src park");
+        st.rcgMvs0a = false;
+      }
+      if (st.pll3) {
+        stopPllSm8850(sm8850::kCcPll3, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll3 standby");
+        st.pll3 = false;
+      }
+      if (st.apvGdsc || requestedOn(sm8850::kCcMvs0aGdsc)) {
+        gdscDisable(sm8850::kCcMvs0aGdsc, "mvs0a GDSC: collapse");
+        st.apvGdsc = false;
+      }
+    }
+
+    // Main codec power-off.
+    if (codecReadable() && (ops.rd(sm8850::kIris + kCorePowerStatus) & kCorePowered)) {
+      if (ops.rd(sm8850::kIris + kCoreClockConfig) & sm8850::kCoreClkHalt)
+        ops.wr(sm8850::kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: run");
+      if (!ops.pollFor(sm8850::kIris + kVcodecIdleStatus, [](uint32_t v) { return (v & sm8850::kVpu4IdleBits) != 0; },
+                       kIdlePollUs, kIdleStepUs))
+        warn("VPU 4.0 idle status did not assert within 20 ms");
+      if (mvpNocLpiHandshakeAndReset(sm8850::kMvpNocResetMask, "AON MVP NoC main reset") && !st.pasUnloaded)
+        bridgeSyncReset(kAhbBridgeSyncReset, "AHB bridge sync reset");
+    }
+
+    // Disable hardware clocks before collapsing GDSCs (iris_vpu4x_disable_hardware_clocks).
+    if (st.vpp1Clk) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcVpp1Clk, kHaltVoted, true, "video_cc_mvs0_vpp1_clk: off");
+      st.vpp1Clk = false;
+    }
+    if (st.vpp0Clk) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcVpp0Clk, kHaltVoted, true, "video_cc_mvs0_vpp0_clk: off");
+      st.vpp0Clk = false;
+    }
+    if (st.bseClk) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0bClk, kHaltVoted, true, "video_cc_mvs0b_clk: off");
+      st.bseClk = false;
+    }
+    if (st.codecClk) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0Clk, kHaltVoted, true, "video_cc_mvs0_clk: off");
+      st.codecClk = false;
+    }
+    if (st.codecFreerun) {
+      ops.set(sm8850::kVideoCc + sm8850::kCcMvs0FreerunMem, kMemEnable, "video_cc_mvs0_freerun_clk memory: disabled");
+      branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, kHalt, false, "video_cc_mvs0_freerun_clk: off");
+      st.codecFreerun = false;
+    }
+    if (st.axi0) {
+      branchDisable(kGcc + sm8850::kGccVideoAxi0, kHaltSkip, true, "gcc_video_axi0_clk: off");
+      st.axi0 = false;
+    }
+    if (st.rcgMvs0b) {
+      if (!rcgSetAt(sm8850::kCcMvs0bRcg, kRcgCfgXo, "mvs0b_clk_src CFG: XO (parked)", nullptr)) warn("mvs0b_clk_src park");
+      st.rcgMvs0b = false;
+    }
+    if (st.pll2) {
+      stopPllSm8850(sm8850::kCcPll2, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll2 standby");
+      st.pll2 = false;
+    }
+    if (st.rcgMvs0) {
+      if (!rcgSetAt(sm8850::kCcMvs0Rcg, kRcgCfgXo, "mvs0_clk_src CFG: XO (parked)", nullptr)) warn("mvs0_clk_src park");
+      st.rcgMvs0 = false;
+    }
+    if (st.pll1) {
+      stopPllSm8850(sm8850::kCcPll1, sm8850::kPll123DefaultL, sm8850::kPll123DefaultAlpha, "pll1 standby");
+      st.pll1 = false;
+    }
+    if (st.vpp1Gdsc || requestedOn(sm8850::kCcVpp1Gdsc)) {
+      gdscDisable(sm8850::kCcVpp1Gdsc, "mvs0_vpp1 GDSC: collapse");
+      st.vpp1Gdsc = false;
+    }
+    if (st.vpp0Gdsc || requestedOn(sm8850::kCcVpp0Gdsc)) {
+      gdscDisable(sm8850::kCcVpp0Gdsc, "mvs0_vpp0 GDSC: collapse");
+      st.vpp0Gdsc = false;
+    }
+    if (st.codecGdsc || requestedOn(sm8850::kCcMvs0Gdsc)) {
+      gdscDisable(sm8850::kCcMvs0Gdsc, "mvs0 GDSC: collapse");
+      st.codecGdsc = false;
+    }
+  }
+
+  // iris_vpu35_vpu4x_power_off_controller on SM8850.
+  void controllerOffSm8850()
+  {
+    if (controllerReadable()) {
+      do {
+        ops.wr(sm8850::kIris + kX2Rpmh, kX2RpmhMaskAll, "X2RPMH: both masked");
+        ops.wr(sm8850::kIris + kCpuNocLpiCtl, kLpiReq, "CPU NoC LPI: power-down request");
+        if (!ops.poll(sm8850::kIris + kCpuNocLpiStatus, kLpiDone, kLpiDone, kLpiPollUs, kLpiStepUs)) {
+          warn("the CPU NoC low-power ack did not come");
+          ops.wr(sm8850::kIris + kCpuNocLpiCtl, 0, "CPU NoC LPI: request withdrawn after timeout (cycle-safe)");
+          break;
+        }
+        ops.wr(sm8850::kIris + kCpuNocLpiCtl, 0, "CPU NoC LPI: request withdrawn");
+        bool done = false, busy = false;
+        for (unsigned n = 0; n < kLpiRetries; ++n) {
+          ops.wr(sm8850::kIris + kAonVideoCtlNocLpiCtl, kLpiReq, "video-ctl NoC LPI: power-down request");
+          ops.hw.delayUs(kLpiRetryUsCtl);
+          const uint32_t v = ops.rd(sm8850::kIris + kAonVideoCtlNocLpiStatus);
+          done = (v & kLpiDone) != 0;
+          busy = (v & (kLpiDeny | kLpiActive)) != 0;
+          if (done || !busy) break;
+          ops.wr(sm8850::kIris + kAonVideoCtlNocLpiCtl, 0, "video-ctl NoC LPI: request withdrawn");
+          ops.hw.delayUs(kLpiRetryUsCtl);
+        }
+        if (!done && busy) warn("the video-ctl NoC low-power handshake was denied 1000 times");
+        if (!ops.poll(sm8850::kIris + kAonVideoCtlNocLpiStatus, kLpiDone, kLpiDone, kLpiPollUs, kLpiStepUs)) {
+          warn("the video-ctl NoC low-power ack did not come");
+          ops.wr(sm8850::kIris + kAonVideoCtlNocLpiCtl, 0, "video-ctl NoC LPI: request withdrawn after timeout");
+          break;
+        }
+        ops.wr(sm8850::kIris + kAonVideoCtlNocLpiCtl, 0, "video-ctl NoC LPI: request withdrawn");
+        ops.wr(sm8850::kIris + kDebugBridgeLpiCtl, 0, "debug bridge LPI: none");
+        ops.poll(sm8850::kIris + kDebugBridgeLpiStatus, ~0u, 0, kLpiPollUs, kLpiStepUs);
+      } while (false);
+    }
+    if (traceOff && controllerReadable())
+      ops.hw.note("V3 power-off NoC cpu request %08x status %08x video request %08x status %08x",
+                  ops.rd(sm8850::kIris + kCpuNocLpiCtl), ops.rd(sm8850::kIris + kCpuNocLpiStatus),
+                  ops.rd(sm8850::kIris + kAonVideoCtlNocLpiCtl), ops.rd(sm8850::kIris + kAonVideoCtlNocLpiStatus));
+    if (st.ctrlClk) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0cClk, kHaltVoted, true, "video_cc_mvs0c_clk: off");
+      st.ctrlClk = false;
+    }
+    if (st.ctrlFreerun) {
+      branchDisable(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, kHalt, false, "video_cc_mvs0c_freerun_clk: off");
+      st.ctrlFreerun = false;
+    }
+    if (st.rcg) {
+      if (!rcgSetAt(sm8850::kCcMvs0cRcg, kRcgCfgXo, "mvs0c_clk_src CFG: XO (parked)", nullptr)) warn("mvs0c_clk_src park");
+      st.rcg = false;
+    }
+    if (st.pll) {
+      stopPllSm8850(sm8850::kCcPll0, sm8850::kPll0DefaultL, sm8850::kPll0DefaultAlpha, "pll0 standby");
+      st.oppIndex = 0;
+      st.pll = false;
+    }
+    if (st.axi1) {
+      branchDisable(kGcc + sm8850::kGccVideoAxi1, kHaltSkip, true, "gcc_video_axi1_clk: off");
+      st.axi1 = false;
+    }
+    if (st.ctrlGdsc || requestedOn(sm8850::kCcMvs0cGdsc)) {
+      gdscDisable(sm8850::kCcMvs0cGdsc, "mvs0c GDSC: collapse");
+      st.ctrlGdsc = false;
+      // kaanapali_clk_reset_table: bus0, bus1, core_freerun_reset, vcodec0_core_freerun_reset.
+      reset(kGcc + sm8850::kGccVideoAxi0, "gcc_video_axi0 ARES (bus0)");
+      reset(kGcc + sm8850::kGccVideoAxi1, "gcc_video_axi1 ARES (bus1)");
+      reset(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, "video_cc_mvs0c_freerun ARES (core)");
+      reset(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, "video_cc_mvs0_freerun ARES (vcodec0_core)");
+    }
+  }
+
+  // MVS0 (and VPP0/VPP1/APV on SM8850) to hardware control after firmware boots (iris_vpu4x_set_hwmode / iris_vpu_set_hwmode).
   void hardwareMode()
   {
+    if (isSm8850()) {
+      if (apvEnabled() && !st.pasUnloaded) bridgeSyncReset(sm8850::kApvBridgeSyncReset, "APV bridge sync reset (hwmode)");
+      if (!st.pasUnloaded) bridgeSyncReset(kAhbBridgeSyncReset, "AHB bridge sync reset (hwmode)");
+      ops.set(sm8850::kVideoCc + sm8850::kCcMvs0Gdsc, kGdscHwControl, "mvs0 GDSC: hardware mode");
+      ops.hw.delayUs(1);
+      st.hwMode = true;
+      if (st.vpp0Gdsc) {
+        ops.set(sm8850::kVideoCc + sm8850::kCcVpp0Gdsc, kGdscHwControl, "vpp0 GDSC: hardware mode");
+        ops.hw.delayUs(1);
+        st.hwModeVpp0 = true;
+      }
+      if (st.vpp1Gdsc) {
+        ops.set(sm8850::kVideoCc + sm8850::kCcVpp1Gdsc, kGdscHwControl, "vpp1 GDSC: hardware mode");
+        ops.hw.delayUs(1);
+        st.hwModeVpp1 = true;
+      }
+      if (st.apvGdsc) {
+        ops.set(sm8850::kVideoCc + sm8850::kCcMvs0aGdsc, kGdscHwControl, "mvs0a GDSC: hardware mode");
+        ops.hw.delayUs(1);
+        st.hwModeApv = true;
+      }
+      return;
+    }
     ops.set(kVideoCc + kCcMvs0Gdsc, kGdscHwControl, "mvs0 GDSC: hardware mode");
     ops.hw.delayUs(1);
     st.hwMode = true;
@@ -635,8 +1218,7 @@ class Power {
 };
 
 // V1's check of a powered core (the level 1 survey's readout with the gate open): both domains read, the codec powered, words that
-// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL0 locked and the core clock at the 240 MHz OPP. The
-// version word's layout is only inferred for VPU 3.5 (VideoHw.h), so a 0 there is recorded, not refused.
+// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL(s) locked and the core clock at the 240 MHz OPP.
 inline const char *poweredVerdict(const Clocks &c, const Core &r)
 {
   if (!c.controller || !r.controllerRead) return "the controller's gate is closed after the power-on";
@@ -645,6 +1227,11 @@ inline const char *poweredVerdict(const Clocks &c, const Core &r)
   if (r.hwVersion == 0xffffffffu || r.powerStatus == 0xffffffffu || r.intrMask == 0xffffffffu)
     return "the core's words read all ones (a bus error?)";
   if (r.ctrlStatus) return "CTRL_STATUS is not 0 (a firmware runs?)";
+  if (c.soc == SocProfile::Sm8850) {
+    if (!pllLocked(c.pllMode) || !pllLocked(c.pll1Mode) || oppIndex(mvs0Hz(c), SocProfile::Sm8850) != 0)
+      return "PLL0/PLL1 is not locked or the core clock is not 240 MHz";
+    return nullptr;
+  }
   if (!pllLocked(c.pllMode) || oppIndex(mvs0Hz(c)) != 0) return "PLL0 is not locked or the core clock is not 240 MHz";
   return nullptr;
 }

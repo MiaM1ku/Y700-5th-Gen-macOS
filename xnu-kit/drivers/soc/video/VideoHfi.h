@@ -313,25 +313,26 @@ inline void sfrText(const Mem &m, char *line, uint32_t cap)
 // iris_vpu_setup_ucregion_memory_map + iris_vpu35_vpu4x_program_bootup_registers + iris_vpu_boot_firmware. 0, kErrBoot with
 // *status = CTRL_STATUS. Preserve the bounded poll and acceptance rule; report actual reads/time, including the first value.
 template <class O>
-int boot(O &ops, uint32_t iova, uint32_t *status)
+int boot(O &ops, uint32_t iova, uint32_t *status, uint64_t irisBase = kIris)
 {
   const uint64_t start = ops.hw.nowUs();
-  ops.wr(kIris + kUcRegionAddr, iova, "UC_REGION_ADDR: the queue table");
-  ops.wr(kIris + kUcRegionSize, kUcRegionBytes, "UC_REGION_SIZE: 4 MiB");
-  ops.wr(kIris + kQtblAddr, iova, "QTBL_ADDR");
-  ops.wr(kIris + kQtblInfo, 1, "QTBL_INFO: enabled");
-  ops.wr(kIris + kSfrAddr, iova + kSfrOffset + kSfrCoreArch, "SFR_ADDR: the SFR + VIDEO_ARCH_LX");
-  ops.wr(kIris + kWrapperSpare0, 1, "WRAPPER_SPARE_0: 1 (VPU 3.5 boot)");
-  ops.wr(kIris + kCtrlInit, 1, "CTRL_INIT: start the HFI");
-  ops.wr(kIris + kSciaCmdArg3, 1, "SCIACMDARG3: 1");
+  ops.wr(irisBase + kUcRegionAddr, iova, "UC_REGION_ADDR: the queue table");
+  ops.wr(irisBase + kUcRegionSize, kUcRegionBytes, "UC_REGION_SIZE: 4 MiB");
+  ops.wr(irisBase + kQtblAddr, iova, "QTBL_ADDR");
+  ops.wr(irisBase + kQtblInfo, 1, "QTBL_INFO: enabled");
+  ops.wr(irisBase + kSfrAddr, iova + kSfrOffset + kSfrCoreArch, "SFR_ADDR: the SFR + VIDEO_ARCH_LX");
+  ops.wr(irisBase + kWrapperSpare0, 1, "WRAPPER_SPARE_0: 1 (VPU 3.5/4.0 boot)");
+  ops.wr(irisBase + kCtrlInit, 1, "CTRL_INIT: start the HFI");
+  ops.wr(irisBase + kSciaCmdArg3, 1, "SCIACMDARG3: 1");
   ops.hw.note("hfi: boot readback uc %08x size %08x qtbl %08x info %08x sfr %08x spare0 %08x init %08x arg3 %08x",
-              ops.rd(kIris + kUcRegionAddr), ops.rd(kIris + kUcRegionSize), ops.rd(kIris + kQtblAddr), ops.rd(kIris + kQtblInfo),
-              ops.rd(kIris + kSfrAddr), ops.rd(kIris + kWrapperSpare0), ops.rd(kIris + kCtrlInit), ops.rd(kIris + kSciaCmdArg3));
+              ops.rd(irisBase + kUcRegionAddr), ops.rd(irisBase + kUcRegionSize), ops.rd(irisBase + kQtblAddr),
+              ops.rd(irisBase + kQtblInfo), ops.rd(irisBase + kSfrAddr), ops.rd(irisBase + kWrapperSpare0),
+              ops.rd(irisBase + kCtrlInit), ops.rd(irisBase + kSciaCmdArg3));
   uint32_t v = 0;
   unsigned reads = 0;
   uint32_t previous = 0;
   const uint64_t pollStart = ops.hw.nowUs();
-  const bool answered = ops.pollFor(kIris + kCtrlStatus, [&](uint32_t s) {
+  const bool answered = ops.pollFor(irisBase + kCtrlStatus, [&](uint32_t s) {
     ++reads;
     if (reads == 1 || s != previous)
       ops.hw.note("hfi: CTRL_STATUS sample %u value %08x elapsed %llu us", reads, s, (unsigned long long)(ops.hw.nowUs() - pollStart));
@@ -343,9 +344,9 @@ int boot(O &ops, uint32_t iova, uint32_t *status)
               unsigned((v & kCtrlStatusInitDone) != 0), v & kCtrlStatusErrorMask, reads,
               (unsigned long long)(ops.hw.nowUs() - pollStart), (unsigned long long)(ops.hw.nowUs() - start));
   if (!answered || (v & kCtrlStatusErrorMask) || !(v & kCtrlStatusInitDone)) return kErrBoot;
-  ops.wr(kIris + kH2xSoftIntEn, kH2xEnable, "H2XSOFTINTEN: host-to-firmware interrupt on");
-  ops.wr(kIris + kX2Rpmh, 0, "X2RPMH: unmasked");
-  ops.hw.note("hfi: doorbell enable readback h2x %08x x2rpmh %08x", ops.rd(kIris + kH2xSoftIntEn), ops.rd(kIris + kX2Rpmh));
+  ops.wr(irisBase + kH2xSoftIntEn, kH2xEnable, "H2XSOFTINTEN: host-to-firmware interrupt on");
+  ops.wr(irisBase + kX2Rpmh, 0, "X2RPMH: unmasked");
+  ops.hw.note("hfi: doorbell enable readback h2x %08x x2rpmh %08x", ops.rd(irisBase + kH2xSoftIntEn), ops.rd(irisBase + kX2Rpmh));
   return kOk;
 }
 

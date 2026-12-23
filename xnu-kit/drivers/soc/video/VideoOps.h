@@ -23,8 +23,14 @@ struct Block {
   const char *name;
 };
 constexpr Block kBlocks[] = {
-    {kGcc, 0x200000, "gcc"},          {kVideoCc, kVideoCcBytes, "videocc"}, {kIris, kIrisBytes, "iris"},
-    {kSmmu, kSmmuBytes, "smmu"},      {kRscDrv2, kRscDrv2Bytes, "rsc"},
+    {kGcc, 0x200000, "gcc"},
+    {kVideoCc, kVideoCcBytes, "videocc"},
+    {kIris, kIrisBytes, "iris"},
+    {sm8850::kVideoCc, sm8850::kVideoCcBytes, "videocc"},
+    {sm8850::kIris, sm8850::kIrisBytes, "iris"},
+    {kSmmu, kSmmuBytes, "smmu"},
+    {kRscDrv2, kRscDrv2Bytes, "rsc"},
+    {sm8850::kRscDrv2, sm8850::kRscDrv2Bytes, "rsc"},
 };
 inline const char *blockOf(uint64_t pa, uint32_t *offset)
 {

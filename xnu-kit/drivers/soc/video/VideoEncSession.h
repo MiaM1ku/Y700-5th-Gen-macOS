@@ -272,8 +272,9 @@ public:
 
   int start(uint32_t sid, const EncParams &p)
   {
+    const bool isVpu4 = ownerSocProfile(o) == SocProfile::Sm8850;
     if (!sid || !geom.configure(p.width, p.height, p.stage1,
-                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth))
+                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth, isVpu4))
       return fail(kErrHfi);
     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
     sessionId = sid;
@@ -320,7 +321,7 @@ public:
       // solely via Port 2 HFI_COLOR_FMT_P010 (3) + Port 1 HFI_H265_PROFILE_MAIN_10 (2).
     }
     if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
-    if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
+    if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, geom.pipes)) return rc;
     if (int rc = prop1(enc_hfi::kPropSeqHeaderMode, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum,
                        enc_hfi::kSeqHeaderPrefixWithSyncFrame)) return rc;
     if (int rc = prop1(enc_hfi::kPropRateControl, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.rateControl)) return rc;
@@ -550,7 +551,7 @@ public:
   int pump()
   {
     if (stats.error) return stats.error;
-    o.watchdogSeen |= o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+    o.watchdogSeen |= o.ops.rd(irisBaseOf(ownerSocProfile(o)) + kWrapperIntrStatus) & (1u << 3);
     if (o.watchdogSeen) return fail(kErrWatchdog);
     if (const int fault = o.checkFault()) return fail(fault);
     for (unsigned n = 0; n < 64; ++n) {

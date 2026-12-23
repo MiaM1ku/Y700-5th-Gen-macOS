@@ -1505,7 +1505,8 @@ static void testV2ScmFailures()
 static void released(Model &m, const vsmmu::Plan &p)
 {
   auto want = m.groupsFound;
-  for (unsigned g : p.group) {
+  for (unsigned k = 0; k < p.streamCount; ++k) {
+    const unsigned g = p.group[k];
     CHECK(!(m.R(kSmmu + vsmmu::smrOffset(g)) & 0x80000000u));
     const uint32_t found = want[vsmmu::s2crOffset(g)];
     if (m.R(kSmmu + vsmmu::s2crOffset(g)) != found)
@@ -2430,6 +2431,782 @@ static void testOppScaling()
   CHECK(m.violations.empty());
 }
 
+// ============================================================================================================ SM8850 (VPU 4.0)
+struct Sm8850Model {
+  uint64_t now = 0;
+  bool echo = std::getenv("VIDEO_HOST_ECHO") != nullptr;
+  std::vector<std::string> lines, events, violations;
+  std::vector<int> stages;
+  unsigned writes = 0, reads = 0, cleans = 0, smmuWrites = 0;
+  uint32_t efuse = 0;
+  uint32_t apvBridgeResets = 0, ahbBridgeResets = 0;
+  uint32_t apvNocResets = 0, mainNocResets = 0;
+  struct CpCall { uint32_t a, b, c, d; };
+  std::vector<CpCall> cpCalls;
+
+  void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+  {
+    char b[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    lines.push_back(b);
+    if (echo) std::printf("  | [8850] %s\n", b);
+  }
+  void violation(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+  {
+    char b[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (violations.size() < 50) violations.push_back(b);
+    if (echo) std::printf("  ! [8850] %s\n", b);
+  }
+  void stage(int n, const char *what)
+  {
+    stages.push_back(n);
+    if (echo) std::printf("  | [8850] stage %d: %s\n", n, what);
+  }
+  void event(const std::string &e) { events.push_back(e); }
+  unsigned count(const std::string &e) const
+  {
+    unsigned n = 0;
+    for (const auto &x : events) n += x == e;
+    return n;
+  }
+  int first(const std::string &e) const
+  {
+    for (size_t i = 0; i < events.size(); ++i)
+      if (events[i] == e) return int(i);
+    return -1;
+  }
+  bool logged(const char *text) const
+  {
+    for (const auto &l : lines)
+      if (l.find(text) != std::string::npos) return true;
+    return false;
+  }
+  void delayUs(uint32_t us) { now += us; }
+  void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000; }
+  uint64_t nowUs() { return now; }
+  void barrier() {}
+  void cleanToPoc(const void *, uint64_t) { ++cleans; }
+
+  std::map<uint64_t, uint32_t> r;
+  uint32_t &R(uint64_t pa) { return r[pa]; }
+  static bool in(uint64_t pa, uint64_t base, uint64_t bytes) { return pa >= base && pa < base + bytes; }
+
+  struct PllState {
+    bool pcalDone = false, ackLatched = false;
+    uint32_t activeL = 0, activeAlpha = 0;
+  } plls[4];
+  struct RcgState {
+    bool pending = false;
+    uint32_t active = 0;
+  } rcgs[4];
+
+  static int pllIndex(uint32_t o)
+  {
+    if (o < 0x4000) return int(o / 0x1000);
+    return -1;
+  }
+  static int rcgIndex(uint32_t o)
+  {
+    if (o == sm8850::kCcMvs0aRcg || o == sm8850::kCcMvs0aRcg + 4) return 3;
+    if (o == sm8850::kCcMvs0bRcg || o == sm8850::kCcMvs0bRcg + 4) return 2;
+    if (o == sm8850::kCcMvs0Rcg || o == sm8850::kCcMvs0Rcg + 4) return 1;
+    if (o == sm8850::kCcMvs0cRcg || o == sm8850::kCcMvs0cRcg + 4) return 0;
+    return -1;
+  }
+  static uint32_t rcgBase(int idx)
+  {
+    constexpr uint32_t b[4] = {sm8850::kCcMvs0cRcg, sm8850::kCcMvs0Rcg, sm8850::kCcMvs0bRcg, sm8850::kCcMvs0aRcg};
+    return b[idx];
+  }
+  static uint32_t needMxcHlvl(int idx, uint32_t l)
+  {
+    uint32_t vlvl = kVlvlLowSvs;
+    for (unsigned i = 0; i < sm8850::kVideoOppCount; ++i) {
+      const uint32_t cand = idx == 0 ? sm8850::kVideoOpps[i].pll0L : sm8850::kVideoOpps[i].pll123L;
+      if (cand == l) { vlvl = sm8850::kVideoOpps[i].mxcVlvl; break; }
+    }
+    for (unsigned h = 0; h < sizeof(kMxcLevels) / sizeof(kMxcLevels[0]); ++h)
+      if (kMxcLevels[h] >= vlvl) return h;
+    return 0;
+  }
+  static uint32_t needMmcxHlvl(int idx, uint32_t l)
+  {
+    uint32_t vlvl = kVlvlLowSvs;
+    for (unsigned i = 0; i < sm8850::kVideoOppCount; ++i) {
+      const uint32_t cand = idx == 0 ? sm8850::kVideoOpps[i].pll0L : sm8850::kVideoOpps[i].pll123L;
+      if (cand == l) { vlvl = sm8850::kVideoOpps[i].mmcxVlvl; break; }
+    }
+    for (unsigned h = 0; h < sizeof(kMmcxLevels) / sizeof(kMmcxLevels[0]); ++h)
+      if (kMmcxLevels[h] >= vlvl) return h;
+    return 0;
+  }
+
+  Sm8850Model()
+  {
+    R(kGcc + sm8850::kGccVideoAhb) = kCbcrHwcg;
+    R(kGcc + sm8850::kGccVideoXo) = 0;
+    R(kGcc + sm8850::kGccVideoAxi0) = kCbcrHwcg;
+    R(kGcc + sm8850::kGccVideoAxi1) = kCbcrHwcg;
+    for (uint32_t g : {sm8850::kCcMvs0cGdsc, sm8850::kCcMvs0Gdsc, sm8850::kCcVpp0Gdsc, sm8850::kCcVpp1Gdsc, sm8850::kCcMvs0aGdsc})
+      R(sm8850::kVideoCc + g) = kGdscCollapse | 0x00222000;
+    for (uint32_t b : {sm8850::kCcMvs0cClk, sm8850::kCcMvs0Clk, sm8850::kCcMvs0bClk, sm8850::kCcVpp0Clk, sm8850::kCcVpp1Clk,
+                       sm8850::kCcMvs0aClk})
+      R(sm8850::kVideoCc + b) = kCbcrHwcg;
+    R(sm8850::kVideoCc + sm8850::kCcMvs0FreerunMem) = kMemEnable;
+    cmddb = sm8750CmdDb();
+    smmuInit();
+    carve.assign(sm8850::kCarveoutBytes, 0xaa);
+    image = makeImage();
+  }
+
+  // Rails & SM8850 DRV-2 (0x18920000)
+  uint32_t mxc = 0, mmcx = kMmcxNomL1, mm1 = kBcmMm1Off;
+  bool drv2Held = false;
+  uint32_t irqStatus = 0;
+  std::vector<uint8_t> cmddb;
+  volatile uint32_t mmWords_[SM8750_MM_WORDS] = {};
+  volatile uint32_t mmLock_ = 0;
+  volatile uint32_t *mmWords() { return mmWords_; }
+  volatile uint32_t *mmLock() { return &mmLock_; }
+  const uint8_t *cmdDb(uint32_t *bytes) { *bytes = uint32_t(cmddb.size()); return cmddb.data(); }
+  bool drv2Take(uint32_t *waits) { if (drv2Held) violation("DRV-2 double lock"); drv2Held = true; *waits = 0; return true; }
+  void drv2Give() { if (!drv2Held) violation("DRV-2 double unlock"); drv2Held = false; }
+  void vote(uint32_t addr, uint32_t data)
+  {
+    if (addr == kAddrMxc) {
+      for (int i = 0; i < 4; ++i)
+        if (pllOut(i) && data < needMxcHlvl(i, plls[i].activeL))
+          violation("MXC lowered below active PLL%d OPP (hlvl %u)", i, data);
+      mxc = data;
+      event("vote mxc " + std::to_string(data));
+    } else if (addr == kAddrMmcx) {
+      for (int i = 0; i < 4; ++i)
+        if (pllOut(i) && data < needMmcxHlvl(i, plls[i].activeL))
+          violation("MMCX lowered below active PLL%d OPP (hlvl %u)", i, data);
+      mmcx = data;
+      event("vote mmcx " + std::to_string(data));
+      if (data < kMmcxNomL1) violation("MMCX dropped below display floor NOM_L1");
+    } else if (addr == kAddrMm1) {
+      mm1 = data;
+      event(data == kBcmMm1On ? "mm1 on" : "mm1 off");
+    } else {
+      violation("unexpected RPMh addr %#x", addr);
+    }
+  }
+  uint32_t rscRd(uint32_t o)
+  {
+    if (o == 0) return 0x00030000;
+    if (o == 0xc) return 16u << 27 | 6u << 12;
+    if (o == rpmh::kIrqStatus) return irqStatus;
+    for (unsigned t = 0; t < 3; ++t)
+      if (o == kRscTcsBlock + t * kRscTcsStride + 0x28) return 1;
+    return R(sm8850::kRscDrv2 + o);
+  }
+  void rscWr(uint32_t o, uint32_t v)
+  {
+    if (o == rpmh::kIrqClear) { irqStatus &= ~v; return; }
+    R(sm8850::kRscDrv2 + o) = v;
+    for (unsigned t = 0; t < 3; ++t) {
+      const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
+      if (o != b + 0x24 || v != (rpmh::kAmcEnable | rpmh::kAmcTrigger)) continue;
+      const uint32_t enable = R(sm8850::kRscDrv2 + b + 0x2c);
+      for (unsigned i = 0; i < 16; ++i) {
+        if (!(enable & (1u << i))) continue;
+        vote(R(sm8850::kRscDrv2 + b + 0x38 + 24 * i), R(sm8850::kRscDrv2 + b + 0x3c + 24 * i));
+        R(sm8850::kRscDrv2 + b + 0x40 + 24 * i) = rpmh::kCmdComplete;
+      }
+      irqStatus |= 1u << t;
+    }
+  }
+
+  // GCC SM8850
+  bool gccEn(uint32_t o) { return R(kGcc + o) & kCbcrEnable; }
+  uint32_t gccRd(uint32_t o)
+  {
+    uint32_t v = R(kGcc + o);
+    if (o == sm8850::kGccVideoAhb || o == sm8850::kGccVideoXo || o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) {
+      const bool on = (v & kCbcrEnable) != 0;
+      v = on && !(v & kCbcrHwcg) ? v & ~kCbcrOff : v | kCbcrOff;
+    }
+    return v;
+  }
+  void gccWr(uint32_t o, uint32_t v)
+  {
+    const uint32_t old = R(kGcc + o);
+    if ((o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) && (v & kCbcrAres) && !(old & kCbcrAres)) {
+      event(o == sm8850::kGccVideoAxi0 ? "reset axi0" : "reset axi1");
+      if (mvs0cOn()) violation("SM8850 GCC ARES while MVS0C GDSC on");
+    }
+    R(kGcc + o) = v;
+  }
+
+  // VIDEO_CC SM8850 (0x020f0000)
+  bool vccOk()
+  {
+    const uint32_t v = gccRd(sm8850::kGccVideoAhb);
+    return (!(v & kCbcrOff) || ((v & (kCbcrEnable | kCbcrHwcg)) == (kCbcrEnable | kCbcrHwcg))) &&
+           mxc >= kMxcLowSvs && mmcx >= kMmcxLowSvs;
+  }
+  bool pllLocked(int i)
+  {
+    const uint64_t p = sm8850::kVideoCc + uint64_t(i) * 0x1000;
+    const uint32_t l = plls[i].activeL ? plls[i].activeL : (R(p + kPllL) & kPllLValMask);
+    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && l > 0;
+  }
+  bool pllOut(int i)
+  {
+    const uint64_t p = sm8850::kVideoCc + uint64_t(i) * 0x1000;
+    return pllLocked(i) && (R(p) & kPllOutctrl) && (R(p + kPllUserCtl) & 7) == 7;
+  }
+  bool rcgRunning(int i) { return ((rcgs[i].active >> 8) & 7) == 1 ? pllOut(i) : true; }
+  bool gdscUp(uint32_t g)
+  {
+    const uint32_t v = R(sm8850::kVideoCc + g);
+    const bool sw = !(v & kGdscCollapse) || (v & kGdscHwControl);
+    return g == sm8850::kCcMvs0cGdsc ? !(v & kGdscCollapse) : (mvs0cOn() && sw);
+  }
+  bool mvs0cOn() { return gdscUp(sm8850::kCcMvs0cGdsc); }
+  bool mvs0On() { return gdscUp(sm8850::kCcMvs0Gdsc); }
+  bool vpp0On() { return gdscUp(sm8850::kCcVpp0Gdsc); }
+  bool vpp1On() { return gdscUp(sm8850::kCcVpp1Gdsc); }
+  bool apvOn() { return gdscUp(sm8850::kCcMvs0aGdsc); }
+  bool branchOn(uint32_t o)
+  {
+    const uint32_t v = R(sm8850::kVideoCc + o);
+    if (!(v & kCbcrEnable)) return false;
+    switch (o) {
+    case sm8850::kCcMvs0cClk:
+    case sm8850::kCcMvs0cFreerun: return mvs0cOn() && rcgRunning(0);
+    case sm8850::kCcMvs0Freerun: return mvs0On() && rcgRunning(1) && !(R(sm8850::kVideoCc + sm8850::kCcMvs0FreerunMem) & kMemEnable);
+    case sm8850::kCcMvs0Clk: return mvs0On() && rcgRunning(1);
+    case sm8850::kCcVpp0Clk: return vpp0On() && rcgRunning(1);
+    case sm8850::kCcVpp1Clk: return vpp1On() && rcgRunning(1);
+    case sm8850::kCcMvs0bClk: return mvs0On() && rcgRunning(2);
+    case sm8850::kCcMvs0aClk: return apvOn() && rcgRunning(3);
+    default: return true;
+    }
+  }
+  uint32_t ccRd(uint32_t o)
+  {
+    uint32_t v = R(sm8850::kVideoCc + o);
+    if (o < 0x4000 && (o & 0xfff) == 0) {
+      const int i = pllIndex(o);
+      return (v & ~(kPllLockDet | kPllPcalNotDone | kPllAckLatch)) | (pllLocked(i) ? kPllLockDet : 0) |
+             (plls[i].pcalDone ? 0 : kPllPcalNotDone) | (plls[i].ackLatched ? kPllAckLatch : 0);
+    }
+    const int ri = rcgIndex(o);
+    if (ri >= 0 && o == rcgBase(ri)) {
+      v &= ~(kRcgUpdate | kRcgRootOff);
+      if (rcgs[ri].pending) {
+        v |= kRcgUpdate;
+        const uint32_t cfg = R(sm8850::kVideoCc + o + 4);
+        const bool srcOk = ((cfg >> 8) & 7) == 1 ? pllOut(ri) : true;
+        if (srcOk && (R(sm8850::kVideoCc + o) & kRcgRootEn)) {
+          rcgs[ri].pending = false;
+          rcgs[ri].active = cfg;
+        }
+      }
+      if (!(R(sm8850::kVideoCc + o) & kRcgRootEn)) v |= kRcgRootOff;
+      return v;
+    }
+    for (uint32_t g : {sm8850::kCcMvs0cGdsc, sm8850::kCcMvs0Gdsc, sm8850::kCcVpp0Gdsc, sm8850::kCcVpp1Gdsc, sm8850::kCcMvs0aGdsc}) {
+      if (o == g) return (v & ~kGdscPwrOn) | (gdscUp(g) ? kGdscPwrOn : 0);
+      if (o == g + kGdscCfg) return gdscUp(g) ? kGdscPowerUpComplete : kGdscPowerDownComplete;
+    }
+    if (o == sm8850::kCcMvs0FreerunMem) return (v & ~kMemAck) | ((v & kMemEnable) ? 0 : kMemAck);
+    for (uint32_t b : {sm8850::kCcMvs0cClk, sm8850::kCcMvs0cFreerun, sm8850::kCcMvs0Clk, sm8850::kCcMvs0Freerun,
+                       sm8850::kCcMvs0bClk, sm8850::kCcVpp0Clk, sm8850::kCcVpp1Clk, sm8850::kCcMvs0aClk,
+                       sm8850::kCcAhbClk, sm8850::kCcSleepClk, sm8850::kCcTsXoClk, sm8850::kCcXoClk})
+      if (o == b) return branchOn(o) ? (v & ~kCbcrOff) : (v | kCbcrOff);
+    return v;
+  }
+  void ccWr(uint32_t o, uint32_t v)
+  {
+    const bool wasC = mvs0cOn();
+    if ((o == sm8850::kCcMvs0cFreerun || o == sm8850::kCcMvs0Freerun) && (v & kCbcrAres) && !(R(sm8850::kVideoCc + o) & kCbcrAres)) {
+      event(o == sm8850::kCcMvs0cFreerun ? "reset core" : "reset vcodec0");
+      if (mvs0cOn()) violation("SM8850 VIDEO_CC ARES with MVS0C on");
+    }
+    const int ri = rcgIndex(o);
+    if (ri >= 0 && o == rcgBase(ri) && (v & kRcgUpdate)) rcgs[ri].pending = true;
+    const uint32_t prev = R(sm8850::kVideoCc + o);
+    R(sm8850::kVideoCc + o) = (ri >= 0 && o == rcgBase(ri)) ? (v & ~kRcgUpdate) : v;
+    const int pi = pllIndex(o);
+    if (pi >= 0) {
+      const uint32_t sub = o & 0xfff;
+      const uint64_t p = sm8850::kVideoCc + uint64_t(pi) * 0x1000;
+      if (sub == kPllL && R(p + kPllOpmode) != kPllRun) plls[pi].activeL = v & kPllLValMask;
+      if (sub == kPllAlpha && R(p + kPllOpmode) != kPllRun) plls[pi].activeAlpha = v & 0xffffu;
+      if (sub == 0) {
+        if ((v & kPllLatchInput) && !(prev & kPllLatchInput)) {
+          const uint32_t newL = R(p + kPllL) & kPllLValMask;
+          if (mxc < needMxcHlvl(pi, newL)) violation("PLL%d latched L=%#x above MXC hlvl %u", pi, newL, mxc);
+          if (mmcx < needMmcxHlvl(pi, newL)) violation("PLL%d latched L=%#x above MMCX hlvl %u", pi, newL, mmcx);
+          plls[pi].activeL = newL;
+          plls[pi].activeAlpha = R(p + kPllAlpha) & 0xffffu;
+          plls[pi].ackLatched = true;
+          event("pll" + std::to_string(pi) + " latch " + std::to_string(newL));
+        } else if (!(v & kPllLatchInput)) {
+          plls[pi].ackLatched = false;
+        }
+      }
+      if (sub == kPllOpmode && v == kPllRun) {
+        if (pllLocked(pi)) plls[pi].pcalDone = true;
+        event("pll" + std::to_string(pi) + " run");
+      }
+    }
+    if (wasC && !mvs0cOn()) coreReset();
+  }
+
+  // Iris VPU 4.0 core (0x02000000)
+  bool ctrlOn() { return mvs0cOn() && gccEn(sm8850::kGccVideoAxi1) && branchOn(sm8850::kCcMvs0cClk) && branchOn(sm8850::kCcMvs0cFreerun); }
+  bool codecOn() { return ctrlOn() && mvs0On() && gccEn(sm8850::kGccVideoAxi0) && branchOn(sm8850::kCcMvs0Clk) && branchOn(sm8850::kCcMvs0Freerun); }
+  void coreReset()
+  {
+    for (auto it = r.lower_bound(sm8850::kIris); it != r.end() && it->first < sm8850::kIris + sm8850::kIrisBytes;) it = r.erase(it);
+    fw.hfiUp = false;
+    fw.pcReady = false;
+  }
+  uint32_t irisRd(uint32_t o)
+  {
+    if (o == kVcodecIdleStatus) return sm8850::kVpu4IdleBits;
+    switch (o) {
+    case kWrapperHwVersion: return 0x40000000u;
+    case sm8850::kWrapperEfuseMonitor: return efuse;
+    case kCorePowerStatus: return codecOn() ? kCorePowered : 0;
+    case kAonNocLpiStatus: return (R(sm8850::kIris + kAonNocLpiCtl) & 1) ? kLpiDone : 0;
+    case kAonNocResetAck: return R(sm8850::kIris + kAonNocResetReq);
+    case kCpuNocLpiStatus: return (R(sm8850::kIris + kCpuNocLpiCtl) & 1) ? kLpiDone : 0;
+    case kAonVideoCtlNocLpiStatus: return (R(sm8850::kIris + kAonVideoCtlNocLpiCtl) & 1) ? kLpiDone : 0;
+    case kDebugBridgeLpiStatus: return 0;
+    case kCtrlStatus: return fw.hfiUp ? (kCtrlStatusInitDone | kCtrlStatusIdle | (fw.pcReady ? kCtrlStatusPcReady : 0)) : 0;
+    case kTzCpuStatus: return fw.wfi ? 1 : 0;
+    }
+    return R(sm8850::kIris + o);
+  }
+  void irisWr(uint32_t o, uint32_t v)
+  {
+    if (o == kAonNocResetReq && v != 0) {
+      if (R(sm8850::kIris + kAonNocLpiCtl) != 0)
+        violation("TB-323FU patch 0088 violated: MVP NoC LPI request still set before RESET_REQ %#x", v);
+      if (v == sm8850::kApvNocResetMask) ++apvNocResets;
+      if (v == sm8850::kMvpNocResetMask) ++mainNocResets;
+    }
+    if (o == sm8850::kApvBridgeSyncReset && v == 0 && R(sm8850::kIris + o) == kBridgeHwResetDisable) ++apvBridgeResets;
+    if (o == kAhbBridgeSyncReset && v == 0 && R(sm8850::kIris + o) == kBridgeHwResetDisable) ++ahbBridgeResets;
+    R(sm8850::kIris + o) = v;
+    if (o == kCtrlInit && (v & 1)) fwBoot();
+    if (o == kCpuIcSoftInt) fwService();
+  }
+
+  // SMMU (shared 0x15000000 with 4 SM8850 video SIDs)
+  void smmuInit()
+  {
+    R(kSmmu + vsmmu::kIdr0) = 1u << 30 | 1u << 14 | 100;
+    R(kSmmu + vsmmu::kIdr1) = 0x60000053;
+    R(kSmmu + vsmmu::kIdr2) = 1u << 12 | 2u << 4;
+    for (unsigned g = 0; g < 100; ++g) R(kSmmu + vsmmu::s2crOffset(g)) = 0x0300006e;
+    R(kSmmu + vsmmu::smrOffset(0)) = 0x80000800;
+    R(kSmmu + vsmmu::s2crOffset(0)) = 2;
+    R(kSmmu + (128 + 2) * 4096) = 1;
+    R(kSmmu + vsmmu::cbarOffset(2)) = vsmmu::kCbarStage1;
+    R(kSmmu + (128 + 80) * 4096 + vsmmu::kFsr) = 0x400;
+  }
+  uint32_t smmuRd(uint32_t o)
+  {
+    if ((o & 0xfff) == vsmmu::kTlbStatus && o >= 128 * 4096) return 0;
+    if (o == vsmmu::kTlbGstatus) return 0;
+    return R(kSmmu + o);
+  }
+  void smmuWr(uint32_t o, uint32_t v)
+  {
+    ++smmuWrites;
+    if (!ctrlOn() || !codecOn() || mm1 != kBcmMm1On) violation("SM8850 SMMU write without video power/NoC");
+    if (o >= 128 * 4096 && (o & 0xfff) == vsmmu::kSctlr) v &= ~(1u << 12);
+    if (o >= 128 * 4096 && (o & 0xfff) == vsmmu::kTcr2) v |= 0x60;
+    if (o >= 0x800 && o < 0x800 + 4 * 100 && (v & 0x80000000u)) event("smr valid " + std::to_string(v & 0x7fff));
+    if ((o & 0xfff) == vsmmu::kFsr && o >= 128 * 4096) { R(kSmmu + o) &= ~v; return; }
+    R(kSmmu + o) = v;
+  }
+  bool translate(uint16_t sid, uint32_t iova, uint64_t *pa)
+  {
+    for (unsigned g = 0; g < 100; ++g) {
+      const uint32_t smr = R(kSmmu + vsmmu::smrOffset(g));
+      if (!(smr & 0x80000000u) || !vsmmu::covers(smr, sid)) continue;
+      const uint32_t s2cr = R(kSmmu + vsmmu::s2crOffset(g)), b = s2cr & 0xff;
+      const uint32_t cb = (128 + b) * 4096;
+      if (!(R(kSmmu + cb) & 1)) { *pa = iova; return true; }
+      const uint64_t ttbr = (uint64_t(R(kSmmu + cb + vsmmu::kTtbr0Hi) & 0xffff) << 32) | R(kSmmu + cb + vsmmu::kTtbr0Lo);
+      uint64_t d = phys64(ttbr + 8 * (iova >> 30));
+      if ((d & 3) != 3) return false;
+      d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 21) & 511));
+      if ((d & 3) != 3) return false;
+      d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 12) & 511));
+      if ((d & 3) != 3) return false;
+      *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
+      return true;
+    }
+    return false;
+  }
+
+  // DMA & HFI firmware model
+  std::map<uint64_t, uint8_t *> phys;
+  std::vector<uint8_t> uc, scratchPage, sessionArena;
+  std::vector<uint64_t> tableMem, sessionPa;
+  unsigned dmaAllocs = 0, dmaFrees = 0;
+  uint8_t *physPtr(uint64_t pa) { auto it = phys.find(pa & ~0xfffull); return it == phys.end() ? nullptr : it->second + (pa & 0xfff); }
+  uint64_t phys64(uint64_t pa) { uint8_t *p = physPtr(pa); uint64_t v = 0; if (p) std::memcpy(&v, p, 8); return v; }
+  void hashActive(const volatile uint8_t *, char text[65]) { std::memset(text, '0', 64); text[64] = 0; }
+  bool dmaAlloc(Dma &d)
+  {
+    ++dmaAllocs;
+    uc.assign(kUcBytes, 0);
+    scratchPage.assign(4096, 0);
+    const unsigned tablePages = d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
+    tableMem.assign(tablePages * 512, 0);
+    for (unsigned i = 0; i < vsmmu::kUcPages; ++i) {
+      d.pages[i] = 0x8d0000000ull + uint64_t(i) * 0x1000;
+      phys[d.pages[i]] = uc.data() + 4096 * i;
+    }
+    d.scratch = 0x8e0000000ull;
+    phys[d.scratch] = scratchPage.data();
+    d.tablesPa = 0x8e1000000ull;
+    for (unsigned i = 0; i < tablePages; ++i) phys[d.tablesPa + 4096 * i] = reinterpret_cast<uint8_t *>(tableMem.data()) + 4096 * i;
+    d.tables = tableMem.data();
+    if (d.session && !dmaAllocArena(d, d.arenaBytes)) return false;
+    d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
+    return true;
+  }
+  bool dmaAllocArena(Dma &d, uint32_t arenaBytes)
+  {
+    const unsigned arenaPages = arenaBytes / 4096;
+    sessionPa.assign(arenaPages, 0);
+    d.arenaPages = sessionPa.data();
+    sessionArena.assign(arenaBytes, 0);
+    d.arena = sessionArena.data();
+    d.arenaBytes = arenaBytes;
+    for (unsigned i = 0; i < arenaPages; ++i) {
+      d.arenaPages[i] = 0x900000000ull + uint64_t(i) * 4096;
+      phys[d.arenaPages[i]] = sessionArena.data() + 4096 * i;
+    }
+    return true;
+  }
+  void dmaFreeArena(Dma &d) { sessionPa.clear(); sessionArena.clear(); d.arena = nullptr; d.arenaPages = nullptr; d.arenaBytes = 0; }
+  void dmaFree(Dma &d) { ++dmaFrees; phys.clear(); d.uc = nullptr; d.arena = nullptr; d.tables = nullptr; }
+  bool dmaRd(uint16_t sid, uint32_t iova, uint32_t *v)
+  {
+    uint64_t pa = 0;
+    if (!translate(sid, iova, &pa)) return false;
+    uint8_t *p = physPtr(pa);
+    if (!p) return false;
+    std::memcpy(v, p, 4);
+    return true;
+  }
+  bool dmaWr(uint16_t sid, uint32_t iova, uint32_t v)
+  {
+    uint64_t pa = 0;
+    if (!translate(sid, iova, &pa)) return false;
+    uint8_t *p = physPtr(pa);
+    if (!p) return false;
+    std::memcpy(p, &v, 4);
+    return true;
+  }
+
+  struct Fw {
+    bool authed = false, suspended = false, hfiUp = false, pcReady = false, wfi = false;
+    unsigned boots = 0, inits = 0, versions = 0, pcPreps = 0;
+    uint32_t replyId = 0;
+  } fw;
+  uint32_t qtbl() { return R(sm8850::kIris + kQtblAddr); }
+  void fwBoot()
+  {
+    ++fw.boots;
+    if (!fw.authed || fw.suspended) return;
+    // Exercise all 4 SM8850 non-secure SMMU SIDs reading the queue table!
+    uint32_t v = 0;
+    for (uint16_t sid : sm8850::kStreams)
+      if (!dmaRd(sid, qtbl() + hfi::kTblSize, &v) || v != 456) { violation("SID %#x failed SMMU walk", sid); return; }
+    fw.hfiUp = fw.wfi = true;
+    fw.pcReady = false;
+  }
+  bool qRead(unsigned q, std::vector<uint32_t> &out)
+  {
+    const uint32_t h = qtbl() + hfi::qhdr(q), base = qtbl() + hfi::qbase(q);
+    uint32_t w = 0, rd = 0, size = 0;
+    if (!dmaRd(0x1940, h + hfi::kQWrite, &w) || !dmaRd(0x1943, h + hfi::kQRead, &rd) || w == rd) return false;
+    if (!dmaRd(0x1944, base + 4 * rd, &size) || !size || size > 4096) return false;
+    out.assign(size / 4, 0);
+    for (uint32_t i = 0; i < size / 4; ++i) dmaRd(0x1a20, base + 4 * ((rd + i) % (kHfiQueueBytes / 4)), &out[i]);
+    dmaWr(0x1940, h + hfi::kQRead, (rd + size / 4) % (kHfiQueueBytes / 4));
+    return true;
+  }
+  void qWrite(unsigned q, const std::vector<uint32_t> &msg)
+  {
+    const uint32_t h = qtbl() + hfi::qhdr(q), base = qtbl() + hfi::qbase(q);
+    uint32_t w = 0;
+    if (!dmaRd(0x1940, h + hfi::kQWrite, &w)) return;
+    for (size_t i = 0; i < msg.size(); ++i) dmaWr(0x1a20, base + 4 * ((w + i) % (kHfiQueueBytes / 4)), msg[i]);
+    dmaWr(0x1944, h + hfi::kQWrite, uint32_t((w + msg.size()) % (kHfiQueueBytes / 4)));
+  }
+  void reply(uint32_t type, uint32_t flags, const std::vector<uint32_t> &payload)
+  {
+    std::vector<uint32_t> m = {uint32_t(64 + 4 * payload.size()), 0, fw.replyId++, 0, 0, 0, 0, 1,
+                               uint32_t(32 + 4 * payload.size()), type, flags, 0, 0, 0, 0, 0};
+    m.insert(m.end(), payload.begin(), payload.end());
+    qWrite(hfi::kMsgq, m);
+  }
+  void fwService()
+  {
+    if (!fw.hfiUp) return;
+    std::vector<uint32_t> msg;
+    while (qRead(hfi::kCmdq, msg)) {
+      uint32_t at = 8;
+      for (uint32_t i = 0; i < msg[7] && at < msg.size(); ++i) {
+        const uint32_t *p = msg.data() + at, size = p[0], type = p[1];
+        if (type == kHfiCmdInit) { ++fw.inits; reply(kHfiCmdInit, kHfiFwSuccess, {}); }
+        else if (type == kHfiPropImageVersion) {
+          ++fw.versions;
+          char text[kHfiVersionChars] = "video-firmware.vpu40.kaanapali";
+          std::vector<uint32_t> payload(kHfiVersionChars / 4);
+          std::memcpy(payload.data(), text, kHfiVersionChars);
+          reply(kHfiPropImageVersion, kHfiFwSuccess, payload);
+        } else if (type == kHfiCmdPowerCollapse) { ++fw.pcPreps; fw.pcReady = true; }
+        at += size / 4;
+      }
+    }
+  }
+
+  // Firmware & SCM
+  std::vector<uint8_t> image, carve, meta;
+  int depth = 0;
+  int fwRead(const uint8_t **bytes, uint64_t *size) { *bytes = image.data(); *size = image.size(); return 0; }
+  void fwRelease() {}
+  void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { ::sha256(p, n, out); }
+  uint8_t *fwMetadata(uint64_t bytes, uint64_t *pa) { meta.assign(bytes, 0); *pa = 0x8f0000000ull; return meta.data(); }
+  void fwMetadataFree() {}
+  volatile uint8_t *carveoutMap(uint64_t pa, uint64_t bytes)
+  {
+    if (pa != sm8850::kCarveout || bytes > sm8850::kCarveoutBytes) violation("SM8850 carveout %#llx outside 0x9a600000", (unsigned long long)pa);
+    return carve.data();
+  }
+  void carveoutUnmap() {}
+  void scmHold(bool take) { depth += take ? 1 : -1; if (depth < 0) violation("SCM lock underflow"); }
+  int scmPasInit(uint64_t) { if (!codecOn()) violation("PAS init unpowered"); event("scm init"); return 0; }
+  int scmPasMemSetup(uint64_t pa, uint64_t bytes)
+  {
+    if (pa != sm8850::kCarveout || !bytes) violation("SM8850 PAS mem_setup wrong pa %#llx", (unsigned long long)pa);
+    event("scm memsetup");
+    return 0;
+  }
+  int scmPasAuth() { fw.authed = true; event("scm auth"); return 0; }
+  int scmMpVideoVar(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+  {
+    if (!fw.authed) violation("MP_VIDEO_VAR before auth");
+    cpCalls.push_back({a, b, c, d});
+    event("scm mpvideovar");
+    return 0;
+  }
+  int scmPasShutdown() { if (!codecOn()) violation("PAS shutdown unpowered"); fw.authed = fw.hfiUp = false; event("scm shutdown"); return 0; }
+  int scmRemoteState(uint32_t s) { fw.suspended = (s == 0); event(s ? "scm remote1" : "scm remote0"); return 0; }
+
+  uint32_t rd(uint64_t pa)
+  {
+    ++reads;
+    if (in(pa, kGcc, 0x200000)) return gccRd(uint32_t(pa - kGcc));
+    if (in(pa, sm8850::kVideoCc, sm8850::kVideoCcBytes)) {
+      if (!vccOk()) violation("SM8850 VIDEO_CC +%#x read unpowered", uint32_t(pa - sm8850::kVideoCc));
+      return ccRd(uint32_t(pa - sm8850::kVideoCc));
+    }
+    if (in(pa, sm8850::kIris, sm8850::kIrisBytes)) {
+      const uint32_t o = uint32_t(pa - sm8850::kIris);
+      if (o < 0xa0000 ? !codecOn() : !ctrlOn()) violation("SM8850 core +%#x read unpowered", o);
+      return irisRd(o);
+    }
+    if (in(pa, kSmmu, kSmmuBytes)) return smmuRd(uint32_t(pa - kSmmu));
+    if (in(pa, sm8850::kRscDrv2, sm8850::kRscDrv2Bytes)) {
+      if (!drv2Held) violation("SM8850 DRV-2 read without lock");
+      return rscRd(uint32_t(pa - sm8850::kRscDrv2));
+    }
+    violation("SM8850 unexpected read %#llx", (unsigned long long)pa);
+    return 0;
+  }
+  void wr(uint64_t pa, uint32_t v)
+  {
+    ++writes;
+    if (in(pa, kGcc, 0x200000)) return gccWr(uint32_t(pa - kGcc), v);
+    if (in(pa, sm8850::kVideoCc, sm8850::kVideoCcBytes)) {
+      if (!vccOk()) violation("SM8850 VIDEO_CC +%#x write unpowered", uint32_t(pa - sm8850::kVideoCc));
+      return ccWr(uint32_t(pa - sm8850::kVideoCc), v);
+    }
+    if (in(pa, sm8850::kIris, sm8850::kIrisBytes)) {
+      const uint32_t o = uint32_t(pa - sm8850::kIris);
+      if (o < 0xa0000 ? !codecOn() : !ctrlOn()) violation("SM8850 core +%#x write unpowered", o);
+      return irisWr(o, v);
+    }
+    if (in(pa, kSmmu, kSmmuBytes)) return smmuWr(uint32_t(pa - kSmmu), v);
+    if (in(pa, sm8850::kRscDrv2, sm8850::kRscDrv2Bytes)) {
+      if (!drv2Held) violation("SM8850 DRV-2 write without lock");
+      return rscWr(uint32_t(pa - sm8850::kRscDrv2), v);
+    }
+    violation("SM8850 unexpected write %#llx", (unsigned long long)pa);
+  }
+  bool allOff()
+  {
+    const bool gdscs = !mvs0cOn() && !mvs0On() && !vpp0On() && !vpp1On() && !apvOn();
+    const bool pllOff = R(sm8850::kVideoCc + sm8850::kCcPll0 + kPllOpmode) == kPllStandby &&
+                        R(sm8850::kVideoCc + sm8850::kCcPll1 + kPllOpmode) == kPllStandby &&
+                        R(sm8850::kVideoCc + sm8850::kCcPll2 + kPllOpmode) == kPllStandby;
+    return gdscs && pllOff && mxc == 0 && mmcx == kMmcxNomL1 && mm1 != kBcmMm1On && !drv2Held && depth == 0;
+  }
+};
+
+static void testSm8850Bringup()
+{
+  // A. V1 full 2-pipe + APV (efuse=0): 3 cycles, 4 PLLs, 5 GDSCs, patch 0088 LPI release, 4 ARES resets.
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 2;
+    o.cycles = 3;
+    o.holdMs = 2;
+    CHECK(b->run(o) == kOk);
+    CHECK(b->rep.cyclesOk == 3 && m->allOff() && m->violations.empty());
+    CHECK(m->apvNocResets == 3 && m->mainNocResets == 3 && m->apvBridgeResets == 3 && m->ahbBridgeResets == 3);
+    CHECK(m->count("reset axi0") == 3 && m->count("reset axi1") == 3 &&
+          m->count("reset core") == 3 && m->count("reset vcodec0") == 3);
+    CHECK((m->R(sm8850::kVideoCc + sm8850::kCcSpare9f24) & 1u) != 0);
+  }
+  // B. V1 EFUSE gating: APV disabled and VPP1+APV disabled skip gated GDSCs/PLL3 cleanly.
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    m->efuse = sm8850::kEfuseDisableApv | sm8850::kEfuseDisableVpp1;
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 2;
+    o.cycles = 1;
+    o.holdMs = 1;
+    CHECK(b->run(o) == kOk);
+    CHECK(m->allOff() && m->violations.empty());
+    CHECK(m->apvNocResets == 0 && m->apvBridgeResets == 0 && m->mainNocResets == 1 && m->count("pll3 run") == 0);
+  }
+  // C. V2 dynamic user-extracted vpu40_2v.mbn (pinBytes=0) into 0x9a600000 + both MP_VIDEO_VAR calls (cp=1 & cp=5).
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    b->firmware.pinBytes = 0; // dynamic user-extracted vpu40_2v.mbn path (TZ PAS 9 authenticates)
+    b->firmware.pinSha = nullptr;
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 3;
+    o.holdMs = 1;
+    CHECK(b->run(o) == kOk);
+    CHECK(m->allOff() && !m->fw.authed && m->violations.empty());
+    CHECK(m->cpCalls.size() == 2);
+    CHECK(m->cpCalls[0].a == 1 && m->cpCalls[0].b == 0 && m->cpCalls[0].c == 0x01000000 && m->cpCalls[0].d == 0x24800000);
+    CHECK(m->cpCalls[1].a == 5 && m->cpCalls[1].b == 0 && m->cpCalls[1].c == 0x25800000 && m->cpCalls[1].d == 0xda400000);
+  }
+  // D. V3 full HFI boot + 4-stream SMMU {0x1940,0x1943,0x1944,0x1a20} + hwmode + collapse/resume + OPP scaling + unload.
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    b->firmware.pinBytes = 0;
+    b->firmware.pinSha = nullptr;
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 4;
+    o.resumes = 2;
+    o.unload = true;
+    o.idleMs = 10;
+    CHECK(b->run(o) == kOk);
+    CHECK(m->violations.empty() && m->allOff() && !m->fw.authed && m->dmaFrees == 1);
+    CHECK(b->plan.streamCount == 4 && b->plan.bank == 77);
+    CHECK(m->R(kSmmu + b->plan.cb() + vsmmu::kActlr) == sm8850::kSmmuActlr);
+    CHECK(m->count("smr valid 6464") == 1 && m->count("smr valid 6467") == 1 &&
+          m->count("smr valid 6468") == 1 && m->count("smr valid 6688") == 1);
+    CHECK(b->rep.version && std::strcmp(b->rep.versionText, "video-firmware.vpu40.kaanapali") == 0);
+    CHECK(b->rep.resumesOk == 2 && b->rep.collapses == 3 && m->fw.boots == 4);
+    for (unsigned k = 0; k < 4; ++k) CHECK(!(m->R(kSmmu + vsmmu::smrOffset(b->plan.group[k])) & 0x80000000u));
+  }
+  // E. V5 demand lifecycle + SM8850 OPP scaling (0 -> 1 -> 2 -> 3 -> 0 across PLL0..3) + teardown.
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    b->firmware.pinBytes = 0;
+    b->firmware.pinSha = nullptr;
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 6;
+    CHECK(b->run(o) == kOk && b->firstHfi && b->pst.on && b->pst.hwMode && b->pst.hwModeVpp0 && b->pst.hwModeVpp1 && b->pst.hwModeApv);
+    CHECK(b->setOpp(1) == kOk && b->pst.oppIndex == 1 && m->plls[0].activeL == 0x1a && m->plls[1].activeL == 0x23);
+    m->events.clear();
+    CHECK(b->setOpp(2) == kOk && b->pst.oppIndex == 2 && m->plls[0].activeL == 0x29 && m->plls[1].activeL == 0x37 && m->mxc == 6);
+    CHECK(m->first("vote mxc 6") >= 0 && m->first("pll0 latch 41") > m->first("vote mxc 6"));
+    CHECK(b->setOpp(3) == kOk && b->pst.oppIndex == 3 && m->plls[0].activeL == 0x39 && m->plls[1].activeL == 0x41 && m->mmcx == 10);
+    m->events.clear();
+    CHECK(b->setOpp(0) == kOk && b->pst.oppIndex == 0 && m->plls[0].activeL == 0x12 && m->plls[1].activeL == 0x19 &&
+          m->mxc == kMxcLowSvs && m->mmcx == kMmcxNomL1);
+    CHECK(m->first("pll3 latch 25") >= 0 && m->first("vote mxc 3") > m->first("pll3 latch 25"));
+    CHECK(b->teardown() == kOk && m->allOff() && m->violations.empty());
+  }
+  // F. Boot #2 regression: SM8850 cmd-db with >16 ARC entries (20 active levels, 32- and 40-entry padded aux tables)
+  //    and an empty slave header slot 0 before ARC/BCM slots + zero-address placeholder entry.
+  {
+    const uint16_t wideMxc[20] = {0, 0x10, 0x20, 0x30, 0x38, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                  0x90, 0xa0, 0xb0, 0xc0, 0xe0, 0x100, 0x120, 0x140, 0x160, 0x180};
+    const uint16_t wideMmcx[18] = {0, 0x10, 0x20, 0x30, 0x38, 0x40, 0x50, 0x60, 0x80,
+                                   0xa0, 0xc0, 0xe0, 0x100, 0x120, 0x140, 0x160, 0x180, 0x1a0};
+    std::vector<uint8_t> db = makeCmdDb(
+        {{"mxc.lvl", 0u, levelsAux(wideMxc, 2, 0)},
+         {"mxc.lvl", kAddrMxc, levelsAux(wideMxc, 20, 12)},   // 32 entries = 64 bytes
+         {"mmcx.lvl", kAddrMmcx, levelsAux(wideMmcx, 18, 22)}}, // 40 entries = 80 bytes (zero padded past 18)
+        {{"MM1", kAddrMm1, bcmAux(1000, 32, 1)}});
+    // Shift slave headers 0..1 to slots 1..2 and zero slot 0 to verify empty-slot continue.
+    for (int s = 1; s >= 0; --s) std::memcpy(db.data() + 8 + 16 * (s + 1), db.data() + 8 + 16 * s, 16);
+    std::memset(db.data() + 8, 0, 16);
+    const rpmh::Resources r = rpmh::resources(db.data(), uint32_t(db.size()));
+    CHECK(r.error == rpmh::kFound && r.magic == rpmh::kMagic);
+    CHECK(r.mxc.addr == kAddrMxc && r.mxc.count == 20 && r.mxc.vlvl[19] == 0x180);
+    CHECK(r.mmcx.addr == kAddrMmcx && r.mmcx.count == 18 && r.mmcx.vlvl[17] == 0x1a0);
+    CHECK(r.mm1 == kAddrMm1);
+    uint32_t hlvl = 0;
+    CHECK(rpmh::level(r.mxc, 0x180, &hlvl) && hlvl == 19);
+    CHECK(rpmh::level(r.mmcx, kMmcxDisplayFloor, &hlvl) && hlvl == 14);
+    // Verify failedEntry diagnostics on corrupt/missing resource.
+    std::vector<uint8_t> bad = makeCmdDb({{"mxc.lvl", kAddrMxc, levelsAux(wideMxc, 1, 19)}}, {{"MM1", kAddrMm1, bcmAux(1000, 32, 1)}});
+    const rpmh::Resources rb = rpmh::resources(bad.data(), uint32_t(bad.size()));
+    CHECK(rb.error == rpmh::kCorrupt && rb.missing && std::strcmp(rb.missing, "mxc.lvl") == 0 && rb.failedEntry.auxLen == 40);
+  }
+  // G. SM8850 SMMU forbidden CB skipping (0/3/7/8/>=78, faulted FSR, non-S1 CBAR) + ACTLR recorded-only tolerance.
+  {
+    Sm8850Model m;
+    // 80 banks (0..79) like SM8850 apps-smmu@15000000: banks-2 == 78 is forbidden -> must pick 77.
+    m.R(kSmmu + vsmmu::kIdr1) = 0x60000050;
+    auto rd = [&m](uint32_t off) { return m.smmuRd(off); };
+    vsmmu::Plan p = vsmmu::plan(rd, sm8850::kStreams, sm8850::kStreamCount, true);
+    CHECK(!p.error && p.bank == 77);
+    // Faulted FSR on CB77 and non-S1 CBAR on CB76 -> must pick 75.
+    m.R(kSmmu + (128 + 77) * 4096 + vsmmu::kFsr) = 0x2u;
+    m.R(kSmmu + vsmmu::cbarOffset(76)) = 2u << 16;
+    p = vsmmu::plan(rd, sm8850::kStreams, sm8850::kStreamCount, true);
+    CHECK(!p.error && p.bank == 75);
+    // Mark all banks except forbidden {0,3,7,8,78,79} active -> must fail with "no free context bank".
+    for (unsigned b = 0; b < 80; ++b)
+      if (b != 0 && b != 3 && b != 7 && b != 8 && b != 78 && b != 79) m.R(kSmmu + (128 + b) * 4096 + vsmmu::kSctlr) = 1u;
+    p = vsmmu::plan(rd, sm8850::kStreams, sm8850::kStreamCount, true);
+    CHECK(p.error && std::strstr(p.error, "no free context bank"));
+  }
+}
+
 int main()
 {
   testInert();
@@ -2466,6 +3243,7 @@ int main()
   testIdleClock();
   testResidentSleepResume();
   testOppScaling();
+  testSm8850Bringup();
   testRealFirmware();
   if (failures) {
     std::printf("Sm8750Video bring-up host tests: %d failed\n", failures);

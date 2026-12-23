@@ -160,3 +160,4 @@ local/baldur-sm8850-rpmh-fix.patch
 local/baldur-init-stdio-fds.patch
 local/baldur-dwc3-usb-cdc-console.patch
 local/baldur-ramoops-wipe-ecc.patch
+local/baldur-sm8850-s2idle.patch

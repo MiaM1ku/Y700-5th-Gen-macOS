@@ -41,7 +41,7 @@
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD 并支持随旋屏动态换向；**短按电源键**息屏/亮屏；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
 | **扬声器 / 麦克风** | 2 × AW882xx + WCD9395 + ADSP | ❌ 暂不支持 | 尚未完成 SM8850 音频拓扑与功放驱动适配（可通过 USB/蓝牙音频过渡） |
-| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | 🔄 适配中 | 已接入 SM8850 Iris 4.0 驱动与 VideoToolbox 虚拟化注册；固件按需拉起与硬件解码会话调试中 |
+| **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC (`3840×2160`) VideoToolbox 硬件解码**（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
 | **摄像头 / 闪光灯** | CAMSS (S5KJN5 / GC08A8) | ❌ 暂不支持 | 未适配 |
 | **microSD 读卡器** | SDHCI | ❌ 暂不支持 | macOS 侧暂无 SDHCI 驱动（建议用于 Android/共享备份） |
 | **深度休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | 🔄 适配中 | 8 核 PSCI `ret` 运行期 cpuidle 已实机验证；S2idle 休眠唤醒后的 USB OTG 恢复与锁屏交互正在修复 |

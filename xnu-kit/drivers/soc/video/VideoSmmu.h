@@ -37,7 +37,7 @@ constexpr uint32_t smrOffset(unsigned n) { return 0x800 + 4 * n; }
 constexpr uint32_t s2crOffset(unsigned n) { return 0xc00 + 4 * n; }
 constexpr uint32_t cbarOffset(unsigned n) { return 0x1000 + 4 * n; }
 constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800 + 4 * n; }
-constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTtbr1Lo = 0x028,
+constexpr uint32_t kSctlr = 0x000, kActlr = 0x004, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTtbr1Lo = 0x028,
                    kTtbr1Hi = 0x02c, kTcr = 0x030, kContextIdr = 0x034, kMair0 = 0x038, kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060,
                    kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618, kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
 constexpr uint32_t kSctlrM = 1u << 0, kSctlrVideo = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12;   // M TRE AFE CFRE ASIDPNE
@@ -55,6 +55,7 @@ constexpr uint32_t tcr2For(unsigned pasize) { return uint32_t(pasize) | 7u << 15
 constexpr uint32_t kMair0Video = 0xf404ff44u;
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
 constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
+constexpr unsigned kMaxStreams = 4;
 constexpr uint16_t kStreams[2] = {kStreamFirst, kStreamSecond};
 constexpr unsigned kSyncPolls = 100000;                             // x 1 us
 
@@ -64,8 +65,10 @@ constexpr uint32_t kBankWords[9] = {kTcr2, kTcr, kTtbr0Lo, kTtbr0Hi, kTtbr1Lo, k
 struct Plan {
   uint32_t scr0 = 0, idr0 = 0, idr1 = 0, idr2 = 0;
   unsigned groups = 0, banks = 0, pages = 0, freeGroups = 0, pasize = 0;
-  unsigned group[2] = {~0u, ~0u}, bank = ~0u, asid = 0;
-  uint32_t smrFound[2] = {}, s2crFound[2] = {}, sctlrFound = 0, cbarFound = 0, cba2rFound = 0;
+  unsigned streamCount = 2;
+  uint16_t streams[kMaxStreams] = {kStreamFirst, kStreamSecond, 0, 0};
+  unsigned group[kMaxStreams] = {~0u, ~0u, ~0u, ~0u}, bank = ~0u, asid = 0;
+  uint32_t smrFound[kMaxStreams] = {}, s2crFound[kMaxStreams] = {}, sctlrFound = 0, cbarFound = 0, cba2rFound = 0;
   uint32_t bankFound[9] = {};
   const char *error = nullptr;
   uint32_t cb() const { return (pages + bank) * 4096; }
@@ -78,9 +81,15 @@ inline bool covers(uint32_t smr, uint16_t sid)
 }
 
 template <class Read>
-Plan plan(Read rd)
+Plan plan(Read rd, const uint16_t *sids = kStreams, unsigned count = 2, bool sm8850 = false)
 {
   Plan p;
+  if (!sids || !count || count > kMaxStreams) {
+    p.error = "unsupported stream count";
+    return p;
+  }
+  p.streamCount = count;
+  for (unsigned k = 0; k < count; ++k) p.streams[k] = sids[k];
   p.scr0 = rd(kScr0);
   p.idr0 = rd(kIdr0);
   p.idr1 = rd(kIdr1);
@@ -97,7 +106,7 @@ Plan plan(Read rd)
   if (p.groups > 128) p.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally
   p.banks = p.idr1 & 0xffu;
   p.pages = 1u << (((p.idr1 >> 28) & 7u) + 1);
-  if ((p.idr1 >> 31) || p.groups < 2 || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * 4096 > kSmmuBytes) {
+  if ((p.idr1 >> 31) || p.groups < count || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * 4096 > kSmmuBytes) {
     p.error = "unsupported SMMU geometry (64 KiB pages or out of the 1 MiB window)";
     return p;
   }
@@ -114,26 +123,35 @@ Plan plan(Read rd)
       ++p.freeGroups;
       continue;
     }
-    if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) {
-      p.error = "a video stream already has a stream-match entry (sm8750-video=1 lists it): not replaced";
-      return p;
+    for (unsigned k = 0; k < count; ++k) {
+      if (covers(smr, p.streams[k])) {
+        p.error = "a video stream already has a stream-match entry (sm8750-video=1 lists it): not replaced";
+        return p;
+      }
     }
     const uint32_t s2cr = rd(s2crOffset(i));
     if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) < p.banks) used[(s2cr & 0x7fu) / 32] |= 1u << ((s2cr & 0x7fu) % 32);
   }
-  // Two free groups, the highest first.
+  // Free groups, the highest first.
   unsigned taken = 0;
-  for (unsigned i = p.groups; i-- > 0 && taken < 2;) {
+  for (unsigned i = p.groups; i-- > 0 && taken < count;) {
     if (rd(smrOffset(i)) & 0x80000000u) continue;
     p.group[taken++] = i;
   }
-  if (taken < 2) {
-    p.error = "fewer than two free stream-match groups";
+  if (taken < count) {
+    p.error = count == 2 ? "fewer than two free stream-match groups" : "insufficient free stream-match groups";
     return p;
   }
   for (unsigned b = p.banks - 1; b-- > 0;) {   // banks - 2 down to 0
+    // On SM8850 apps-smmu@15000000, CB 0/3/7/8 and >=78 are platform/hypervisor reserved.
+    if (sm8850 && (b == 0 || b == 3 || b == 7 || b == 8 || b >= 78)) continue;
     if ((used[b / 32] >> (b % 32)) & 1u) continue;
-    if (rd((p.pages + b) * 4096 + kSctlr) & kSctlrM) continue;   // translation on: someone's
+    const uint32_t cb = (p.pages + b) * 4096;
+    if (rd(cb + kSctlr) & kSctlrM) continue;   // translation on: someone's
+    if (sm8850) {
+      const uint32_t cbar = rd(cbarOffset(b));
+      if ((cbar != 0u && ((cbar >> 16) & 3u) != 1u) || (rd(cb + kFsr) & kFsrFaults)) continue;
+    }
     p.bank = b;
     break;
   }
@@ -141,7 +159,7 @@ Plan plan(Read rd)
     p.error = "no free context bank";
     return p;
   }
-  for (unsigned k = 0; k < 2; ++k) {
+  for (unsigned k = 0; k < count; ++k) {
     p.smrFound[k] = rd(smrOffset(p.group[k]));
     p.s2crFound[k] = rd(s2crOffset(p.group[k]));
   }
@@ -332,7 +350,7 @@ const char *available(const Plan &p, O &ops)
   auto rd = [&](uint32_t off) { return ops.rd(kSmmu + off); };
   if (rd(kScr0) != p.scr0 || rd(kIdr0) != p.idr0 || rd(kIdr1) != p.idr1 || rd(kIdr2) != p.idr2)
     return "SMMU geometry changed since plan";
-  for (unsigned k = 0; k < 2; ++k)
+  for (unsigned k = 0; k < p.streamCount; ++k)
     if (rd(smrOffset(p.group[k])) != p.smrFound[k] || rd(s2crOffset(p.group[k])) != p.s2crFound[k])
       return "a selected stream group changed since plan";
   if (rd(p.cb() + kSctlr) != p.sctlrFound || rd(cbarOffset(p.bank)) != p.cbarFound || rd(cba2rOffset(p.bank)) != p.cba2rFound)
@@ -342,7 +360,8 @@ const char *available(const Plan &p, O &ops)
   for (unsigned g = 0; g < p.groups; ++g) {
     const uint32_t smr = rd(smrOffset(g));
     if (!(smr & 0x80000000u)) continue;
-    if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) return "a video SID acquired a route since plan";
+    for (unsigned k = 0; k < p.streamCount; ++k)
+      if (covers(smr, p.streams[k])) return "a video SID acquired a route since plan";
     const uint32_t s2cr = rd(s2crOffset(g));
     if ((s2cr & 0x300ffu) == p.bank) return "the selected bank acquired a stream since plan";
   }
@@ -350,19 +369,27 @@ const char *available(const Plan &p, O &ops)
 }
 
 struct Routed {
-  bool bank = false;           // the bank's registers were written
-  bool group[2] = {};          // the group's S2CR was written
+  bool bank = false;                  // the bank's registers were written
+  bool group[kMaxStreams] = {};       // the group's S2CR was written
+  bool anyGroup() const
+  {
+    for (unsigned k = 0; k < kMaxStreams; ++k)
+      if (group[k]) return true;
+    return false;
+  }
 };
 
 // A stable fingerprint is a checkable no-competition precondition, not an atomic cross-kext lock. Check it again before
-// publishing either SID. Every active S1 bank's TTBR0 and TTBR1 shares the ASID namespace when ASIDPNE reads zero.
+// publishing any SID. Every active S1 bank's TTBR0 and TTBR1 shares the ASID namespace when ASIDPNE reads zero.
 template <class O>
 const char *owners(const Plan &p, O &ops, uint64_t &stamp)
 {
   stamp = 1469598103934665603ull;
   auto mix = [&](uint32_t v) { stamp = (stamp ^ v) * 1099511628211ull; };
   for (unsigned g = 0; g < p.groups; ++g) {
-    if (g == p.group[0] || g == p.group[1]) continue;
+    bool ours = false;
+    for (unsigned k = 0; k < p.streamCount; ++k) ours |= (g == p.group[k]);
+    if (ours) continue;
     mix(ops.rd(kSmmu + smrOffset(g)));
     mix(ops.rd(kSmmu + s2crOffset(g)));
   }
@@ -395,7 +422,7 @@ bool verify(O &ops, const char *word, uint64_t pa, uint32_t want, uint32_t mask)
 }
 
 template <class O>
-const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
+const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done, uint32_t actlr = 0)
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfff) || (tablePa + kTablePages * 4096 - 1) >> kPaBits[p.pasize])
@@ -410,6 +437,10 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   done.bank = true;
   ops.wr(kSmmu + cb + kSctlr, 0, "smmu bank SCTLR: translation off while programmed");
   if (!verify(ops, "SCTLR-off", kSmmu + cb + kSctlr, 0, kSctlrM)) return "bank translation did not stop";
+  if (actlr) {
+    ops.wr(kSmmu + cb + kActlr, actlr, "smmu bank ACTLR: qcom,actlr");
+    ops.hw.note("smmu: ACTLR want %08x got %08x (recorded)", actlr, ops.rd(kSmmu + cb + kActlr));
+  }
   ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64, "smmu CBA2R: VA64");
   ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1, "smmu CBAR: stage 1, stage 2 bypass");
   ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
@@ -451,25 +482,25 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
               (unsigned long long)after, p.asid, unsigned(!conflict && before == after));
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
-  // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
-  for (unsigned k = 0; k < 2; ++k) {
+  // Recheck the selected groups immediately before publishing. Program and verify all S2CRs before any SMR.
+  for (unsigned k = 0; k < p.streamCount; ++k) {
     const unsigned g = p.group[k];
     if (ops.rd(kSmmu + smrOffset(g)) != p.smrFound[k] || ops.rd(kSmmu + s2crOffset(g)) != p.s2crFound[k])
       return "a selected group changed during bank apply";
   }
-  for (unsigned k = 0; k < 2; ++k) {
+  for (unsigned k = 0; k < p.streamCount; ++k) {
     const unsigned g = p.group[k];
     done.group[k] = true;
     ops.wr(kSmmu + s2crOffset(g), p.bank, "smmu S2CR: translate through our bank");
     if (!verify(ops, "S2CR", kSmmu + s2crOffset(g), p.bank, kS2crFields))
       return "a stream's S2CR type/bank do not read back";
   }
-  for (unsigned k = 0; k < 2; ++k) {
+  for (unsigned k = 0; k < p.streamCount; ++k) {
     const unsigned g = p.group[k];
     ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
                 ops.rd(kSmmu + s2crOffset(g)) & kS2crAttrs);
-    ops.wr(kSmmu + smrOffset(g), 0x80000000u | kStreams[k], "smmu SMR: valid, the video stream, mask 0");
-    if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | kStreams[k], 0xffffffffu))
+    ops.wr(kSmmu + smrOffset(g), 0x80000000u | p.streams[k], "smmu SMR: valid, the video stream, mask 0");
+    if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | p.streams[k], 0xffffffffu))
       return "a stream's SMR does not read back";
   }
   if (!globalSync(ops)) return "the global TLB sync did not finish";
@@ -495,14 +526,14 @@ inline bool cbarRestorable(uint32_t v, uint32_t idr0)
 template <class O>
 bool teardown(const Plan &p, O &ops, Routed &done)
 {
-  if (!done.bank && !done.group[0] && !done.group[1]) return true;
-  for (unsigned k = 0; k < 2; ++k) {
+  if (!done.bank && !done.anyGroup()) return true;
+  for (unsigned k = 0; k < p.streamCount; ++k) {
     if (!done.group[k]) continue;
     ops.wr(kSmmu + smrOffset(p.group[k]), p.smrFound[k] & ~0x80000000u, "smmu release SMR: invalid");
     if (!verify(ops, "release-SMR", kSmmu + smrOffset(p.group[k]), p.smrFound[k] & ~0x80000000u, 0xffffffffu)) return false;
   }
-  // Do not bypass/fault-probe a live route. Only after BOTH matches are confirmed invalid may the S2CR change.
-  for (unsigned k = 0; k < 2; ++k) {
+  // Do not bypass/fault-probe a live route. Only after all matches are confirmed invalid may the S2CR change.
+  for (unsigned k = 0; k < p.streamCount; ++k) {
     if (!done.group[k]) continue;
     const unsigned g = p.group[k];
     const bool restore = s2crRestorable(p.s2crFound[k], p.banks);
@@ -541,10 +572,11 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     if (!legal) return false;
   }
   if (!globalSync(ops)) return false;
-  for (unsigned k = 0; k < 2; ++k)
+  for (unsigned k = 0; k < p.streamCount; ++k)
     if (done.group[k] && (ops.rd(kSmmu + smrOffset(p.group[k])) & 0x80000000u)) return false;
   if (done.bank && (ops.rd(kSmmu + p.cb() + kSctlr) & kSctlrM)) return false;
-  done.bank = done.group[0] = done.group[1] = false;
+  done.bank = false;
+  for (unsigned k = 0; k < kMaxStreams; ++k) done.group[k] = false;
   ops.hw.note("smmu: release complete result 1 routes invalid bank M0 TLB complete");
   return true;
 }

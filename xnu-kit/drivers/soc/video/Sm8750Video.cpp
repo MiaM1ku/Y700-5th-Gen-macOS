@@ -87,6 +87,8 @@ using namespace sm8750video;
 namespace {
 
 struct Args {
+  SocProfile soc = SocProfile::Sm8750;
+  uint32_t baldur = 0;
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
 };
@@ -106,9 +108,17 @@ uint32_t clampArg(const char *name, uint32_t fallback, uint32_t most)
   return v > most ? most : v;
 }
 
+bool vtBootArgEnabled()
+{
+  return bootArg("sm8750-video-vt", 0) != 0 || bootArg("baldur-video-vt", 0) != 0;
+}
+
 void readArgs()
 {
-  gArgs.level = bootArg("sm8750-video", 0);
+  gArgs.baldur = bootArg("baldur-video", 0);
+  const uint32_t sm8750Level = bootArg("sm8750-video", 0);
+  gArgs.soc = gArgs.baldur ? SocProfile::Sm8850 : SocProfile::Sm8750;
+  gArgs.level = sm8750Level ? sm8750Level : gArgs.baldur;
   gArgs.cc = bootArg("sm8750-video-cc", 1) ? 1 : 0;
   gArgs.smmu = clampArg("sm8750-video-smmu", 2, 2);
   gArgs.carveout = bootArg("sm8750-video-carveout", 0) ? 1 : 0;
@@ -232,6 +242,30 @@ void reportGcc(const Clocks &c)
 
 void reportVideoCc(const Clocks &c)
 {
+  if (c.soc == SocProfile::Sm8850) {
+    const uint64_t pll0 = pllHz(c.pllL, c.pllAlpha), pll1 = pllHz(c.pll1L, c.pll1Alpha),
+                   pll2 = pllHz(c.pll2L, c.pll2Alpha), pll3 = pllHz(c.pll3L, c.pll3Alpha);
+    const uint64_t core = mvs0Hz(c), ctrl = mvs0cHz(c);
+    const Rcg m = rcg(c.mvs0RcgCmd, c.mvs0RcgCfg), mc = rcg(c.mvs0cRcgCmd, c.mvs0cRcgCfg);
+    const int opp = oppIndex(core, SocProfile::Sm8850);
+    char oppText[32];
+    if (opp >= 0) snprintf(oppText, sizeof oppText, "OPP %u MHz", sm8850::kOppMHz[opp]);
+    else snprintf(oppText, sizeof oppText, "no OPP");
+    note("videocc(sm8850): pll0 %08x (%s) %llu MHz (mvs0c %llu MHz, root %s); pll1 %08x (%s) %llu MHz (mvs0 %llu MHz, %s, root %s); "
+         "pll2 %08x %llu MHz; pll3 %08x %llu MHz",
+         c.pllMode, pllLocked(c.pllMode) ? "locked" : "unlocked", (unsigned long long)(pll0 / 1000000),
+         (unsigned long long)(ctrl / 1000000), mc.rootOff ? "off" : "on",
+         c.pll1Mode, pllLocked(c.pll1Mode) ? "locked" : "unlocked", (unsigned long long)(pll1 / 1000000),
+         (unsigned long long)(core / 1000000), oppText, m.rootOff ? "off" : "on",
+         c.pll2Mode, (unsigned long long)(pll2 / 1000000), c.pll3Mode, (unsigned long long)(pll3 / 1000000));
+    note("videocc(sm8850): gdsc mvs0c %08x (%s) mvs0 %08x (%s) vpp0 %08x (%s) vpp1 %08x (%s) mvs0a %08x (%s); "
+         "branches mvs0c %08x/%08x mvs0 %08x/%08x(mem %08x) mvs0b %08x vpp0 %08x vpp1 %08x mvs0a %08x ahb %08x xo %08x ts %08x sleep %08x",
+         c.mvs0cGdsc, gdscState(c.mvs0cGdsc), c.mvs0Gdsc, gdscState(c.mvs0Gdsc), c.vpp0Gdsc, gdscState(c.vpp0Gdsc),
+         c.vpp1Gdsc, gdscState(c.vpp1Gdsc), c.mvs0aGdsc, gdscState(c.mvs0aGdsc),
+         c.mvs0c, c.mvs0cFreerun, c.mvs0, c.mvs0Freerun, c.mvs0FreerunMem, c.mvs0b, c.vpp0, c.vpp1, c.mvs0a,
+         c.ahb, c.xo, c.tsXo, c.sleep);
+    return;
+  }
   const uint64_t pll = pllHz(c.pllL, c.pllAlpha), src = mvs0SourceHz(c), core = mvs0Hz(c);
   const Rcg m = rcg(c.mvs0RcgCmd, c.mvs0RcgCfg), a = rcg(c.ahbRcgCmd, c.ahbRcgCfg);
   const int opp = oppIndex(core);
@@ -261,12 +295,19 @@ void reportCore(const Clocks &c, const Core &r)
     return;
   }
   const uint32_t v = r.hwVersion;
-  note("core: wrapper version %08x (%u.%u.%u; venus v6 layout, inferred); ctrl init %08x status %08x (init %s, error %u, pc-ready %u, "
+  note("core: wrapper version %08x (%u.%u.%u; %s); ctrl init %08x status %08x (init %s, error %u, pc-ready %u, "
        "idle %u); queue table info %08x addr %08x; sfr %08x; uc region %08x + %08x; scia arg3 %08x h2x-int-en %08x x2rpmh %08x "
        "bridge-reset %08x",
-       v, (v >> 28) & 7u, (v >> 16) & 0xfffu, v & 0xffffu, r.ctrlInit, r.ctrlStatus, (r.ctrlStatus & 1u) ? "done" : "not done",
+       v, (v >> 28) & 7u, (v >> 16) & 0xfffu, v & 0xffffu,
+       c.soc == SocProfile::Sm8850 ? "iris vpu4.0" : "venus v6 layout, inferred",
+       r.ctrlInit, r.ctrlStatus, (r.ctrlStatus & 1u) ? "done" : "not done",
        ctrlError(r.ctrlStatus), (r.ctrlStatus >> 8) & 1u, (r.ctrlStatus >> 30) & 1u, r.qtblInfo, r.qtblAddr, r.sfrAddr, r.ucAddr,
        r.ucSize, r.sciaArg3, r.h2xIntEn, r.x2rpmh, r.bridgeReset);
+  if (c.soc == SocProfile::Sm8850)
+    note("core: efuse-monitor %08x (vpp0 %u vpp1 %u apv %u)", r.efuseMonitor,
+         unsigned(!(r.efuseMonitor & sm8850::kEfuseDisableVpp0)),
+         unsigned(!(r.efuseMonitor & sm8850::kEfuseDisableVpp1)),
+         unsigned(!(r.efuseMonitor & sm8850::kEfuseDisableApv)));
   note("core: wrapper intr status %08x mask %08x; lpi debug %08x/%08x cpu-noc %08x/%08x; spare0 %08x; power status %08x (codec %s) "
        "clock config %08x; tz cpu status %08x (%s) axi-clock %08x fifo-reset %08x; aon lpi %08x/%08x sw-reset %08x clk %08x spare "
        "%08x video-ctl lpi %08x/%08x",
@@ -274,10 +315,14 @@ void reportCore(const Clocks &c, const Core &r)
        (r.powerStatus >> 1) & 1u ? "powered" : "collapsed", r.clockConfig, r.tzCpuStatus, (r.tzCpuStatus & 1u) ? "WFI" : "running",
        r.tzAxiClock, r.tzFifoReset, r.aonLpiCtl, r.aonLpiStatus, r.aonSwReset, r.aonClkCtl, r.aonSpare, r.aonVideoLpiCtl,
        r.aonVideoLpiStatus);
-  if (r.codecRead)
-    note("codec: idle status %08x %08x %08x %08x (bit 22: idle)", r.idle[0], r.idle[1], r.idle[2], r.idle[3]);
-  else
+  if (r.codecRead) {
+    if (c.soc == SocProfile::Sm8850)
+      note("codec: idle status %08x %08x (vpu4 mask 0x7103)", r.idle[0], r.idle[1]);
+    else
+      note("codec: idle status %08x %08x %08x %08x (bit 22: idle)", r.idle[0], r.idle[1], r.idle[2], r.idle[3]);
+  } else {
     note("codec: not read (the codec domain MVS0 is off or unclocked)");
+  }
 }
 
 void reportSmmu(const SmmuSurvey &m)
@@ -287,7 +332,9 @@ void reportSmmu(const SmmuSurvey &m)
        m.scr0, m.idr0, m.idr1, m.groups, m.freeGroups, m.banks, m.banksReferenced, m.pages, coherentWalks(m) ? "yes" : "no",
        m.error ? ": " : "", m.error ? m.error : "");
   if (m.error) return;
-  if (!m.count) note("SMMU streams 0x1940-0x194f: no stream-match entry");
+  if (!m.count)
+    note("SMMU streams %s: no stream-match entry",
+         gArgs.soc == SocProfile::Sm8850 ? "0x1940-0x194f/0x1a20-0x1a21" : "0x1940-0x194f");
   for (unsigned i = 0; i < m.count; ++i) {
     const SmmuEntry &e = m.found[i];
     note("SMMU group %u smr %08x (id %#x mask %#x) s2cr %08x (%s, bank %u) cbar %08x (%s) cba2r %08x", e.group, e.smr, e.smr & 0x7fffu,
@@ -298,13 +345,23 @@ void reportSmmu(const SmmuSurvey &m)
          (b.sctlr & 1u) ? "on" : "off", b.tcr, b.tcr2, b.ttbr0hi, b.ttbr0lo, b.mair0, b.fsr);
   }
   if (m.more) note("SMMU: %u more matching groups not listed", m.more);
-  note("SMMU route: %s", routeVerdict(m));
+  note("SMMU route: %s", routeVerdict(m, gArgs.soc));
 }
 
 void summarize(const Clocks &c, const Core &r, const SmmuSurvey &m, char *out, size_t size)
 {
   const CoreState s = coreState(c, r);
   const uint64_t core = c.ccRead ? mvs0Hz(c) : 0;
+  if (c.soc == SocProfile::Sm8850) {
+    snprintf(out, size,
+             "sm8850 gcc ahb %s axi0 %s axi1 %s; %s; mvs0c %s mvs0 %s; mvs0 %llu MHz; core %s; smmu 1940:%s 1943:%s 1944:%s 1a20:%s free %u",
+             onOff(c.gccAhb), onOff(c.gccAxi0), onOff(c.gccAxi1), c.ccRead ? "videocc read" : "videocc not read",
+             c.ccRead ? (gdscOn(c.mvs0cGdsc) ? "on" : "off") : "?", c.ccRead ? (gdscOn(c.mvs0Gdsc) ? "on" : "off") : "?",
+             (unsigned long long)(core / 1000000), coreStateName(s),
+             streamWord(m, sm8850::kStreams[0]), streamWord(m, sm8850::kStreams[1]),
+             streamWord(m, sm8850::kStreams[2]), streamWord(m, sm8850::kStreams[3]), m.freeGroups);
+    return;
+  }
   snprintf(out, size, "gcc ahb %s axi0 %s axi1 %s; %s; mvs0c %s mvs0 %s; pll0 %s %llu MHz; core %s; smmu 0x1940 %s 0x1947 %s free %u",
            onOff(c.gccAhb), onOff(c.gccAxi0), onOff(c.gccAxi1), c.ccRead ? "videocc read" : "videocc not read",
            c.ccRead ? (gdscOn(c.mvs0cGdsc) ? "on" : "off") : "?", c.ccRead ? (gdscOn(c.mvs0Gdsc) ? "on" : "off") : "?",
@@ -420,15 +477,21 @@ struct KernelHw {
   volatile uint32_t *mmWords() { return sm8750_mm_votes; }
   volatile uint32_t *mmLock() { return &sm8750_mm_votes_owner; }
 
-  // The AOP command database: copied once with aligned loads (no-map reserved memory, a device mapping).
+  // The AOP command database: copied once with aligned 32-bit loads (no-map reserved memory, WC mapping per Linux MEMREMAP_WC).
   uint8_t *db = nullptr;
+  uint32_t cmdDbMapMode = 0; // 0=unmapped, 1=WC, 2=inhibit-fallback
   const uint8_t *cmdDb(uint32_t *bytes)
   {
     *bytes = uint32_t(kCmdDbBytes);
     if (db) return db;
     uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
     IODeviceMemory *m = copy ? IODeviceMemory::withRange(kCmdDb, kCmdDbBytes) : nullptr;
-    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    uint32_t mode = map ? 1u : 0u;
+    if (!map && m) {
+      map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+      if (map) mode = 2u;
+    }
     if (m) m->release();
     if (!map) {
       if (copy) IOFreeData(copy, kCmdDbBytes);
@@ -442,6 +505,7 @@ struct KernelHw {
     }
     map->release();
     db = copy;
+    cmdDbMapMode = mode;
     return db;
   }
 
@@ -458,6 +522,65 @@ struct KernelHw {
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t file = nullptr;
     const uint32_t waitSec = gArgs.level == 6 ? 0u : 60u;
+    if (gArgs.soc == SocProfile::Sm8850) {
+      const char *foundPath = nullptr;
+      int err = ENOENT;
+      for (uint32_t waited = 0;; ++waited) {
+        for (const char *candidate : sm8850::kFirmwareFsPaths) {
+          err = vnode_lookup(candidate, 0, &file, ctx);
+          if (!err) { foundPath = candidate; break; }
+        }
+        if (!err || (err != ENOENT && err != ENOTDIR) || waited >= waitSec) break;
+        IOSleep(1000);
+      }
+      if (err || !foundPath) {
+        ::note("firmware: vpu40_2v.mbn not found under /Library/Firmware/{BaldurVideo,Sm8750Video,qcom/kaanapali/lenovo/baldur} (errno %d)", err);
+        return err ? err : ENOENT;
+      }
+      if (!vnode_isreg(file)) {
+        vnode_put(file);
+        ::note("firmware: %s: not a regular file", foundPath);
+        return EINVAL;
+      }
+      struct vnode_attr va;
+      VATTR_INIT(&va);
+      VATTR_WANTED(&va, va_data_size);
+      err = vnode_getattr(file, &va, ctx);
+      if (err || !VATTR_IS_SUPPORTED(&va, va_data_size) || !va.va_data_size || va.va_data_size > sm8850::kCarveoutBytes) {
+        vnode_put(file);
+        ::note("firmware: %s: invalid size %llu (errno %d)", foundPath, (unsigned long long)va.va_data_size, err);
+        return err ? err : EINVAL;
+      }
+      const uint32_t fileBytes = uint32_t(va.va_data_size);
+      uint8_t *buf = static_cast<uint8_t *>(IOMallocData(fileBytes));
+      if (!buf) {
+        vnode_put(file);
+        return ENOMEM;
+      }
+      uint32_t off = 0;
+      while (off < fileBytes) {
+        const int want = int(fileBytes - off);
+        int resid = want;
+        err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(buf + off), want, off_t(off), UIO_SYSSPACE, 0,
+                      vfs_context_ucred(ctx), &resid, kernproc);
+        if (err) break;
+        const int got = want - resid;
+        if (got <= 0) { err = EIO; break; }
+        off += uint32_t(got);
+      }
+      vnode_put(file);
+      if (err) {
+        IOFreeData(buf, fileBytes);
+        ::note("firmware: %s: read failed (errno %d, read %u/%u)", foundPath, err, off, fileBytes);
+        return err;
+      }
+      fwBuf = buf;
+      fwSize = fileBytes;
+      ::note("firmware: %s: loaded (%u bytes; verified by TrustZone PAS 9)", foundPath, fwSize);
+      *bytes = fwBuf;
+      *size = fwSize;
+      return 0;
+    }
     int err = ENOENT;
     for (uint32_t waited = 0;; ++waited) {
       err = vnode_lookup(kFirmwareFsPath, 0, &file, ctx);
@@ -885,15 +1008,16 @@ void irisIrqEnable()
     return;
   }
   q.tried = true;
-  const uintptr_t wrapPage = pageVa(kIris + kWrapperIntrStatus);
-  const uintptr_t cpuPage = pageVa(kIris + kCpuCsA2hSoftIntClr);
+  const uint64_t iris = irisBaseOf(gArgs.soc);
+  const uintptr_t wrapPage = pageVa(iris + kWrapperIntrStatus);
+  const uintptr_t cpuPage = pageVa(iris + kCpuCsA2hSoftIntClr);
   if (!wrapPage || !cpuPage) {
     note("irq: cannot map WRAPPER/CPU_CS pages; progress-timeout fallback only");
     return;
   }
-  q.statusVa = wrapPage + uintptr_t((kIris + kWrapperIntrStatus) & 0xfff);
-  q.maskVa = wrapPage + uintptr_t((kIris + kWrapperIntrMask) & 0xfff);
-  q.clearVa = cpuPage + uintptr_t((kIris + kCpuCsA2hSoftIntClr) & 0xfff);
+  q.statusVa = wrapPage + uintptr_t((iris + kWrapperIntrStatus) & 0xfff);
+  q.maskVa = wrapPage + uintptr_t((iris + kWrapperIntrMask) & 0xfff);
+  q.clearVa = cpuPage + uintptr_t((iris + kCpuCsA2hSoftIntClr) & 0xfff);
   const uint32_t stale = rd32(q.statusVa);
   wr32(q.clearVa, kClearXtensa2HostIntr);
   const uint32_t maskBefore = rd32(q.maskVa);
@@ -971,7 +1095,7 @@ struct SnapshotText {
   unsigned used=0;
   bool truncated=false;
   void note(const char *fmt,...) __attribute__((format(printf,2,3))) {
-    char line[480];va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
+    char line[960];va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
     ::note("%s",line);
     if(used>=sizeof text-1){truncated=true;return;}
     const int n=snprintf(text+used,sizeof text-used,"Sm8750Video: %s\n",line);
@@ -981,6 +1105,71 @@ struct SnapshotText {
 } gTimeoutText;
 diagnostic::Hardware gTimeoutHardware;
 session::Observation gTimeoutCurrent;
+
+struct RuntimeStats {
+  uint32_t decOk = 0, decErr = 0, encOk = 0, encErr = 0;
+  uint64_t decFrames = 0, encFrames = 0, zcHits = 0;
+  uint32_t lastSid = 0, lastCodec = 0, lastW = 0, lastH = 0, lastN = 0, lastDec = 0, lastErrType = 0;
+  int lastRc = 0;
+} gVideoStats;
+
+void exportVideoStats()
+{
+  if (!gVideoService) return;
+  char s[256];
+  snprintf(s, sizeof s,
+           "dec=%u/%u frames=%llu enc=%u/%u enc-frames=%llu zc-hits=%llu last[sid=%08x rc=%d c=%u %ux%u N=%u dec=%u etype=%08x]",
+           gVideoStats.decOk, gVideoStats.decErr, (unsigned long long)gVideoStats.decFrames,
+           gVideoStats.encOk, gVideoStats.encErr, (unsigned long long)gVideoStats.encFrames,
+           (unsigned long long)gVideoStats.zcHits, gVideoStats.lastSid, gVideoStats.lastRc,
+           gVideoStats.lastCodec, gVideoStats.lastW, gVideoStats.lastH, gVideoStats.lastN,
+           gVideoStats.lastDec, gVideoStats.lastErrType);
+  gVideoService->setProperty("baldur-video-stats", s);
+}
+
+void formatBringupDiag(char *buf, size_t cap, const char *kind, uint32_t sid, int rc,
+                       const Bringup<KernelHw> &core, bool resident, bool prepared, bool attempted)
+{
+  const rpmh::Resources &r = core.res;
+  const PowerState &p = core.pst;
+  const FwState &f = core.fst;
+  const vsmmu::Plan &pl = core.plan;
+  const Report &rep = core.rep;
+  snprintf(buf, cap,
+           "kind=%s sid=%08x rc=%d(%s) soc=%s res=%u prep=%u att=%u stage=%d q=%d hfi=%u "
+           "rep[step=%d err=%d ctrl=%08x fsr=%08x ver=%.32s] "
+           "db[mode=%u magic=%08x err=%d miss=%s fail=%#x/%u/%u mxc=%#x(%u) mmcx=%#x(%u) mm1=%#x] "
+           "pwr[on=%u rails=%u bus=%u cc=%u efuse=%08x step=%d val=%08x err=%d req=%u] "
+           "smmu[bank=%d free=%u n=%u err=%s] "
+           "fw[load=%u sz=%llu span=%#llx segs=%u step=%d err=%d] "
+           "dma[held=%u uc=%u arena=%u lay=%u c=%u %ux%u d=%u dpb=%u]",
+           kind, sid, rc, errorName(rc), core.isSm8850() ? "sm8850" : "sm8750",
+           unsigned(resident), unsigned(prepared), unsigned(attempted),
+           int(sm8750_video_stage), core.quarantineReason, unsigned(core.firstHfi),
+           rep.failedStep, rep.error, rep.ctrlStatus, rep.fsr, rep.version ? rep.versionText : "-",
+           gHw.cmdDbMapMode, r.magic, r.error, r.missing ? r.missing : "-",
+           r.failedEntry.addr, r.failedEntry.slave, r.failedEntry.auxLen,
+           r.mxc.addr, r.mxc.count, r.mmcx.addr, r.mmcx.count, r.mm1,
+           unsigned(p.on), unsigned(p.railsUp), unsigned(p.busOn), unsigned(p.ccConfigured),
+           p.efuse, p.failedStep, p.failedValue, p.error, core.votes.requests,
+           int(pl.bank), pl.freeGroups, pl.streamCount, pl.error ? pl.error : "-",
+           unsigned(f.loaded), (unsigned long long)f.size, (unsigned long long)f.span, f.loadable, f.failedStep, f.error,
+           unsigned(core.dmaHeld), unsigned(core.mem.uc != nullptr), core.dma.arenaBytes, core.layout.arenaBytes(),
+           unsigned(core.codec), core.avcWidth, core.avcHeight, core.bitdepth, core.minDpb);
+}
+
+void exportBringupDiag(const char *kind, uint32_t sid, int rc, const Bringup<KernelHw> &core,
+                       bool resident, bool prepared, bool attempted)
+{
+  char diag[768];
+  formatBringupDiag(diag, sizeof diag, kind, sid, rc, core, resident, prepared, attempted);
+  note("diag: %s", diag);
+  if (gVideoService) {
+    gVideoService->setProperty("baldur-video-diag", diag);
+    if (core.rep.summary[0]) gVideoService->setProperty("sm8750-video-bringup", core.rep.summary);
+  }
+}
+
 void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
 {
   if(gTimeoutCaptured)return;
@@ -991,6 +1180,11 @@ void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
   auto &s=gTimeoutText;
   s.note("V6f native owner prepared %u attempted %u phase %u serial %u previous-valid %u",
     unsigned(owner.prepared),unsigned(owner.attempted),unsigned(gNativeState.phase),gNativeState.serial,unsigned(gPreviousNative.sid!=0));
+  char diag[768];
+  formatBringupDiag(diag, sizeof diag, "dec", owner.tx.sessionId, owner.error, owner.core,
+                    owner.core.firstHfi, owner.prepared, owner.attempted);
+  s.note("V6f bringup %s", diag);
+  if (owner.core.rep.summary[0]) s.note("V6f summary %s", owner.core.rep.summary);
   session::printTimeoutObservation(s,gTimeoutHardware,gPreviousNative,gTimeoutCurrent,owner.history);
   const bool exported=gVideoService&&gVideoService->setProperty("sm8750-video-first-error",s.text);
   ::note("V6f snapshot exported IORegistry %u bytes %u truncated %u",unsigned(exported),s.used,unsigned(s.truncated));
@@ -1006,10 +1200,12 @@ void nativeStartTrace(Bringup<KernelHw> &core, uint32_t sid, bool resident, int 
     note("V9h session start %08x resident %u registers-unavailable rc %d",sid,unsigned(resident),rc);
     return;
   }
-  note("V9h session start %08x resident %u CTRL_STATUS %08x 0x8090 %08x AON-LPM mvp %08x/%08x video-ctl %08x/%08x",
-       sid,unsigned(resident),core.ops.rd(kIris+kCtrlStatus),core.ops.rd(kVideoCc+kCcMvs0FreerunMem),
-       core.ops.rd(kIris+kAonNocLpiCtl),core.ops.rd(kIris+kAonNocLpiStatus),
-       core.ops.rd(kIris+kAonVideoCtlNocLpiCtl),core.ops.rd(kIris+kAonVideoCtlNocLpiStatus));
+  const uint64_t iris = core.irisBase();
+  const uint32_t memOff = core.isSm8850() ? sm8850::kCcMvs0FreerunMem : kCcMvs0FreerunMem;
+  note("V9h session start %08x resident %u CTRL_STATUS %08x mem %08x AON-LPM mvp %08x/%08x video-ctl %08x/%08x",
+       sid,unsigned(resident),core.ops.rd(iris+kCtrlStatus),core.ops.rd(core.videoCcBase()+memOff),
+       core.ops.rd(iris+kAonNocLpiCtl),core.ops.rd(iris+kAonNocLpiStatus),
+       core.ops.rd(iris+kAonVideoCtlNocLpiCtl),core.ops.rd(iris+kAonVideoCtlNocLpiStatus));
 }
 
 }  // namespace
@@ -1078,7 +1274,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     // Layout > arena or OOM returns kErrNoMemory before mapArena() touches SMMU or HFI.
     owner->residentCleanReject = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
   } else {
-    Options options; options.level = 6; options.mmcxFloor = gArgs.mmcxFloor;
+    Options options; options.soc = gArgs.soc; options.level = 6; options.mmcxFloor = gArgs.mmcxFloor;
     rc = core.run(options);
     if (!rc) irisIrqEnable();
   }
@@ -1117,6 +1313,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     rc = owner->tx.prepareInput();
   }
   if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
+  exportBringupDiag("dec", sid, rc, core, resident, owner->prepared, owner->attempted);
   note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
        sid,rc,(unsigned long long)(nowUs()-prepareUs),owner->tx.r.etb);
   return rc;
@@ -1142,6 +1339,14 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
     rc = owner->tx.transaction();
     note("V11 native first-input session %08x status %d elapsed-us %llu output-ready %u",
          sid, rc, (unsigned long long)(nowUs() - inputUs), unsigned(owner->tx.rawStarted));
+    gVideoStats.lastSid = sid;
+    gVideoStats.lastRc = rc;
+    gVideoStats.lastCodec = unsigned(owner->core.codec);
+    gVideoStats.lastW = owner->core.layout.geo.width;
+    gVideoStats.lastH = owner->core.layout.geo.height;
+    gVideoStats.lastN = owner->tx.psc.n;
+    gVideoStats.lastErrType = owner->tx.r.errorType;
+    exportVideoStats();
     if (!rc) { IOLockLock(gNativeLock); gNativeState.start(sid); IOLockUnlock(gNativeLock); }
     if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
   } else {
@@ -1481,6 +1686,17 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
     }
     gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
     gPreviousNative.teardownRc=owner->core.teardownRc;gPreviousNative.dmaHeld=held;
+    if (rc) ++gVideoStats.decErr; else if (owner->attempted) ++gVideoStats.decOk;
+    gVideoStats.decFrames += owner->tx.r.decoded;
+    gVideoStats.zcHits += owner->core.extSlots.hits;
+    gVideoStats.lastSid = sid;
+    gVideoStats.lastRc = rc;
+    gVideoStats.lastCodec = unsigned(owner->core.codec);
+    gVideoStats.lastW = owner->core.layout.geo.width;
+    gVideoStats.lastH = owner->core.layout.geo.height;
+    gVideoStats.lastN = owner->tx.psc.n;
+    gVideoStats.lastDec = owner->tx.r.decoded;
+    gVideoStats.lastErrType = owner->tx.r.errorType;
     note("V6 native close session %08x result %d ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u STOP %u/%u CLOSE %u "
          "teardown %d dma-held %u watchdog %u fault-bits %08x zc-restored %llu zc-leaked %llu zc-tlb-fail %llu",
          sid, rc, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
@@ -1508,6 +1724,7 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
   // Boot backing stays wired in both cases. Only quarantine poisons the lease.
   gNativeState.closed(rc && held,rc);
   IOLockUnlock(gNativeLock);
+  exportVideoStats();
   return rc;
 }
 
@@ -1565,7 +1782,8 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
   if (!sm8750_video_native_ready() || !params) return -22;
   session::EncGeometry geom;
   if (!geom.configure(params->width, params->height, params->stage1,
-                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
+                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth,
+                      gArgs.soc == SocProfile::Sm8850))
     return -22;
   IOLockLock(gNativeLock);
   const bool ours = gNativeState.owns(sid);
@@ -1601,6 +1819,7 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
       core.bitdepth = 8;
       core.minDpb = 0;
       Options options;
+      options.soc = gArgs.soc;
       options.level = 6;
       options.mmcxFloor = gArgs.mmcxFloor;
       rc = core.run(options);
@@ -1627,6 +1846,7 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
     }
   }
   if (rc) owner->error = rc;
+  exportBringupDiag("enc", sid, rc, core, resident, owner->prepared, owner->attempted);
   return rc;
 }
 
@@ -1712,6 +1932,11 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
       }
     }
     held = owner->core.dmaHeld;
+    if (rc) ++gVideoStats.encErr; else if (owner->attempted) ++gVideoStats.encOk;
+    gVideoStats.encFrames += owner->tx.stats.bsDone;
+    gVideoStats.lastSid = sid;
+    gVideoStats.lastRc = rc;
+    gVideoStats.lastErrType = owner->tx.stats.errorType;
     note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
          sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
@@ -1731,6 +1956,7 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
   IOLockLock(gNativeLock);
   gNativeState.closed(rc && held, rc);
   IOLockUnlock(gNativeLock);
+  exportVideoStats();
   return rc;
 }
 
@@ -1766,6 +1992,11 @@ IOService *Sm8750Video::probe(IOService *provider, SInt32 *score)
 bool Sm8750Video::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  gBringup.opt.soc = gArgs.soc;
+  gBringup.pst.soc = gArgs.soc;
+  gBringup.firmware.soc = gArgs.soc;
+  gBringup.votes.rscBase = rscDrv2BaseOf(gArgs.soc);
+  if (gArgs.soc == SocProfile::Sm8850) gBringup.firmware.pinBytes = 0;
   if (gArgs.level == 6) {
     gNativeLock = IOLockAlloc();
     gCoreLock = IOLockAlloc();
@@ -1777,7 +2008,7 @@ bool Sm8750Video::start(IOService *provider)
     gVideoService=this;
     gBringup.dma.session = true;
     gBringup.dma.arenaBytes = 0;
-    if (!bootArg("sm8750-video-vt", 0)) {
+    if (!vtBootArgEnabled()) {
       note("V11 boot core reservation skipped: sm8750-video-vt=0, no session can open");
     } else if ((gBringup.dmaHeld = gHw.dmaAllocCore(gBringup.dma))) {
       gHw.dmaOwners("core-ready");
@@ -1794,20 +2025,38 @@ bool Sm8750Video::start(IOService *provider)
     note("V9c native-failure quarantine no-reopen no-cleanup-MMIO owning-task identity");
     note("V9d HEVC admission1080 level120 before-native no4K quarantine-preserved");
   }
-  if (bootArg("sm8750-video-vt", 0)) {
+  if (vtBootArgEnabled()) {
     const int vt = sm8750_video_vt_attach();
     note("vt attach: sm8750-video-vt=1 result=%d", vt);
   }
-  note("start: sm8750-video=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams "
-       "%#x/%#x, carveout %#llx)",
-       gArgs.level, gArgs.cc, gArgs.smmu, gArgs.carveout, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kIris,
-       (unsigned long long)kVideoCc, kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
+  if (gArgs.soc == SocProfile::Sm8850) {
+    note("start: baldur-video=%u level=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (SM8850 Iris 4.0 2-pipe: Iris %#llx, "
+         "VIDEO_CC %#llx, SPI %u, streams %#x/%#x/%#x/%#x, carveout %#llx)",
+         gArgs.baldur, gArgs.level, gArgs.cc, gArgs.smmu, gArgs.carveout, gArgs.delay, gArgs.repeat, gArgs.samples,
+         (unsigned long long)sm8850::kIris, (unsigned long long)sm8850::kVideoCc, kIrisSpi,
+         sm8850::kStreams[0], sm8850::kStreams[1], sm8850::kStreams[2], sm8850::kStreams[3],
+         (unsigned long long)sm8850::kCarveout);
+  } else {
+    note("start: sm8750-video=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams "
+         "%#x/%#x, carveout %#llx)",
+         gArgs.level, gArgs.cc, gArgs.smmu, gArgs.carveout, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kIris,
+         (unsigned long long)kVideoCc, kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
+  }
   if (gArgs.level > 6) note("sm8750-video=%u: the highest level is 6; running the survey only", gArgs.level);
   if (gArgs.level >= 2 && gArgs.level <= 5)
     note("levels 2-4: cycles=%u hold-ms=%u idle-ms=%u resumes=%u unload=%u stop=%u mmcx-floor=%#x", gArgs.cycles, gArgs.holdMs,
          gArgs.idleMs, gArgs.resumes, gArgs.unload, gArgs.stop, gArgs.mmcxFloor);
   if (gArgs.level != 6) note("level 1: loads only, nothing written");
   setProperty("sm8750-video", gArgs.level, 32);
+  setProperty("baldur-video-soc", gArgs.soc == SocProfile::Sm8850 ? "sm8850-iris4" : "sm8750-iris35");
+  setProperty("baldur-video-pipes", vppPipesOf(gArgs.soc), 32);
+  if (gArgs.level == 6) {
+    char bootDiag[160];
+    snprintf(bootDiag, sizeof bootDiag, "boot-idle soc=%s dmaHeld=%u vt=%u floor=%#x",
+             gArgs.soc == SocProfile::Sm8850 ? "sm8850" : "sm8750", unsigned(gBringup.dmaHeld),
+             unsigned(vtBootArgEnabled()), gArgs.mmcxFloor);
+    setProperty("baldur-video-diag", bootDiag);
+  }
   if (gArgs.level == 6) {
     gPmJoined = (sm8750power::join(this) == kIOReturnSuccess);
     note("sleep: PM tree %s", gPmJoined ? "joined" : "failed");
@@ -1888,10 +2137,10 @@ void Sm8750Video::run()
   unsigned loads = 0;
   Clocks c;
   stage(1, "GCC video branches (read only)");
-  surveyGcc(c, load, &loads);
+  surveyGcc(c, load, &loads, gArgs.soc);
   reportGcc(c);
   stage(2, gArgs.cc ? "VIDEO_CC behind GCC's video AHB (read only)" : "VIDEO_CC skipped (sm8750-video-cc=0)");
-  surveyVideoCc(c, load, gArgs.cc, &loads);
+  surveyVideoCc(c, load, gArgs.cc, &loads, gArgs.soc);
   if (c.ccRead) reportVideoCc(c);
   note("gate: %s", c.why);
   Core r;
@@ -1906,18 +2155,22 @@ void Sm8750Video::run()
   note("core: %s: %s", coreStateName(s), coreVerdict(s));
   SmmuSurvey m;
   if (gArgs.smmu) {
-    stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
+    stage(4, gArgs.soc == SocProfile::Sm8850
+                 ? (gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f/0x1a20-0x1a21 and their banks (read only)"
+                                    : "SMMU streams 0x1940-0x194f/0x1a20-0x1a21 (global pages, read only)")
+                 : (gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)"
+                                    : "SMMU streams 0x1940-0x194f (global pages, read only)"));
     Sm8750AppsSmmuGuard guard(kDrv2Tag);
     if (!guard.held) { note("SMMU survey busy"); unmapAll(); return; }
-    m = surveySmmu(gArgs.smmu, [](uint32_t off) { return load(kSmmu + off); });
+    m = surveySmmu(gArgs.smmu, [](uint32_t off) { return load(kSmmu + off); }, gArgs.soc);
     reportSmmu(m);
   }
   Carveout fw;
   if (gArgs.carveout) {
     stage(5, "the firmware carveout's first words (read only; memory XNU does not own)");
-    fw = surveyCarveout(load, &loads);
-    note("carveout %#llx: %08x %08x %08x %08x %08x %08x %08x %08x: %s", (unsigned long long)kCarveout, fw.words[0], fw.words[1],
-         fw.words[2], fw.words[3], fw.words[4], fw.words[5], fw.words[6], fw.words[7], carveoutVerdict(fw));
+    fw = surveyCarveout(load, &loads, gArgs.soc);
+    note("carveout %#llx: %08x %08x %08x %08x %08x %08x %08x %08x: %s", (unsigned long long)carveoutOf(gArgs.soc), fw.words[0],
+         fw.words[1], fw.words[2], fw.words[3], fw.words[4], fw.words[5], fw.words[6], fw.words[7], carveoutVerdict(fw));
   }
   char summary[240];
   summarize(c, r, m, summary, sizeof summary);
@@ -1926,7 +2179,7 @@ void Sm8750Video::run()
   for (uint32_t i = 1; gArgs.repeat && i <= gArgs.samples; ++i) {
     IOSleep(gArgs.repeat * 1000);
     unsigned again = 0;
-    const Clocks k = surveyClocks(load, gArgs.cc, &again);
+    const Clocks k = surveyClocks(load, gArgs.cc, &again, gArgs.soc);
     note("sample %u (+%u s): gcc ahb %08x axi0 %08x axi1 %08x; mvs0c gdsc %08x mvs0 gdsc %08x pll0 mode %08x mvs0 %08x", i, i * gArgs.repeat,
          k.gccAhb, k.gccAxi0, k.gccAxi1, k.mvs0cGdsc, k.mvs0Gdsc, k.pllMode, k.mvs0);
   }
@@ -1940,6 +2193,7 @@ void Sm8750Video::run()
 void Sm8750Video::bringup()
 {
   Options o;
+  o.soc = gArgs.soc;
   o.level = gArgs.level;
   o.cycles = gArgs.cycles;
   o.holdMs = gArgs.holdMs;

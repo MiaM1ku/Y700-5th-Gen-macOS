@@ -36,7 +36,7 @@ namespace rpmh {
 
 // --------------------------------------------------------------------------------------------------------------------- cmd-db
 constexpr uint32_t kMagic = 0x0c0330db, kDataOffset = 144, kEntryBytes = 24, kSlaves = 8;
-constexpr unsigned kSlaveArc = 3, kSlaveBcm = 5, kMaxLevels = 16;
+constexpr unsigned kSlaveArc = 3, kSlaveBcm = 5, kMaxLevels = 32;
 enum : int { kFound = 0, kNotCmdDb = -1, kNotFound = -2, kCorrupt = -3 };
 
 inline uint32_t le16(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; }
@@ -61,24 +61,26 @@ inline int find(const uint8_t *db, uint32_t bytes, const char *name, unsigned sl
   for (unsigned s = 0; s < kSlaves; ++s) {
     const uint8_t *h = db + 8 + 16 * s;
     const uint32_t id = le16(h), table = kDataOffset + le16(h + 2), data = kDataOffset + le16(h + 4), count = le16(h + 6);
-    if (!id) break;
+    if (!id || !count) continue;
     if (table > bytes || count > (bytes - table) / kEntryBytes || data > bytes) return kCorrupt;
     for (uint32_t n = 0; n < count; ++n) {
       const uint8_t *p = db + table + kEntryBytes * n;
       bool same = true;
       for (unsigned i = 0; i < 8 && same; ++i) same = p[i] == key[i];
       if (!same) continue;
+      const uint32_t addr = le32(p + 16);
+      if (!addr) continue;
       ++matches;
       e.slave = id;
-      e.addr = le32(p + 16);
+      e.addr = addr;
       e.auxLen = le16(p + 20);
       e.auxOffset = data + le16(p + 22);
     }
   }
   if (!matches) return kNotFound;
+  *out = e;
   if (matches != 1 || e.slave != slave || (e.addr >> 16) != slave || (e.addr & 3) || e.auxOffset > bytes || e.auxLen > bytes - e.auxOffset)
     return kCorrupt;
-  *out = e;
   return kFound;
 }
 
@@ -87,26 +89,29 @@ struct Arc {
   uint16_t vlvl[kMaxLevels] = {};
   unsigned count = 0;   // usable levels (up to the zero padding)
 };
-inline int arc(const uint8_t *db, uint32_t bytes, const char *name, Arc *a)
+inline int arc(const uint8_t *db, uint32_t bytes, const char *name, Arc *a, Entry *diag = nullptr)
 {
   Entry e;
   const int rc = find(db, bytes, name, kSlaveArc, &e);
+  if (diag) *diag = e;
   if (rc) return rc;
   const uint32_t entries = e.auxLen / 2;
-  if (!entries || entries > kMaxLevels) return kCorrupt;
+  if (!entries) return kCorrupt;
   Arc out;
   out.addr = e.addr;
-  for (uint32_t i = 0; i < entries; ++i) out.vlvl[i] = uint16_t(le16(db + e.auxOffset + 2 * i));
+  const uint32_t scan = entries < kMaxLevels ? entries : kMaxLevels;
+  for (uint32_t i = 0; i < scan; ++i) out.vlvl[i] = uint16_t(le16(db + e.auxOffset + 2 * i));
   out.count = 1;
-  while (out.count < entries && out.vlvl[out.count]) ++out.count;   // hlvl 0 may be 0 (off); later zeros are padding
-  if (out.count < 2) return kCorrupt;                                 // a dummy ARC: nothing to vote
+  while (out.count < scan && out.vlvl[out.count]) ++out.count;   // hlvl 0 may be 0 (off); later zeros are padding
+  if (out.count < 2) return kCorrupt;                            // a dummy ARC: nothing to vote
   *a = out;
   return kFound;
 }
-inline int bcm(const uint8_t *db, uint32_t bytes, const char *name, uint32_t *addr)
+inline int bcm(const uint8_t *db, uint32_t bytes, const char *name, uint32_t *addr, Entry *diag = nullptr)
 {
   Entry e;
   const int rc = find(db, bytes, name, kSlaveBcm, &e);
+  if (diag) *diag = e;
   if (rc) return rc;
   *addr = e.addr;
   return kFound;
@@ -146,12 +151,12 @@ struct TcsResult {
 };
 
 template <class O>
-bool wrChecked(O &ops, uint32_t reg, uint32_t value, const char *what, TcsResult *r)
+bool wrChecked(O &ops, uint32_t reg, uint32_t value, const char *what, TcsResult *r, uint64_t rscBase = kRscDrv2)
 {
-  ops.wr(kRscDrv2 + reg, value, what);
+  ops.wr(rscBase + reg, value, what);
   uint32_t seen = 0;
   for (unsigned i = 0; i < kReadbackTries; ++i) {
-    if ((seen = ops.rd(kRscDrv2 + reg)) == value) return true;
+    if ((seen = ops.rd(rscBase + reg)) == value) return true;
     ops.hw.delayUs(1);
   }
   r->badReg = reg;
@@ -170,11 +175,12 @@ inline bool commandOk(const Cmd &c)
 
 // Holding the DRV-2 lock: one request of n commands through an idle ACTIVE TCS. 0, or kErrRpmh with r->step where it stopped.
 template <class O>
-int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRscActiveTcs], TcsResult *r)
+int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRscActiveTcs], TcsResult *r,
+                   uint64_t rscBase = kRscDrv2)
 {
   r->step = kTcsHardware;
-  r->id = ops.rd(kRscDrv2 + kRscId);
-  r->config = ops.rd(kRscDrv2 + kRscConfig);
+  r->id = ops.rd(rscBase + kRscId);
+  r->config = ops.rd(rscBase + kRscConfig);
   const uint32_t major = (r->id >> 16) & 0xffu, ntcs = (r->config >> (6 * kDrvId)) & 0x3fu, ncmd = (r->config >> 27) & 0x1fu;
   if ((major != 2 && major != 3) || ntcs < kRscActiveTcs || ntcs > 16 || ncmd < 3 || ncmd > 16 || n > ncmd) return kErrRpmh;
   const Layout l = layoutFor(r->id);
@@ -182,8 +188,8 @@ int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool 
   unsigned slot = kRscActiveTcs;
   for (unsigned t = 0; t < kRscActiveTcs && slot == kRscActiveTcs; ++t) {
     const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
-    if (stuck[t] || ops.rd(kRscDrv2 + b + l.control) || ops.rd(kRscDrv2 + b + l.enable) || ops.rd(kRscDrv2 + b + l.wait) ||
-        (ops.rd(kRscDrv2 + kIrqStatus) & (1u << t)) || ops.rd(kRscDrv2 + b + l.status) != 1) {
+    if (stuck[t] || ops.rd(rscBase + b + l.control) || ops.rd(rscBase + b + l.enable) || ops.rd(rscBase + b + l.wait) ||
+        (ops.rd(rscBase + kIrqStatus) & (1u << t)) || ops.rd(rscBase + b + l.status) != 1) {
       r->busy |= 1u << t;
       continue;
     }
@@ -193,27 +199,29 @@ int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool 
   r->tcs = slot;
   const uint32_t base = kRscTcsBlock + slot * kRscTcsStride, bit = 1u << slot, all = (1u << n) - 1;
   r->step = kTcsProgram;
-  const uint32_t irq = r->irqEnable = ops.rd(kRscDrv2 + kIrqEnable);
-  bool ok = wrChecked(ops, kIrqEnable, irq & ~bit, "rsc IRQ_ENABLE: this TCS masked", r);
+  const uint32_t irq = r->irqEnable = ops.rd(rscBase + kIrqEnable);
+  bool ok = wrChecked(ops, kIrqEnable, irq & ~bit, "rsc IRQ_ENABLE: this TCS masked", r, rscBase);
   for (unsigned i = 0; ok && i < n; ++i) {
     const uint32_t at = base + l.msgid + i * l.stride;
-    ok = wrChecked(ops, at, kMsgIdWrite, "rsc MSGID: write, response required", r) &&
-         wrChecked(ops, at + 4, cmds[i].addr, "rsc ADDR", r) && wrChecked(ops, at + 8, cmds[i].data, "rsc DATA", r);
+    ok = wrChecked(ops, at, kMsgIdWrite, "rsc MSGID: write, response required", r, rscBase) &&
+         wrChecked(ops, at + 4, cmds[i].addr, "rsc ADDR", r, rscBase) &&
+         wrChecked(ops, at + 8, cmds[i].data, "rsc DATA", r, rscBase);
   }
-  ok = ok && wrChecked(ops, base + l.wait, waitMask, "rsc WAIT_FOR_CMPL", r) && wrChecked(ops, base + l.enable, all, "rsc CMD_ENABLE", r) &&
-       wrChecked(ops, base + l.control, kAmcEnable, "rsc CONTROL: AMC mode", r);
+  ok = ok && wrChecked(ops, base + l.wait, waitMask, "rsc WAIT_FOR_CMPL", r, rscBase) &&
+       wrChecked(ops, base + l.enable, all, "rsc CMD_ENABLE", r, rscBase) &&
+       wrChecked(ops, base + l.control, kAmcEnable, "rsc CONTROL: AMC mode", r, rscBase);
   int rc = ok ? kOk : kErrRpmh;
   if (ok) {
-    ops.wr(kRscDrv2 + base + l.control, kAmcEnable | kAmcTrigger, "rsc CONTROL: AMC mode + trigger");
+    ops.wr(rscBase + base + l.control, kAmcEnable | kAmcTrigger, "rsc CONTROL: AMC mode + trigger");
     r->step = kTcsPoll;
     rc = kErrRpmh;
     for (unsigned p = 0; p < kCompletePolls; ++p) {
       ops.hw.sleepMs(1);
       r->polls = p + 1;
-      r->status = ops.rd(kRscDrv2 + base + l.status);
+      r->status = ops.rd(rscBase + base + l.status);
       bool done = r->status == 1;
       for (unsigned i = 0; i < n; ++i) {
-        const uint32_t v = ops.rd(kRscDrv2 + base + l.msgid + 12 + i * l.stride);
+        const uint32_t v = ops.rd(rscBase + base + l.msgid + 12 + i * l.stride);
         r->cmdStatus[i] = v;
         done = done && v != 0xffffffffu && (v & kCmdComplete) == kCmdComplete;
       }
@@ -228,19 +236,21 @@ int transactLocked(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool 
     }
   }
   r->step = kTcsCleanup;
-  if (!wrChecked(ops, base + l.control, kAmcEnable, "rsc CONTROL: trigger off", r) ||
-      !wrChecked(ops, base + l.control, 0, "rsc CONTROL: AMC mode off", r) || !wrChecked(ops, base + l.enable, 0, "rsc CMD_ENABLE: none", r) ||
-      !wrChecked(ops, base + l.wait, 0, "rsc WAIT_FOR_CMPL: none", r))
+  if (!wrChecked(ops, base + l.control, kAmcEnable, "rsc CONTROL: trigger off", r, rscBase) ||
+      !wrChecked(ops, base + l.control, 0, "rsc CONTROL: AMC mode off", r, rscBase) ||
+      !wrChecked(ops, base + l.enable, 0, "rsc CMD_ENABLE: none", r, rscBase) ||
+      !wrChecked(ops, base + l.wait, 0, "rsc WAIT_FOR_CMPL: none", r, rscBase))
     return kErrRpmh;
-  ops.wr(kRscDrv2 + kIrqClear, bit, "rsc IRQ_CLEAR: this TCS");
-  const uint32_t now = ops.rd(kRscDrv2 + kIrqEnable);
-  if (!wrChecked(ops, kIrqEnable, (now & ~bit) | (irq & bit), "rsc IRQ_ENABLE: as it was", r)) return kErrRpmh;
+  ops.wr(rscBase + kIrqClear, bit, "rsc IRQ_CLEAR: this TCS");
+  const uint32_t now = ops.rd(rscBase + kIrqEnable);
+  if (!wrChecked(ops, kIrqEnable, (now & ~bit) | (irq & bit), "rsc IRQ_ENABLE: as it was", r, rscBase)) return kErrRpmh;
   if (rc == kOk) r->step = kTcsDone;
   return rc;
 }
 
 template <class O>
-int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRscActiveTcs], TcsResult *r)
+int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRscActiveTcs], TcsResult *r,
+         uint64_t rscBase = kRscDrv2)
 {
   *r = TcsResult{};
   if (!n || n > kMaxCommands || !waitMask || (waitMask & ~((1u << n) - 1))) return kErrArgument;
@@ -249,6 +259,7 @@ int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRsc
 #ifdef KERNEL
   (void)ops;
   (void)stuck;
+  (void)rscBase;
   sm8750_rpmh_cmd batch[kMaxCommands];
   for (unsigned i = 0; i < n; ++i) batch[i] = {cmds[i].addr, cmds[i].data, (waitMask >> i) & 1u};
   r->step = kTcsProgram;
@@ -262,7 +273,7 @@ int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRsc
 #else
   r->step = kTcsLock;
   if (!ops.hw.drv2Take(&r->lockWaits)) return kErrRpmh;
-  const int rc = transactLocked(ops, cmds, n, waitMask, stuck, r);
+  const int rc = transactLocked(ops, cmds, n, waitMask, stuck, r, rscBase);
   ops.hw.drv2Give();
   return rc;
 #endif
@@ -274,14 +285,19 @@ struct Resources {
   uint32_t mm1 = 0;
   int error = kNotCmdDb;
   const char *missing = nullptr;
+  uint32_t magic = 0, dbBytes = 0;
+  Entry failedEntry;
 };
 inline Resources resources(const uint8_t *db, uint32_t bytes)
 {
   Resources r;
-  int rc = arc(db, bytes, kArcMxc, &r.mxc);
-  if (rc) r.missing = kArcMxc;
-  if (!rc && (rc = arc(db, bytes, kArcMmcx, &r.mmcx))) r.missing = kArcMmcx;
-  if (!rc && (rc = bcm(db, bytes, kBcmMm1, &r.mm1))) r.missing = kBcmMm1;
+  r.dbBytes = bytes;
+  r.magic = (db && bytes >= 8) ? le32(db + 4) : 0u;
+  Entry diag;
+  int rc = arc(db, bytes, kArcMxc, &r.mxc, &diag);
+  if (rc) { r.missing = kArcMxc; r.failedEntry = diag; }
+  if (!rc && (rc = arc(db, bytes, kArcMmcx, &r.mmcx, &diag))) { r.missing = kArcMmcx; r.failedEntry = diag; }
+  if (!rc && (rc = bcm(db, bytes, kBcmMm1, &r.mm1, &diag))) { r.missing = kBcmMm1; r.failedEntry = diag; }
   if (!rc && (r.mxc.addr == r.mmcx.addr || r.mm1 == r.mxc.addr || r.mm1 == r.mmcx.addr)) {
     rc = kCorrupt;
     r.missing = "distinct addresses";
@@ -298,6 +314,7 @@ inline Resources resources(const uint8_t *db, uint32_t bytes)
 // The Hw adds: volatile uint32_t *mmWords() (sm8750_mm_votes), volatile uint32_t *mmLock() (sm8750_mm_votes_owner).
 struct Votes {
   uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX is never voted or lowered below this (sm8750-video-mmcx-floor)
+  uint64_t rscBase = kRscDrv2;              // host-test DRV-2 MMIO base (kernel uses sm8750_rpmh_write_batch)
   bool mm1On = false;                       // the video core's own MM1 need
   bool stuck[kRscActiveTcs] = {};
   uint32_t requests = 0, unchanged = 0;
@@ -329,7 +346,7 @@ struct MmContext {
     Cmd out[SM8750_MM_RESOURCES];
     for (unsigned i = 0; i < n && i < SM8750_MM_RESOURCES; ++i) out[i] = {cmds[i].addr, cmds[i].data};
     ++k.v->requests;
-    return send(*k.ops, out, n, (1u << n) - 1, k.v->stuck, &k.v->last) ? -1 : 0;
+    return send(*k.ops, out, n, (1u << n) - 1, k.v->stuck, &k.v->last, k.v->rscBase) ? -1 : 0;
   }
   static void sleepMs(void *c, uint32_t ms) { static_cast<MmContext *>(c)->ops->hw.sleepMs(ms); }
   static void report(void *c, uint32_t event, uint32_t a, uint32_t b)
@@ -377,12 +394,12 @@ int railsLevel(O &ops, const Resources &res, Votes &v, uint32_t mxcVlvl, uint32_
     ops.hw.note("rpmh: rails opp: nothing sent (%s)", m.error == Sm8750MmBusy ? "the shared vote lock stayed held" : "no level or address");
   return rc;
 }
-// The rails for a powered core: MXC to svs, MMCX to max(low_svs, floor), one TCS, only what changes. 0 or kErrRpmh.
+// The rails for a powered core: MXC to mxcNeed, MMCX to max(mmcxNeed, floor), one TCS, only what changes. 0 or kErrRpmh.
 template <class O>
-int railsUp(O &ops, const Resources &res, Votes &v)
+int railsUp(O &ops, const Resources &res, Votes &v, uint32_t mxcNeed = kMxcNeed, uint32_t mmcxNeed = kMmcxNeed)
 {
   if (res.error) return kErrRpmh;
-  const uint32_t need[SM8750_MM_RESOURCES] = {kMxcNeed, kMmcxNeed, 0};
+  const uint32_t need[SM8750_MM_RESOURCES] = {mxcNeed, mmcxNeed, 0};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
   const Sm8750MmVotes &m = v.mm;
   if (m.count)

@@ -65,14 +65,15 @@ inline bool samePin(const uint8_t a[32], const uint8_t b[32])
 }
 
 // The image's place in the carveout: every loadable segment fits (relocatable images by their span from the lowest address).
-inline const char *imageVerdict(const QcomMdtImage &m, unsigned *loadable)
+inline const char *imageVerdict(const QcomMdtImage &m, unsigned *loadable, uint64_t carveout = kCarveout,
+                                uint64_t carveoutBytes = kCarveoutBytes)
 {
   *loadable = 0;
-  if (m.relocatable && qcom_mdt_span(&m) > kCarveoutBytes) return "the image's span is larger than the 8 MiB carveout";
+  if (m.relocatable && qcom_mdt_span(&m) > carveoutBytes) return "the image's span is larger than the 8 MiB carveout";
   for (unsigned i = 0; i < m.count; ++i) {
     if (!m.segment[i].load) continue;
     uint64_t at = 0;
-    if (qcom_mdt_place(&m, i, kCarveout, kCarveoutBytes, &at)) return "a segment lies outside the carveout or the file";
+    if (qcom_mdt_place(&m, i, carveout, carveoutBytes, &at)) return "a segment lies outside the carveout or the file";
     ++*loadable;
   }
   return *loadable ? nullptr : "no loadable segment";
@@ -108,8 +109,10 @@ class Firmware {
   Firmware(O &ops, FwState &st) : ops(ops), st(st) {}
   O &ops;
   FwState &st;
+  SocProfile soc = SocProfile::Sm8750;
   int stopAt = 0;
-  // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
+  // The pin (SM8750 checks the pinned size/SHA-256; SM8850 user-extracted vpu40_2v.mbn uses pinBytes=0 and relies on
+  // Qualcomm TrustZone PAS 9 cryptographic authentication unless a caller sets an explicit pin).
   uint64_t pinBytes = kFirmwareBytes;
   const uint8_t *pinSha = kFirmwareSha256;
 
@@ -130,7 +133,7 @@ class Firmware {
     uint64_t size = 0;
     const int rc = hw.fwRead(&bytes, &size);
     if (rc || !bytes) {
-      hw.note("firmware: %s not loaded (error %d)", kFirmwareFsPath, rc);
+      hw.note("firmware: %s not loaded (error %d)", soc == SocProfile::Sm8850 ? sm8850::kFirmwareFsPaths[0] : kFirmwareFsPath, rc);
       return fail(kStepFwFile, kErrFwFile);
     }
     st.size = size;
@@ -144,19 +147,23 @@ class Firmware {
   int check(const uint8_t *bytes, uint64_t size)
   {
     auto &hw = ops.hw;
+    const uint64_t carve = carveoutOf(soc), carveBytes = carveoutBytesOf(soc);
     hw.stage(kStepFwPin, "the pin: size and SHA-256");
     hw.sha256(bytes, size, st.sha);
-    const bool match = size == pinBytes && samePin(st.sha, pinSha);
+    const bool enforcePin = (soc != SocProfile::Sm8850) || (pinBytes != 0);
+    const bool match = enforcePin ? (size == pinBytes && samePin(st.sha, pinSha)) : (size > 0 && size <= carveBytes);
     st.pinOk = match ? 1 : -1;
     hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
             st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
-            match ? "the pinned vpu35_4v.mbn" : "NOT the pinned file: refused");
+            !enforcePin ? (match ? "user-extracted vpu40_2v.mbn (TZ PAS 9 auth)" : "invalid size for carveout: refused")
+                        : (match ? (soc == SocProfile::Sm8850 ? "the pinned vpu40_2v.mbn" : "the pinned vpu35_4v.mbn")
+                                 : "NOT the pinned file: refused"));
     if (!match) return fail(kStepFwPin, kErrFwPin);
     if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
     hw.stage(kStepFwParse, "the image's headers");
     MemFile f = {bytes, size};
     const int parsed = qcom_mdt_parse(&st.mdt, size, sm8750VideoMemRead, &f);
-    const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
+    const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable, carve, carveBytes);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
     st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
     hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
@@ -193,24 +200,25 @@ class Firmware {
   int held(const uint8_t *bytes, uint64_t size, uint64_t phys)
   {
     auto &hw = ops.hw;
+    const uint64_t carve = carveoutOf(soc), carveBytes = carveoutBytesOf(soc);
     hw.stage(kStepPasInit, "PAS init_image(9)");
     if (hw.scmPasInit(phys)) return fail(kStepPasInit, kErrScm);
     st.initDone = true;
     if (stopAt == kStepPasInit) return fail(kStepPasInit, kErrStopped);
-    uint64_t region = kCarveoutBytes;
+    uint64_t region = carveBytes;
     if (st.mdt.relocatable) {
       hw.stage(kStepPasMemSetup, "PAS mem_setup(9, the carveout, the span)");
-      if (hw.scmPasMemSetup(kCarveout, st.span)) return fail(kStepPasMemSetup, kErrScm);
+      if (hw.scmPasMemSetup(carve, st.span)) return fail(kStepPasMemSetup, kErrScm);
       region = st.span;
     }
     hw.stage(kStepPasSegments, "the segments into the carveout");
-    volatile uint8_t *to = hw.carveoutMap(kCarveout, region);
+    volatile uint8_t *to = hw.carveoutMap(carve, region);
     if (!to) return fail(kStepPasSegments, kErrNoMemory);
     st.stored = 0;
     for (unsigned i = 0; i < st.mdt.count; ++i) {
       const QcomMdtSegment &s = st.mdt.segment[i];
       uint64_t at = 0;
-      if (!s.load || qcom_mdt_place(&st.mdt, i, kCarveout, region, &at)) continue;
+      if (!s.load || qcom_mdt_place(&st.mdt, i, carve, region, &at)) continue;
       if (s.file_size) storeOut(to + at, bytes + s.file_offset, s.file_size);
       if (s.memory_size > s.file_size) zeroOut(to + at + s.file_size, s.memory_size - s.file_size);
       st.stored += s.file_size;
@@ -219,14 +227,19 @@ class Firmware {
     hw.barrier();
     hw.carveoutUnmap();
     hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
-            (unsigned long long)st.stored, (unsigned long long)kCarveout, (unsigned long long)region);
+            (unsigned long long)st.stored, (unsigned long long)carve, (unsigned long long)region);
     if (stopAt == kStepPasSegments) return fail(kStepPasSegments, kErrStopped);
     hw.stage(kStepPasAuth, "PAS auth_and_reset(9)");
     if (hw.scmPasAuth()) return fail(kStepPasAuth, kErrScm);
     st.loaded = true;
     if (stopAt == kStepPasAuth) return fail(kStepPasAuth, kErrStopped);
     hw.stage(kStepMpVideoVar, "MP_VIDEO_VAR: the content-protection ranges");
-    if (hw.scmMpVideoVar(kCpStart, kCpSize, kCpNonPixelStart, kCpNonPixelSize)) return fail(kStepMpVideoVar, kErrScm);
+    if (soc == SocProfile::Sm8850) {
+      for (const auto &cp : sm8850::kCpRanges)
+        if (hw.scmMpVideoVar(cp.start, cp.size, cp.nonPixelStart, cp.nonPixelSize)) return fail(kStepMpVideoVar, kErrScm);
+    } else {
+      if (hw.scmMpVideoVar(kCpStart, kCpSize, kCpNonPixelStart, kCpNonPixelSize)) return fail(kStepMpVideoVar, kErrScm);
+    }
     return kOk;
   }
 

@@ -914,6 +914,79 @@ void testV11DecodeToEncodeDynamicArenaLifecycle()
   std::printf("enc_host: V11 5x decode->encode->loopback dynamic arena lifecycle PASS\n");
 }
 
+struct MockOwnerSm8850 : MockOwner<MockHwCached> {
+  struct Sm8850Ops {
+    uint32_t intrStatus = 0;
+    mutable uint64_t lastRdPa = 0;
+    uint32_t rd(uint64_t pa) const
+    {
+      lastRdPa = pa;
+      return pa == sm8850::kIris + kWrapperIntrStatus ? intrStatus : 0u;
+    }
+  } ops;
+  SocProfile socProfile() const { return SocProfile::Sm8850; }
+};
+
+void testVpu4EncGeometryAndSession()
+{
+  // 1. VPU 4.0 (2-pipe) encoder geometry across AVC, HEVC 8-bit, and HEVC 10-bit fits in 256 MiB arena.
+  const struct { uint32_t w, h; bool hevc; uint32_t depth; } specs[] = {
+    {1920, 1080, false, 8},
+    {3840, 2160, false, 8},
+    {1920, 1080, true, 8},
+    {3840, 2160, true, 8},
+    {1920, 1080, true, 10},
+    {3840, 2160, true, 10},
+  };
+  for (const auto &s : specs) {
+    EncGeometry g4, g35;
+    assert(g4.configure(s.w, s.h, false, false, s.hevc, s.depth, true));
+    assert(g35.configure(s.w, s.h, false, false, s.hevc, s.depth, false));
+    assert(g4.vpu4x && g4.pipes == 2 && !g35.vpu4x && g35.pipes == 4);
+    assert(g4.line > 0u && g4.line != g35.line);
+    Layout l;
+    assert(populateEncLayout(l, g4) && l.arenaBytes() <= kAvcArenaBytes);
+  }
+  // 2. Scripted SM8850 EncSession verifies HFI_PROP_PIPE == 2, MAX_B_FRAMES == 0, and SM8850 watchdog base 0x020b000c.
+  MockOwnerSm8850 owner;
+  Layout layout;
+  EncSession<MockOwnerSm8850> enc(owner, layout);
+  EncParams p;
+  p.hevc = true;
+  p.bitDepth = 10;
+  p.width = 320;
+  p.height = 240;
+  p.profile = 2;
+  p.level = 4;
+  assert(enc.start(0x56368850u, p) == 0);
+  assert(enc.geom.vpu4x && enc.geom.pipes == 2u);
+  bool sawPipe2 = false, sawMaxB0 = false;
+  for (const auto &pkt : owner.seen) {
+    if (pkt.type == enc_hfi::kPropPipe) {
+      assert(pkt.words.size() == 1 && pkt.words[0] == 2u);
+      sawPipe2 = true;
+    }
+    if (pkt.type == enc_hfi::kPropMaxBFrames) {
+      assert(pkt.words.size() == 1 && pkt.words[0] == 0u);
+      sawMaxB0 = true;
+    }
+  }
+  assert(sawPipe2 && sawMaxB0);
+  uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
+  assert(enc.acquireInput(idx, dst, cap) == 0);
+  memset(dst, 0x55, enc.geom.raw);
+  assert(enc.submitInput(idx, 8850, true) == 0);
+  assert(enc.pump() == 0);
+  EncOutput out;
+  assert(enc.popOutput(out) && out.bytes == 64 && out.token == 8850);
+  assert(enc.releaseOutput(out.index) == 0);
+  assert(owner.ops.lastRdPa == sm8850::kIris + kWrapperIntrStatus);
+  owner.ops.intrStatus = kWrapperIntrA2hWd;
+  assert(enc.pump() == kErrWatchdog);
+  owner.ops.intrStatus = 0;
+  std::printf("enc_host: SM8850 Iris VPU 4.0 (2-pipe, HEVC10, watchdog 0x020b000c) PASS\n");
+}
+
 } // namespace
 
 int main()
@@ -929,6 +1002,7 @@ int main()
   testSubpacketCountUnderrun();
   testBackpressureAndErrorPaths();
   testV11DecodeToEncodeDynamicArenaLifecycle();
+  testVpu4EncGeometryAndSession();
   std::printf("enc_host: ALL PASS\n");
   return 0;
 }

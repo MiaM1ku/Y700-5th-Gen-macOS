@@ -345,6 +345,92 @@ static void testCarveout()
   CHECK(std::strstr(carveoutVerdict(surveyCarveout([&](uint64_t pa) { return soc.load(pa); }, &loads)), "ELF"));
 }
 
+static void testSm8850Survey()
+{
+  // 1. GCC AHB off on SM8850: only SM8850's 4 GCC words (0x32004/0x32018/0x3202c/0x32040), 0 VIDEO_CC, 0 Iris.
+  {
+    Soc soc;
+    soc.set(kGcc + sm8850::kGccVideoAhb, 0x80000000u);
+    unsigned loads = 0;
+    auto ld = [&](uint64_t pa) { return soc.load(pa); };
+    const Clocks c = surveyClocks(ld, 1, &loads, SocProfile::Sm8850);
+    const Core r = surveyCore(c, ld, &loads);
+    CHECK(c.soc == SocProfile::Sm8850 && !c.ccRead && !c.controller && !r.controllerRead);
+    CHECK(loads == 4 && soc.loads.size() == 4);
+    CHECK(soc.loaded(kGcc + sm8850::kGccVideoAhb) && soc.loaded(kGcc + sm8850::kGccVideoAxi0) &&
+          soc.loaded(kGcc + sm8850::kGccVideoAxi1) && soc.loaded(kGcc + sm8850::kGccVideoXo));
+    CHECK(soc.in(sm8850::kVideoCc, sm8850::kVideoCcBytes) == 0 && soc.in(sm8850::kIris, sm8850::kIrisBytes) == 0);
+    CHECK(coreState(c, r) == CoreState::cold);
+  }
+  // 2. Controller on (PLL0 360 MHz, PLL1 480 MHz -> mvs0 240 MHz OPP 0) + EFUSE monitor, codec off -> 0 VCODEC idle reads.
+  {
+    Soc soc;
+    for (uint32_t o : {sm8850::kGccVideoAhb, sm8850::kGccVideoXo, sm8850::kGccVideoAxi0, sm8850::kGccVideoAxi1})
+      soc.set(kGcc + o, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll0, 0x80000007u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll0 + kPllOpmode, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll0 + kPllL, sm8850::kPll0DefaultL | sm8850::kPllCalL);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll0 + kPllAlpha, sm8850::kPll0DefaultAlpha);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll1, 0x80000007u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll1 + kPllOpmode, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll1 + kPllL, sm8850::kPll123DefaultL | sm8850::kPllCalL);
+    soc.set(sm8850::kVideoCc + sm8850::kCcPll1 + kPllAlpha, sm8850::kPll123DefaultAlpha);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0cRcg + 4, sm8850::kMvs0cCfgRun);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Rcg + 4, sm8850::kMvs0CfgRun);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0cGdsc, 0x80000000u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0cClk, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Gdsc, 0x00000002u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Clk, 0x80000000u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, 0x80000000u);
+    soc.set(sm8850::kIris + kWrapperHwVersion, 0x40000000u);
+    soc.set(sm8850::kIris + sm8850::kWrapperEfuseMonitor, 0x08000000u);
+    unsigned loads = 0;
+    auto ld = [&](uint64_t pa) { return soc.load(pa); };
+    const Clocks c = surveyClocks(ld, 1, &loads, SocProfile::Sm8850);
+    const Core r = surveyCore(c, ld, &loads);
+    CHECK(c.ccRead && c.controller && !c.codec && r.controllerRead && !r.codecRead);
+    CHECK(mvs0cHz(c) == 360000000ull && mvs0Hz(c) == 240000000ull);
+    CHECK(oppIndex(mvs0Hz(c), SocProfile::Sm8850) == 0);
+    CHECK(oppIndex(533333334ull, SocProfile::Sm8850) == 4 && oppIndex(1000000000ull, SocProfile::Sm8850) == 7);
+    CHECK(r.hwVersion == 0x40000000u && r.efuseMonitor == 0x08000000u);
+    CHECK(!soc.loaded(sm8850::kIris + kVcodecIdleStatus) && !soc.loaded(sm8850::kIris + kCpuIcSoftInt));
+    CHECK(soc.noRepeats());
+    // Turn codec on -> reads exactly 2 VPP pipe idle words (0x70, 0x74), NOT 0x78/0x7c.
+    soc.loads.clear();
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Gdsc, 0x80000002u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Clk, 1u);
+    soc.set(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, 1u);
+    soc.set(sm8850::kIris + kVcodecIdleStatus, sm8850::kVpu4IdleBits);
+    soc.set(sm8850::kIris + kVcodecIdleStatus + 4, 0x1234u);
+    const Clocks c2 = surveyClocks(ld, 1, &loads, SocProfile::Sm8850);
+    const Core r2 = surveyCore(c2, ld, &loads);
+    CHECK(c2.codec && r2.codecRead && r2.idle[0] == sm8850::kVpu4IdleBits && r2.idle[1] == 0x1234u);
+    CHECK(soc.loaded(sm8850::kIris + kVcodecIdleStatus) && soc.loaded(sm8850::kIris + kVcodecIdleStatus + 4));
+    CHECK(!soc.loaded(sm8850::kIris + kVcodecIdleStatus + 8) && !soc.loaded(sm8850::kIris + kVcodecIdleStatus + 12));
+  }
+  // 3. SMMU scan captures both 0x1940..0x194f and 0x1a20..0x1a21; SM8850 carveout reads 0x9a600000.
+  {
+    SmmuModel m = smmuModel();
+    m.regs[0x810] = 0x80001a20u;
+    m.regs[0xc10] = 5u;
+    const SmmuSurvey s = surveySmmu(2, [&](uint32_t off) { return m.rd(off); }, SocProfile::Sm8850);
+    CHECK(!s.error && s.count == 2 && s.found[0].group == 2 && s.found[1].group == 4);
+    CHECK(std::strcmp(streamWord(s, 0x1a20u), "bank-on") == 0);
+    CHECK(std::strstr(routeVerdict(s, SocProfile::Sm8850), "already has an entry"));
+    SmmuModel clean = smmuModel();
+    clean.regs.erase(0x808);
+    const SmmuSurvey n = surveySmmu(2, [&](uint32_t off) { return clean.rd(off); }, SocProfile::Sm8850);
+    CHECK(n.count == 0 && std::strstr(routeVerdict(n, SocProfile::Sm8850), "no stream-match entry"));
+    Soc soc;
+    soc.set(sm8850::kCarveout, 0x464c457fu);
+    unsigned loads = 0;
+    const Carveout cv = surveyCarveout([&](uint64_t pa) { return soc.load(pa); }, &loads, SocProfile::Sm8850);
+    CHECK(loads == 8 && soc.loaded(sm8850::kCarveout) && !soc.loaded(kCarveout));
+    CHECK(std::strstr(carveoutVerdict(cv), "ELF"));
+  }
+}
+
 int main()
 {
   testGccOff();
@@ -357,6 +443,7 @@ int main()
   testCoreStates();
   testSmmu();
   testCarveout();
+  testSm8850Survey();
   if (failures) {
     std::printf("Sm8750Video host tests: %d failed\n", failures);
     return 1;

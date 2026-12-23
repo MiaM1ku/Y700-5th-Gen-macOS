@@ -266,6 +266,52 @@ static void multiCodecDynamicTests() {
     }
   }
 }
+static void vpu4GeometryTests() {
+  // SM8850 Iris VPU 4.0 (2 pipes, vpu4=true):
+  // - Persist: AVC 809472 (0xc5a00, +32*9728 ARP), HEVC 733440 (0xb3100), AV1 2021376 (0x1ed800, TB-323FU patch 0085),
+  //   VP9 18190080 (0x1158f00, 2x COMV + 6400 frame info).
+  // - Line: HEVC & VP9 10-bit OPB doubling (TB-323FU patches 0087 + 0111) strictly exceeds 8-bit line size.
+  // - HEVC 3840x2160 COMV & 10-bit QC10C DPB align height to 32 (matching 3840x2176 initCodec & Linux iris).
+  // - AV1 <=4K COMV adds +3 headroom matching stock Iris 4.0.
+  {
+    CodecGeometry gAvc4, gHevc8, gHevc10, gHevc10Aligned, gVp98, gVp910, gAv1_35, gAv1_40;
+    CHECK(gAvc4.configure(caps::CodecId::Avc, 1920, 1088, 8, true));
+    CHECK(gAvc4.persist == 0xc5a00u && gAvc4.line > 0u);
+    CHECK(gHevc8.configure(caps::CodecId::Hevc, 3840, 2160, 8, true));
+    CHECK(gHevc10.configure(caps::CodecId::Hevc, 3840, 2160, 10, true));
+    CHECK(gHevc10Aligned.configure(caps::CodecId::Hevc, 3840, 2176, 10, true));
+    CHECK(gHevc8.persist == 0xb3100u && gHevc10.persist == 0xb3100u);
+    CHECK(gHevc10.line > gHevc8.line); // TB-323FU patch 0111: 10-bit OPB doubled on VPU 4.0
+    CHECK(gHevc10.dpb == gHevc10Aligned.dpb && gHevc10.comvPerPicture == gHevc10Aligned.comvPerPicture);
+    CHECK(gHevc10.line <= gHevc10Aligned.line);
+    CHECK(gVp98.configure(caps::CodecId::Vp9, 3840, 2160, 8, true));
+    CHECK(gVp910.configure(caps::CodecId::Vp9, 3840, 2160, 10, true));
+    CHECK(gVp98.persist == 0x1158f00u && gVp910.persist == 0x1158f00u);
+    CHECK(gVp910.line > gVp98.line); // TB-323FU patch 0111: 10-bit VP9 OPB doubled on VPU 4.0
+    CHECK(gAv1_35.configure(caps::CodecId::Av1, 3840, 2160, 10, false));
+    CHECK(gAv1_40.configure(caps::CodecId::Av1, 3840, 2160, 10, true));
+    CHECK(gAv1_40.persist == 0x1ed800u && gAv1_40.persist == gAv1_35.persist + 16u * 9728u); // TB-323FU patch 0085
+    CHECK(gAv1_40.scratchBytes(1, 11) == gAv1_40.comvPerPicture * 14u); // <=4K Iris 4.0 +3 COMV headroom
+    CHECK(gAv1_40.line > 0u && gAv1_40.line < gAv1_35.line); // 2 pipes vs 4 pipes
+  }
+  // Full guard-paged arena layouts + SMMU walks for VPU 4.0 across all 4 codecs (8-bit and 10-bit).
+  const struct { caps::CodecId id; uint32_t w, h, d; } specs[] = {
+    {caps::CodecId::Avc, 1920, 1088, 8},
+    {caps::CodecId::Hevc, 1920, 1088, 10},
+    {caps::CodecId::Hevc, 3840, 2176, 10},
+    {caps::CodecId::Vp9, 3840, 2160, 8},
+    {caps::CodecId::Vp9, 3840, 2160, 10},
+    {caps::CodecId::Av1, 3840, 2160, 10},
+  };
+  for (const auto &s : specs) {
+    Layout l;
+    CHECK(l.initCodec(s.id, s.w, s.h, s.d, 0, true));
+    CHECK(l.general && l.geo.vpu4x && l.geo.numPipes == 2 && l.arenaBytes() <= kArenaBytes);
+    CHECK(l.find(Persist, 0) && l.find(Persist, 0)->capacity == l.geo.persist);
+    verifyLayout(l);
+    verifyArena(l);
+  }
+}
 int main() {
   for (const auto &v : vectors) {
     Layout l;
@@ -294,6 +340,7 @@ int main() {
   }
   hevcTests();
   multiCodecDynamicTests();
+  vpu4GeometryTests();
   std::printf("geometry: %s (%u failures)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

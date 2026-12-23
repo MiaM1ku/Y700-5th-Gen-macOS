@@ -48,22 +48,34 @@ struct Hardware {
   template<class Owner> void capture(Owner &o, bool sampleMmio = true) {
     startUs=o.hw.nowUs(); cc=sampleMmio&&o.power.ccReadable();
     controller=sampleMmio&&o.power.controllerReadable();queues=o.mem.uc!=nullptr;
+    const SocProfile soc = ownerSocProfile(o);
+    const uint64_t vcc = videoCcBaseOf(soc), iris = irisBaseOf(soc);
     if(cc) {
-      const uint32_t g[]={kGccVideoAhb,kGccVideoAxi0,kGccVideoAxi1};
-      const uint32_t c[]={kCcPll0,kCcMvs0Rcg,kCcMvs0Rcg+4,kCcMvs0cGdsc,kCcMvs0cGdsc+4,kCcMvs0Gdsc,kCcMvs0Gdsc+4,
-        kCcMvs0cClk,kCcMvs0cFreerun,kCcMvs0Clk,kCcMvs0Freerun,kCcMvs0Div};
+      const uint32_t g[]={kGccVideoAhb,kGccVideoAxi0,gccVideoAxi1Of(soc)};
       for(unsigned i=0;i<3;++i)gcc[i]=o.ops.rd(kGcc+g[i]);
-      for(unsigned i=0;i<12;++i)clock[i]=o.ops.rd(kVideoCc+c[i]);
+      if (soc == SocProfile::Sm8850) {
+        const uint32_t c[]={sm8850::kCcPll1,sm8850::kCcMvs0Rcg,sm8850::kCcMvs0Rcg+4,sm8850::kCcMvs0cGdsc,sm8850::kCcMvs0cGdsc+4,
+          sm8850::kCcMvs0Gdsc,sm8850::kCcMvs0Gdsc+4,sm8850::kCcMvs0cClk,sm8850::kCcMvs0cFreerun,sm8850::kCcMvs0Clk,
+          sm8850::kCcMvs0Freerun,sm8850::kCcPll0};
+        for(unsigned i=0;i<12;++i)clock[i]=o.ops.rd(vcc+c[i]);
+      } else {
+        const uint32_t c[]={kCcPll0,kCcMvs0Rcg,kCcMvs0Rcg+4,kCcMvs0cGdsc,kCcMvs0cGdsc+4,kCcMvs0Gdsc,kCcMvs0Gdsc+4,
+          kCcMvs0cClk,kCcMvs0cFreerun,kCcMvs0Clk,kCcMvs0Freerun,kCcMvs0Div};
+        for(unsigned i=0;i<12;++i)clock[i]=o.ops.rd(vcc+c[i]);
+      }
     }
     if(controller) {
       const uint32_t c[]={kCtrlInit,kCtrlStatus,kCorePowerStatus,kCoreClockConfig,kTzCpuStatus,kWrapperIntrStatus,
         kWrapperIntrMask,kH2xSoftIntEn,kCpuNocLpiCtl,kCpuNocLpiStatus,kAonVideoCtlNocLpiCtl,kAonVideoCtlNocLpiStatus};
-      for(unsigned i=0;i<12;++i)core[i]=o.ops.rd(kIris+c[i]);
+      for(unsigned i=0;i<12;++i)core[i]=o.ops.rd(iris+c[i]);
     }
     // Firmware may collapse MVS0 while the host's provisioned-state flags stay
     // set. Sample its live power bit before touching any codec-domain word.
     codec=controller&&o.power.codecReadable()&&(core[2]&kCorePowered);
-    if(codec)for(unsigned i=0;i<4;++i)idle[i]=o.ops.rd(kIris+kVcodecIdleStatus+4*i);
+    if(codec) {
+      const unsigned pipes = vppPipesOf(soc);
+      for(unsigned i=0;i<4;++i) idle[i] = i < pipes ? o.ops.rd(iris+kVcodecIdleStatus+4*i) : 0;
+    }
     if(queues) {
       o.hw.barrier();
       const uint32_t offsets[]={hfi::kQRead,hfi::kQWrite,hfi::kQDrop,hfi::kQRxReq,hfi::kQTxReq,hfi::kQSize};

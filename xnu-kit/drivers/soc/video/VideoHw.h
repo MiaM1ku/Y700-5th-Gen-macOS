@@ -287,4 +287,145 @@ constexpr uint32_t kUbwcMaxChannels = 8, kUbwcMalLength = 32, kUbwcHbb = 16, kUb
                    kUbwcBankSpreading = 1;
 constexpr uint32_t kIfaceqDefaultHeader = 0x0101;                   // IFACEQ_DFLT_QHDR
 
+// ============================================================================================================================
+// Runtime-selectable SoC profile: SM8750 (Iris VPU 3.5, 4-pipe) vs SM8850 / kaanapali / baldur (Iris VPU 4.0, 2-pipe).
+// Default stays Sm8750 so existing host tests remain unchanged; baldur-video=1 selects Sm8850 in kernel bring-up.
+// Every SM8850 constant is verified against boards/baldur/live-fdt.dtb, stock TB-323FU videocc-canoe.ko (qcom,canoe-videocc-v2),
+// and mainline Linux drivers/clk/qcom/{videocc,gcc}-kaanapali.c + drivers/media/platform/qcom/iris/ (read-only spec).
+// ============================================================================================================================
+enum class SocProfile : uint8_t { Sm8750 = 0, Sm8850 = 1 };
+
+namespace sm8850 {
+
+// Blocks (boards/baldur/live-fdt.dtb: qcom,vidc@2000000, clock-controller@20f0000, rsc@18900000/drv@2, video_region@9a600000).
+constexpr uint64_t kIris = 0x02000000;
+constexpr uint32_t kIrisBytes = 0xf0000;
+constexpr uint64_t kVideoCc = 0x020f0000;
+constexpr uint32_t kVideoCcBytes = 0x10000;
+constexpr uint64_t kRscDrv2 = 0x18920000;
+constexpr uint32_t kRscDrv2Bytes = 0x10000;
+constexpr uint64_t kCarveout = 0x9a600000;
+constexpr uint64_t kCarveoutBytes = 0x800000;
+constexpr unsigned kVppPipes = 2;
+
+// Non-secure SMMU streams on apps-smmu@15000000 (live-fdt.dtb non_secure_cb + non_secure_pixel_cb, mask 0, dma-coherent).
+constexpr unsigned kStreamCount = 4;
+constexpr uint16_t kStreams[kStreamCount] = {0x1940, 0x1943, 0x1944, 0x1a20};
+constexpr uint16_t kStreamAuxFirst = 0x1a20, kStreamAuxLast = 0x1a21;
+constexpr uint32_t kSmmuActlr = 0x103u; // live-fdt.dtb /soc/apps-smmu@15000000/qcom,actlr for 0x1940/0x1943/0x1944/0x1a20
+
+// GCC video branches (gcc-kaanapali.c: AHB 0x32004, AXI0 0x32018, AXI1 0x3202c, XO 0x32040).
+constexpr uint32_t kGccVideoAhb = 0x32004, kGccVideoAxi0 = 0x32018, kGccVideoAxi1 = 0x3202c, kGccVideoXo = 0x32040;
+
+// VIDEO_CC Taycan EKO_T (Lucid EVO ops) PLLs: PLL0->mvs0c, PLL1->mvs0, PLL2->mvs0b, PLL3->mvs0a.
+constexpr uint32_t kCcPll0 = 0x0000, kCcPll1 = 0x1000, kCcPll2 = 0x2000, kCcPll3 = 0x3000;
+constexpr uint32_t kPllCalL = 0x48u << 16;
+constexpr uint32_t kPllConfigCtl = 0x25c400e7u, kPllConfigCtlU = 0x0a8062e0u, kPllConfigCtlU1 = 0xf51dea20u;
+constexpr uint32_t kPllUserCtl = 0x00000008u, kPllUserCtlU = 0x00000002u;
+constexpr uint32_t kPll0DefaultL = 0x12u, kPll0DefaultAlpha = 0xc000u;   // 360 MHz (mvs0c / 1 = 360 MHz)
+constexpr uint32_t kPll123DefaultL = 0x19u, kPll123DefaultAlpha = 0x0u; // 480 MHz (mvs0/b/a / 2 = 240 MHz)
+
+// VIDEO_CC RCGs (videocc-kaanapali.c: hw_clk_ctrl = BIT(20) on mvs0/mvs0a/mvs0b/mvs0c).
+constexpr uint32_t kCcMvs0aRcg = 0x8000, kCcMvs0bRcg = 0x8018, kCcMvs0Rcg = 0x8030, kCcMvs0cRcg = 0x8048;
+constexpr uint32_t kCcAhbRcg = 0x8060, kCcXoRcg = 0x8194;
+constexpr uint32_t kRcgHwClkCtrl = 1u << 20;
+constexpr uint32_t kMvs0cCfgRun = kRcgHwClkCtrl | (1u << 8) | 1u;  // PLL0 / 1 (hid = 1)
+constexpr uint32_t kMvs0CfgRun = kRcgHwClkCtrl | (1u << 8) | 3u;   // PLL1/2/3 / 2 (hid = 3)
+
+// VIDEO_CC GDSCs & CFG3 DLY_ACCU_RED_SHIFTER_DONE offsets.
+constexpr uint32_t kCcMvs0aGdsc = 0x807c, kCcMvs0aCfg3 = 0x8088;
+constexpr uint32_t kCcMvs0Gdsc = 0x80a8, kCcMvs0Cfg3 = 0x80b4;
+constexpr uint32_t kCcVpp1Gdsc = 0x80f4, kCcVpp1Cfg3 = 0x8100;
+constexpr uint32_t kCcVpp0Gdsc = 0x8120, kCcVpp0Cfg3 = 0x812c;
+constexpr uint32_t kCcMvs0cGdsc = 0x814c, kCcMvs0cCfg3 = 0x8158;
+constexpr uint32_t kGdscWaitsCore = 2u << 20 | 2u << 16 | 6u << 12;
+constexpr uint32_t kGdscWaitsPipe = 2u << 20 | 2u << 16 | 0xfu << 12;
+constexpr uint32_t kAccuCfgMask = 0x1fu << 21;
+
+// VIDEO_CC CBCRs & probe spare.
+constexpr uint32_t kCcMvs0aClk = 0x8090, kCcMvs0aFreerun = 0x80a0;
+constexpr uint32_t kCcMvs0bClk = 0x80bc, kCcMvs0bFreerun = 0x80cc;
+constexpr uint32_t kCcMvs0Clk = 0x80d0, kCcMvs0Freerun = 0x80e0, kCcMvs0FreerunMem = 0x80e4;
+constexpr uint32_t kCcVpp1Clk = 0x8108, kCcVpp1Freerun = 0x8118;
+constexpr uint32_t kCcVpp0Clk = 0x8134, kCcVpp0Freerun = 0x8144;
+constexpr uint32_t kCcMvs0cClk = 0x8164, kCcMvs0cFreerun = 0x8174;
+constexpr uint32_t kCcAhbClk = 0x817c, kCcXoClk = 0x81ac, kCcTsXoClk = 0x81b0;
+constexpr uint32_t kCcMvs0Shift = 0x81b4, kCcMvs0cShift = 0x81b8, kCcSleepClk = 0x81bc;
+constexpr uint32_t kCcSpare9f24 = 0x9f24;
+
+// Iris VPU 4.0 core register additions (offsets from sm8850::kIris).
+constexpr uint32_t kAonNocResetSync = 0x1f008;       // AON_WRAPPER_MVP_NOC_RESET_SYNCRST
+constexpr uint32_t kApvBridgeSyncReset = 0xa0174;    // CPU_CS_APV_BRIDGE_SYNC_RESET
+constexpr uint32_t kWrapperEfuseMonitor = 0xb0008;   // WRAPPER_EFUSE_MONITOR
+constexpr uint32_t kEfuseDisableApv = 1u << 27;
+constexpr uint32_t kEfuseDisableVpp1 = 1u << 28;
+constexpr uint32_t kEfuseDisableVpp0 = 1u << 29;
+constexpr uint32_t kCoreClkHalt = 1u << 0, kApvClkHalt = 1u << 1;
+constexpr uint32_t kVpu4IdleBits = 0x7103u;
+constexpr uint32_t kMvpNocResetMask = 0x70103u;
+constexpr uint32_t kApvNocResetMask = 0x080200u;
+
+// TrustZone content protection ranges (iris_platform_kaanapali.h tz_cp_config_kaanapali).
+struct CpRange {
+  uint32_t start, size, nonPixelStart, nonPixelSize;
+};
+constexpr unsigned kCpRangeCount = 2;
+constexpr CpRange kCpRanges[kCpRangeCount] = {
+    {1u, 0u, 0x01000000u, 0x24800000u}, // VIDEO_REGION_VM0_SECURE_NP_ID
+    {5u, 0u, 0x25800000u, 0xda400000u}, // VIDEO_REGION_VM0_NONSECURE_NP_ID
+};
+
+// Operating points (ftbl_video_cc_mvs0_clk_src_canoe_v2 / videocc-kaanapali.c + DT iris_opp_table).
+constexpr uint32_t kMxcNeed = kVlvlLowSvs, kMmcxNeed = kVlvlLowSvs;
+constexpr uint32_t kOppMHz[8] = {240, 338, 420, 444, 533, 630, 800, 1000};
+struct VideoOpp {
+  uint32_t coreMHz;
+  uint32_t pll0L, pll0Alpha;   // mvs0c (div 1)
+  uint32_t pll123L, pll123Alpha; // mvs0/mvs0b/mvs0a (div 2, identical across tiers 0..3)
+  uint32_t mxcVlvl, mmcxVlvl;
+};
+constexpr unsigned kVideoOppCount = 4;
+constexpr VideoOpp kVideoOpps[kVideoOppCount] = {
+    {240, 0x12u, 0xc000u, 0x19u, 0x0000u, kVlvlLowSvs, kVlvlLowSvs}, // mvs0c 360, mvs0/b/a 240 (boot/idle)
+    {338, 0x1au, 0x6800u, 0x23u, 0x3555u, kVlvlLowSvs, kVlvlLowSvs}, // mvs0c 507, mvs0/b/a 338 (<= 1080p)
+    {533, 0x29u, 0xaaaau, 0x37u, 0x8555u, kVlvlNom, kVlvlNom},       // mvs0c 800, mvs0/b/a 533 (<= 4K)
+    {630, 0x39u, 0x8000u, 0x41u, 0xa000u, kVlvlTurbo, kVlvlTurbo},   // mvs0c 1104, mvs0/b/a 630 (> 4K)
+};
+
+// Runtime user-extracted firmware lookup paths (Android /vendor/firmware/vpu40_2v.mbn; never committed in git).
+constexpr const char *kFirmwareFsPaths[3] = {
+    "/Library/Firmware/BaldurVideo/vpu40_2v.mbn",
+    "/Library/Firmware/Sm8750Video/vpu40_2v.mbn",
+    "/Library/Firmware/qcom/kaanapali/lenovo/baldur/vpu40_2v.mbn",
+};
+
+}  // namespace sm8850
+
+inline uint64_t irisBaseOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kIris : kIris; }
+inline uint64_t videoCcBaseOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kVideoCc : kVideoCc; }
+inline uint64_t rscDrv2BaseOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kRscDrv2 : kRscDrv2; }
+inline uint64_t carveoutOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kCarveout : kCarveout; }
+inline uint64_t carveoutBytesOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kCarveoutBytes : kCarveoutBytes; }
+inline uint32_t gccVideoAxi1Of(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kGccVideoAxi1 : kGccVideoAxi1; }
+inline uint32_t gccVideoXoOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kGccVideoXo : kGccVideoXo; }
+inline unsigned vppPipesOf(SocProfile p) { return p == SocProfile::Sm8850 ? sm8850::kVppPipes : kVppPipes; }
+
+template <class T>
+const T &declConstRef();
+
+template <class T, class = void>
+struct HasSocProfile {
+  static constexpr bool value = false;
+};
+template <class T>
+struct HasSocProfile<T, decltype((void)declConstRef<T>().socProfile())> {
+  static constexpr bool value = true;
+};
+template <class T>
+inline SocProfile ownerSocProfile(const T &o)
+{
+  if constexpr (HasSocProfile<T>::value) return o.socProfile();
+  else return SocProfile::Sm8750;
+}
+
 }  // namespace sm8750video

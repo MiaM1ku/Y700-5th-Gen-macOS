@@ -1,0 +1,1275 @@
+From f955487aa1f60a7d38b650f6c0eca4961c647228 Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Wed, 23 Dec 2026 03:07:29 +0800
+Subject: [PATCH] baldur (SM8850): adapt PSCI cpuidle, s2idle, PDC, SPMI v8,
+ IPCC, LLCC, and PMK8850 RTC
+
+Adapt SM8750 PSCI cpuidle, s2idle, and PMIC RTC to SM8850 (kaanapali / baldur) verified against boards/baldur/live-fdt.dtb:
+
+- SPMI PMIC Arbiter v8 (qcom,canoe-spmi-pmic-arb) in sm8750_pm.c and machine_routines.c: chnl_map 0x0c403000 (PPID bits 11:0), bus0 owner 0x0c42a000, obsrvr 0x0c4c0000 (stride 0x20, 2048 APIDs), intr 0x0c8c0000 (64 words), chnls 0x0c900000 (stride 0x200, page-aligned map) with mandatory EE 0 owner + TYPE/SUBTYPE readback XPU gate before any write channel is returned.
+- PMK8850 hardware RTC (rtc@6100 PPID 0x061, sdam@7100 PPID 0x071): boot-time read via SPMI v8 observer (baldur-rtc=1 or sm8750-rtc=1), SM8850 default SDAM offset cell 0xbc (unclaimed in live-fdt, avoids board.toml USB trace 0x72), read-only diagnostic probe of 0xbc and 0x72 + SDAM_SIZE bounds check, PESetUTCTimeOfDay write-back guarded by EE 0 + XPU TYPE/SUBTYPE + empty/valid cell classification (never overwrites foreign non-zero SDAM cells), and read-only machdep.baldur_rtc sysctl.
+- PDC (qcom,canoe-pdc): spi_cfg 0x179600f0 (size 0xf4), full 24-entry qcom,pdc-ranges table, SPMI Bus0 pin 1 -> INTID 778, Hall GPIO 65 -> PDC pin 107 -> INTID 650.
+- IPCC (qcom,ipcc@1106000): phys 0x01106000, SPI 246 -> INTID 278.
+- LLCC (cache-controller@31800000): bank0 0x31800000, bcast_or 0x34800000, bcast_and 0x34c00000, kaanapali SCID 12 ISLAND1 res_ways 0x3ff / 1280 KiB, read-only by default (sm8750-llcc-early=0).
+- RPMh: do not map/read SM8750 GCC_DISP/DISPCC or SM8850 cam_rsc@0x09545000 on sleep entry; support rpmh-stats-v4 DDR stats magic scan within 0x400 SRAM.
+- TB323FU runtime cpuidle erratum: cap runtime cpuidle at level 1 (ret 0x00000004) unless baldur-cpuidle-allow-cluster=1, while preserving cl5/ss3 and OSI setup for s2idle.
+- Runtime-only WFI hold API (baldur_cpuidle_wfi_hold/release/count, sysctl machdep.baldur_cpuidle_wfi_holds, boot-arg baldur-cpuidle-usb-guard=1) for SM8850 USB OTG inbound transfer safety without blocking s2idle.
+- Boot-arg aliases baldur-cpuidle / baldur-s2idle / baldur-s2idle-state / baldur-rtc (all gated off by default) and baldur.<reason> wake reason prefix.
+---
+ bsd/dev/arm64/sysctl.c           |  30 ++++
+ iokit/Kernel/IOPMrootDomain.cpp  |   2 +-
+ osfmk/arm64/machine_routines.c   | 270 ++++++++++++++++++++++++++-----
+ osfmk/arm64/sm8750_ipcc.h        |   6 +-
+ osfmk/arm64/sm8750_pdc.h         | 127 +++++++++++----
+ osfmk/arm64/sm8750_pm.c          | 194 ++++++++++++++++++----
+ osfmk/arm64/sm8750_pm.h          |   8 +
+ osfmk/arm64/sm8750_pm_blockers.h |  14 +-
+ osfmk/arm64/sm8750_pm_policy.h   |  24 ++-
+ osfmk/arm64/sm8750_rpmh.h        |  22 ++-
+ osfmk/arm64/sm8750_rtc.h         |  59 ++++++-
+ 11 files changed, 630 insertions(+), 126 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index db199cd..cd4a9db 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -117,6 +117,7 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
+ extern size_t sm8750_cpuidle_format(char *buf, size_t len);
+ extern int sm8750_cpuidle_level(void);
+ extern int sm8750_cpuidle_set_level(int level);
++extern uint32_t baldur_cpuidle_wfi_hold_count(void);
+ 
+ static int
+ sysctl_sm8750_cpuidle SYSCTL_HANDLER_ARGS
+@@ -155,6 +156,35 @@ SYSCTL_PROC(_machdep, OID_AUTO, sm8750_cpuidle_level,
+     0, 0, sysctl_sm8750_cpuidle_level, "I",
+     "sm8750-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
+ 
++static int
++sysctl_baldur_cpuidle_wfi_holds SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int value = (int)baldur_cpuidle_wfi_hold_count();
++	return SYSCTL_OUT(req, &value, sizeof(value));
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, baldur_cpuidle_wfi_holds,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_baldur_cpuidle_wfi_holds, "I",
++    "baldur-cpuidle: active runtime WFI hold count (USB host OTG guard; s2idle unaffected)");
++
++extern size_t baldur_rtc_format(char *buf, size_t len);
++
++static int
++sysctl_baldur_rtc SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[384];
++	size_t n = baldur_rtc_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, baldur_rtc,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_baldur_rtc, "A",
++    "baldur-rtc: PMIC RTC counter, SDAM offset cell probe, and write-back state");
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t sm8750_sleep_format(char *buf, size_t len);
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 2f0cf33..ffdc2e1 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3425,7 +3425,7 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		if (sm8750_wake) {
+ 			const char *sm8750_reason = sm8750_s2idle_reason_name(sm8750_s2idle_last_reason());
+ 			char sm8750_name[48];
+-			snprintf(sm8750_name, sizeof(sm8750_name), "piano.%s", sm8750_reason);
++			snprintf(sm8750_name, sizeof(sm8750_name), "baldur.%s", sm8750_reason);
+ 			setProperty(kIOPMRootDomainWakeReasonKey, sm8750_name);
+ 			setProperty("sm8750-wake-reason", sm8750_reason);
+ 			claimSystemWakeEvent(this, kIOPMWakeEventSource, sm8750_name, NULL);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 6bbf0cc..dcd9392 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1110,6 +1110,13 @@ baldur_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+ #define SPMI_CNFG       0x0C42D000ULL
+ #define SPMI_OBSV       0x0C440000ULL
+ #define SPMI_CHNL       0x0C500000ULL
++/* SM8850 (baldur live-fdt qcom,canoe-spmi-pmic-arb) SPMI v8 Bus 0 regions */
++#define SPMI_V8_MAP     0x0C403000ULL
++#define SPMI_V8_OWNER0  0x0C42A000ULL
++#define SPMI_V8_OBSV    0x0C4C0000ULL
++#define SPMI_V8_CHNL    0x0C900000ULL
++#define SPMI_V8_STRIDE  0x200ULL
++#define SPMI_V8_MAX     2048u
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
+ 
+@@ -1132,6 +1139,30 @@ sm8750_spmi_wait(volatile uint32_t *status)
+ 	return false;
+ }
+ 
++/* Mandatory XPU safety gate: verify read-only TYPE/SUBTYPE (regs 0x04..0x05) match across obsv and chnl. */
++static bool
++sm8750_spmi_verify_chnl_kind(volatile uint32_t *obsv, volatile uint32_t *chnl)
++{
++	if (obsv == NULL || chnl == NULL) {
++		return false;
++	}
++	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	obsv[0] = (1u << 27) | (0x04u << 4) | 1u;
++	bool ob_ok = sm8750_spmi_wait(&obsv[2]);
++	uint32_t ob_lo = ob_ok ? obsv[6] : 0u;
++	bool ch_ok = false;
++	uint32_t ch_lo = 0u;
++	if (ob_ok) {
++		chnl[0] = (1u << 27) | (0x04u << 4) | 1u;
++		ch_ok = sm8750_spmi_wait(&chnl[2]);
++		ch_lo = ch_ok ? chnl[6] : 0u;
++	}
++	simple_unlock(&sm8750_spmi_lock);
++	const uint16_t ob_kind = (uint16_t)(ob_lo & 0xffffu);
++	const uint16_t ch_kind = (uint16_t)(ch_lo & 0xffffu);
++	return ob_ok && ch_ok && ob_kind != 0u && ob_kind == ch_kind;
++}
++
+ static int
+ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t **chnl_out, uint32_t *apid_out)
+ {
+@@ -1151,18 +1182,29 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	simple_unlock(&sm8750_spmi_lock);
+ 
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+-	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+-	if (core == NULL || cnfg == NULL) {
++	if (core == NULL) {
+ 		return -1;
+ 	}
+-	uint32_t version = core[0], count = core[1] & 0x7ff;
+-	if ((version >> 28) != 7 || count == 0 || count > 1024) {
++	uint32_t version = core[0], feat = core[1];
++	bool v8 = (version >> 28) >= 8u;
++	uint32_t count = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
++	uint32_t max_apids = v8 ? SPMI_V8_MAX : 1024u;
++	if ((!v8 && (version >> 28) != 7u) || count == 0u || count > max_apids) {
+ 		return -2;
+ 	}
++	volatile uint32_t *map_tbl = v8 ? (volatile uint32_t *)ml_io_map(SPMI_V8_MAP, 0x8000) : (core + (0x2000 >> 2));
++	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(v8 ? SPMI_V8_OWNER0 : SPMI_CNFG, v8 ? 0x8000 : 0x1000);
++	if (map_tbl == NULL || cnfg == NULL) {
++		return -1;
++	}
+ 	uint32_t apid = count;
+ 	for (uint32_t i = 0; i < count; i++) {
+-		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (cnfg[i] & 7) == 0) {
++		uint32_t map = map_tbl[i];
++		if (map == 0u || map == 0xffffffffu) {
++			continue;
++		}
++		uint32_t entry_ppid = v8 ? (map & 0xfffu) : ((map >> 8) & 0xfffu);
++		if (entry_ppid == ppid && (cnfg[i] & 7u) == 0u) {
+ 			apid = i;
+ 			break;
+ 		}
+@@ -1170,10 +1212,17 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	if (apid == count) {
+ 		return -3;
+ 	}
+-	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
+-	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
+-	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
+-	if (obsv_page == 0 || chnl == NULL) {
++	const uint64_t obsv_pa = (v8 ? SPMI_V8_OBSV : SPMI_OBSV) + 0x20ULL * apid;
++	const uint64_t chnl_pa = v8 ? (SPMI_V8_CHNL + SPMI_V8_STRIDE * apid) : (SPMI_CHNL + 0x1000ULL * apid);
++	vm_offset_t obsv_page = ml_io_map(obsv_pa & ~0xfffULL, 0x1000);
++	vm_offset_t chnl_page = ml_io_map(chnl_pa & ~0xfffULL, 0x1000);
++	if (obsv_page == 0 || chnl_page == 0) {
++		return -4;
++	}
++	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + (obsv_pa & 0xfffULL));
++	volatile uint32_t *chnl = (volatile uint32_t *)(chnl_page + (chnl_pa & 0xfffULL));
++	if (!sm8750_spmi_verify_chnl_kind(obsv, chnl)) {
++		printf("sm8750-sdam: SPMI XPU gate refused PPID %#x APID %u (TYPE/SUBTYPE mismatch)\n", ppid, apid);
+ 		return -4;
+ 	}
+ 
+@@ -2145,22 +2194,34 @@ static volatile uint32_t *sm8750_rtc_obsv;  /* EE 0's observer channels, 0x20 by
+ static int sm8750_rtc_apid = -1;
+ static uint32_t sm8750_rtc_offset;
+ static bool sm8750_rtc_logged;
+-static int sm8750_rtc_sdam_apid = -1;                /* the SDAM's APID when EE 0 owns it: only the owner's channel writes */
++static int sm8750_rtc_sdam_apid = -1;                /* writable SDAM APID when EE 0 owns it + XPU & cell guards pass */
+ static volatile uint32_t *sm8750_rtc_sdam_chnl;      /* its read/write channel */
+-static uint8_t sm8750_rtc_sdam_cell = SM8750_RTC_SDAM_OFFSET;
++static uint8_t sm8750_rtc_sdam_cell = BALDUR_RTC_SDAM_OFFSET;
++static bool sm8750_rtc_v8;
++static uint32_t sm8750_rtc_spmi_ver, sm8750_rtc_owner_ee, sm8750_rtc_sdam_owner_ee;
++static int sm8750_rtc_sdam_ro_apid = -1;
++static uint8_t sm8750_rtc_sdam_size;
++static uint32_t sm8750_rtc_boot_count;
++static uint32_t sm8750_rtc_probe_bc, sm8750_rtc_probe_72;
++static bool sm8750_rtc_probe_bc_ok, sm8750_rtc_probe_72_ok, sm8750_rtc_boot_applied;
++static uint32_t sm8750_rtc_set_ok, sm8750_rtc_set_refused;
+ 
+ /* The APID of a PPID; one owned by EE 0 wins over another (observer reads need no ownership). */
+ static int
+-sm8750_spmi_apid(volatile uint32_t *core, volatile uint32_t *cnfg, uint32_t count, uint32_t ppid, uint32_t *owner)
++sm8750_spmi_apid(volatile uint32_t *map_tbl, volatile uint32_t *cnfg, bool v8, uint32_t count, uint32_t ppid, uint32_t *owner)
+ {
+ 	int found = -1;
+ 	for (uint32_t i = 0; i < count; i++) {
+-		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++		uint32_t map = map_tbl[i];
++		if (map == 0u || map == 0xffffffffu) {
++			continue;
++		}
++		uint32_t entry_ppid = v8 ? (map & 0xfffu) : ((map >> 8) & 0xfffu);
++		if (entry_ppid != ppid) {
+ 			continue;
+ 		}
+-		uint32_t o = cnfg[i] & 7;
+-		if (found < 0 || (o == 0 && *owner != 0)) {
++		uint32_t o = cnfg[i] & 7u;
++		if (found < 0 || (o == 0u && *owner != 0u)) {
+ 			found = (int)i;
+ 			*owner = o;
+ 		}
+@@ -2194,29 +2255,48 @@ static int
+ sm8750_rtc_setup(void)
+ {
+ 	uint32_t on = 0;
+-	if (!PE_parse_boot_argn("sm8750-rtc", &on, sizeof(on)) || on != 1) {
++	if (!PE_parse_boot_argn("baldur-rtc", &on, sizeof(on))) {
++		PE_parse_boot_argn("sm8750-rtc", &on, sizeof(on));
++	}
++	if (on != 1) {
+ 		return -1;
+ 	}
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+-	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+-	if (core == NULL || cnfg == NULL) {
++	if (core == NULL) {
+ 		printf("sm8750-rtc: the SPMI arbiter does not map: the calendar is not set from the RTC\n");
+ 		return -1;
+ 	}
+-	uint32_t version = core[0], count = core[1] & 0x7ff;
+-	if ((version >> 28) != 7 || count == 0 || count > 1024) {
+-		printf("sm8750-rtc: SPMI arbiter version %#x, %u APIDs: not v7, the calendar is not set from the RTC\n", version, count);
++	uint32_t version = core[0], feat = core[1];
++	bool v8 = (version >> 28) >= 8u;
++	uint32_t count = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
++	uint32_t max_apids = v8 ? SPMI_V8_MAX : 1024u;
++	if ((!v8 && (version >> 28) != 7u) || count == 0u || count > max_apids) {
++		printf("sm8750-rtc: SPMI arbiter version %#x, %u APIDs: unsupported, the calendar is not set from the RTC\n", version, count);
++		return -1;
++	}
++	volatile uint32_t *map_tbl = v8 ? (volatile uint32_t *)ml_io_map(SPMI_V8_MAP, 0x8000) : (core + (0x2000 >> 2));
++	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(v8 ? SPMI_V8_OWNER0 : SPMI_CNFG, v8 ? 0x8000 : 0x1000);
++	if (map_tbl == NULL || cnfg == NULL) {
++		printf("sm8750-rtc: the SPMI arbiter map/owner does not map: the calendar is not set from the RTC\n");
+ 		return -1;
+ 	}
+ 	uint32_t rtc_owner = 8, sdam_owner = 8;
+-	int rtc = sm8750_spmi_apid(core, cnfg, count, SM8750_RTC_PPID, &rtc_owner);
+-	int sdam = sm8750_spmi_apid(core, cnfg, count, SM8750_RTC_SDAM_PPID, &sdam_owner);
+-	sm8750_rtc_obsv = (volatile uint32_t *)ml_io_map(SPMI_OBSV, 0x20 * 1024);
++	int rtc = sm8750_spmi_apid(map_tbl, cnfg, v8, count, SM8750_RTC_PPID, &rtc_owner);
++	int sdam = sm8750_spmi_apid(map_tbl, cnfg, v8, count, SM8750_RTC_SDAM_PPID, &sdam_owner);
++	sm8750_rtc_obsv = (volatile uint32_t *)ml_io_map(v8 ? SPMI_V8_OBSV : SPMI_OBSV, 0x20u * max_apids);
+ 	if (rtc < 0 || sm8750_rtc_obsv == NULL) {
+ 		printf("sm8750-rtc: %s: the calendar is not set from the RTC\n",
+ 		    rtc < 0 ? "RTC_RW (PPID 0x061) is not in the arbiter's map" : "the observer channels do not map");
+ 		return -1;
+ 	}
++	sm8750_rtc_v8 = v8;
++	sm8750_rtc_spmi_ver = version;
++	sm8750_rtc_owner_ee = rtc_owner;
++	sm8750_rtc_sdam_ro_apid = sdam;
++	sm8750_rtc_sdam_owner_ee = sdam_owner;
++
++	uint8_t rtc_kind[2] = { 0, 0 }, sdam_kind[2] = { 0, 0 }, sdam_sz = 0;
++	(void)sm8750_rtc_spmi_read((void *)(uintptr_t)rtc, SM8750_RTC_TYPE, rtc_kind, 2);
+ 	uint8_t en = 0;
+ 	int en_read = sm8750_rtc_spmi_read((void *)(uintptr_t)rtc, SM8750_RTC_EN_CTL, &en, 1);
+ 	if (en_read != 0 || !(en & SM8750_RTC_ENABLED)) {
+@@ -2224,29 +2304,84 @@ sm8750_rtc_setup(void)
+ 		    en_read != 0 ? "does not read" : "is stopped", en);
+ 		return -1;
+ 	}
++	uint32_t boot_count = 0;
++	const bool count_ok = sm8750_rtc_read_count(sm8750_rtc_spmi_read, (void *)(uintptr_t)rtc, &boot_count) == 0;
++	if (count_ok) {
++		sm8750_rtc_boot_count = boot_count;
++	}
++	if (sdam >= 0) {
++		(void)sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, SM8750_RTC_TYPE, sdam_kind, 2);
++		(void)sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, SM8750_RTC_SDAM_SIZE_REG, &sdam_sz, 1);
++		sm8750_rtc_sdam_size = sdam_sz;
++		uint8_t raw[4];
++		if (sm8750_rtc_sdam_cell_in_bounds(sdam_sz, BALDUR_RTC_SDAM_OFFSET) &&
++		    sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, BALDUR_RTC_SDAM_OFFSET, raw, 4) == 0) {
++			sm8750_rtc_probe_bc = sm8750_rtc_le32(raw);
++			sm8750_rtc_probe_bc_ok = true;
++		}
++		if (sm8750_rtc_sdam_cell_in_bounds(sdam_sz, SM8750_RTC_SDAM_OFFSET) &&
++		    sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, SM8750_RTC_SDAM_OFFSET, raw, 4) == 0) {
++			sm8750_rtc_probe_72 = sm8750_rtc_le32(raw);
++			sm8750_rtc_probe_72_ok = true;
++		}
++	}
++	printf("sm8750-rtc: spmi %s ver %#x cnt %u; RTC_RW APID %d (EE %u, type %02x/%02x) EN_CTL %#x count %u; "
++	    "SDAM2 APID %d (EE %u, type %02x/%02x, size %ux32B); probe 0xbc=%#x(%s) 0x72=%#x(%s)\n",
++	    v8 ? "v8" : "v7", version, count, rtc, rtc_owner, rtc_kind[0], rtc_kind[1], en, boot_count,
++	    sdam, sdam_owner, sdam_kind[0], sdam_kind[1], sdam_sz,
++	    sm8750_rtc_probe_bc, sm8750_rtc_probe_bc_ok ?
++	    sm8750_rtc_cell_state_name(sm8750_rtc_classify_cell(sm8750_rtc_probe_bc, boot_count)) : "unavail",
++	    sm8750_rtc_probe_72, sm8750_rtc_probe_72_ok ?
++	    sm8750_rtc_cell_state_name(sm8750_rtc_classify_cell(sm8750_rtc_probe_72, boot_count)) : "unavail");
++
+ 	const char *source = "sm8750-rtc-offset";
++	const char *wr_why = "fixed boot-arg offset";
+ 	if (!PE_parse_boot_argn("sm8750-rtc-offset", &sm8750_rtc_offset, sizeof(sm8750_rtc_offset))) {
+ 		uint8_t cell[4];
+-		uint32_t sdam_off = SM8750_RTC_SDAM_OFFSET;
+-		if (PE_parse_boot_argn("sm8750-rtc-sdam-offset", &sdam_off, sizeof(sdam_off)) && sdam_off > 0xfc) {
+-			sdam_off = SM8750_RTC_SDAM_OFFSET;
++		const uint32_t default_off = v8 ? BALDUR_RTC_SDAM_OFFSET : SM8750_RTC_SDAM_OFFSET;
++		uint32_t sdam_off = default_off;
++		if (!PE_parse_boot_argn("baldur-rtc-sdam-offset", &sdam_off, sizeof(sdam_off))) {
++			PE_parse_boot_argn("sm8750-rtc-sdam-offset", &sdam_off, sizeof(sdam_off));
++		}
++		if (sdam_off < 0x40u || sdam_off > 0xfcu) {
++			sdam_off = default_off;
+ 		}
+-		if (sdam < 0 || sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, (uint8_t)sdam_off, cell, 4) != 0) {
+-			printf("sm8750-rtc: no sm8750-rtc-offset and the SDAM offset cell does not read: the calendar is not set from the RTC\n");
++		if (sdam < 0 || (sdam_sz != 0u && !sm8750_rtc_sdam_cell_in_bounds(sdam_sz, sdam_off)) ||
++		    sm8750_rtc_spmi_read((void *)(uintptr_t)sdam, (uint8_t)sdam_off, cell, 4) != 0) {
++			printf("sm8750-rtc: no sm8750-rtc-offset and SDAM cell %#x does not read (size %ux32B): the calendar is not set from the RTC\n",
++			    sdam_off, sdam_sz);
+ 			return -1;
+ 		}
+-		sm8750_rtc_offset = sm8750_rtc_le32(cell);
++		const uint32_t cell_val = sm8750_rtc_le32(cell);
++		const enum sm8750_rtc_cell_state cell_st = sm8750_rtc_classify_cell(cell_val, boot_count);
++		sm8750_rtc_offset = cell_val;
+ 		source = "the SDAM cell";
+ 		sm8750_rtc_sdam_cell = (uint8_t)sdam_off;
+-		if (sdam_owner == 0) {
+-			sm8750_rtc_sdam_chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * (uint32_t)sdam, 0x1000);
+-			sm8750_rtc_sdam_apid = sm8750_rtc_sdam_chnl != NULL ? sdam : -1;
++		if (sdam_owner != 0u) {
++			wr_why = "SDAM not owned by EE 0 (read-only)";
++		} else if (cell_st == SM8750_RTC_CELL_FOREIGN) {
++			wr_why = "foreign non-zero SDAM cell value (write-back refused)";
++		} else if (sdam_sz != 0u && !sm8750_rtc_sdam_cell_in_bounds(sdam_sz, sdam_off)) {
++			wr_why = "SDAM cell out of bounds";
++		} else {
++			const uint64_t chnl_pa = v8 ? (SPMI_V8_CHNL + SPMI_V8_STRIDE * (uint32_t)sdam) :
++			    (SPMI_CHNL + 0x1000ULL * (uint32_t)sdam);
++			const vm_offset_t chnl_page = ml_io_map(chnl_pa & ~0xfffULL, 0x1000);
++			volatile uint32_t *sdam_chnl = chnl_page != 0 ?
++			    (volatile uint32_t *)(chnl_page + (chnl_pa & 0xfffULL)) : NULL;
++			volatile uint32_t *sdam_obsv = sm8750_rtc_obsv + (0x20 >> 2) * (uint32_t)sdam;
++			if (sdam_chnl != NULL && sm8750_spmi_verify_chnl_kind(sdam_obsv, sdam_chnl)) {
++				sm8750_rtc_sdam_chnl = sdam_chnl;
++				sm8750_rtc_sdam_apid = sdam;
++				wr_why = "write-back armed (EE 0 + XPU verified)";
++			} else {
++				wr_why = "XPU TYPE/SUBTYPE verification failed (read-only)";
++			}
+ 		}
+ 	}
+ 	sm8750_rtc_apid = rtc;
+-	printf("sm8750-rtc: RTC_RW APID %d (owner EE %u), EN_CTL %#x, offset %u from %s; %s\n", rtc, rtc_owner, en, sm8750_rtc_offset,
+-	    source, sm8750_rtc_sdam_apid >= 0 ? "a time set from now on is kept in the SDAM cell" :
+-	    "a time set is not kept (the offset is not EE 0's SDAM cell)");
++	printf("sm8750-rtc: RTC_RW APID %d (owner EE %u), EN_CTL %#x, offset %#x from %s (cell %#x); %s\n",
++	    rtc, rtc_owner, en, sm8750_rtc_offset, source, sm8750_rtc_sdam_cell, wr_why);
+ 	return 0;
+ }
+ 
+@@ -2274,11 +2409,13 @@ sm8750_rtc_calendar(clock_sec_t *secs)
+ 	if (!sm8750_rtc_logged) {
+ 		sm8750_rtc_logged = true;
+ 		if (dated) {
++			sm8750_rtc_boot_applied = true;
+ 			printf("sm8750-rtc: count %u + offset %u = %u, %04u-%02u-%02u %02u:%02u:%02u UTC: the calendar starts there\n",
+ 			    count, sm8750_rtc_offset, utc, d.year, d.month, d.day, d.hour, d.minute, d.second);
+ 		} else {
+-			printf("sm8750-rtc: count %u + offset %u = %u (year %u) is not a date: the calendar is not set from the RTC\n",
+-			    count, sm8750_rtc_offset, utc, d.year);
++			printf("sm8750-rtc: count %u + offset %#x = %u (year %u, %s): the calendar is not set from the RTC (waiting for NTP/settimeofday)\n",
++			    count, sm8750_rtc_offset, utc, d.year,
++			    sm8750_rtc_cell_state_name(sm8750_rtc_classify_cell(sm8750_rtc_offset, count)));
+ 		}
+ 	}
+ 	if (!dated) {
+@@ -2294,7 +2431,8 @@ int sm8750_rtc_set_calendar(clock_sec_t secs);
+  * The calendar was set (settimeofday, as timed's first step after the network comes): keep it the way Linux's rtc-pm8xxx keeps
+  * a time without allow-set-time, by writing the offset cell (UTC - count, 4 bytes LE) and leaving the counter alone. The next
+  * boot, of macOS or of Linux, then starts from this time without a network. Only with the SDAM cell as the offset's source,
+- * only when EE 0 owns that SDAM (its channel is the one that writes), only a date in [2026, 2100); the cell is read back.
++ * only when EE 0 owns that SDAM (XPU TYPE/SUBTYPE verified), only when the live SDAM cell is empty or already a valid wall-clock
++ * offset (never overwriting unrecognized foreign SDAM bytes), and only for a date in [2026, 2100); the cell is read back.
+  */
+ int
+ sm8750_rtc_set_calendar(clock_sec_t secs)
+@@ -2302,7 +2440,8 @@ sm8750_rtc_set_calendar(clock_sec_t secs)
+ 	if (sm8750_rtc_state == 0) {
+ 		sm8750_rtc_state = sm8750_rtc_setup() == 0 ? 1 : -1;
+ 	}
+-	if (sm8750_rtc_state != 1 || sm8750_rtc_sdam_apid < 0 || secs >= SM8750_RTC_UTC_MAX || !sm8750_rtc_plausible((uint32_t)secs)) {
++	if (sm8750_rtc_state != 1 || sm8750_rtc_sdam_apid < 0 || sm8750_rtc_sdam_chnl == NULL ||
++	    secs < SM8750_RTC_UTC_MIN || secs >= SM8750_RTC_UTC_MAX) {
+ 		return -1;
+ 	}
+ 	uint32_t count = 0;
+@@ -2310,13 +2449,29 @@ sm8750_rtc_set_calendar(clock_sec_t secs)
+ 		printf("sm8750-rtc: the time set is not kept: the RDATA read failed\n");
+ 		return -1;
+ 	}
+-	const uint32_t offset = (uint32_t)secs - count, was = sm8750_rtc_offset;
++	uint8_t cur_raw[4] = { 0, 0, 0, 0 };
++	if (sm8750_rtc_spmi_read((void *)(uintptr_t)sm8750_rtc_sdam_apid, sm8750_rtc_sdam_cell, cur_raw, 4) != 0) {
++		printf("sm8750-rtc: the time set is not kept: live SDAM cell %#x read failed\n", sm8750_rtc_sdam_cell);
++		return -1;
++	}
++	const uint32_t live_cell = sm8750_rtc_le32(cur_raw);
++	uint32_t offset = 0;
++	const int plan_rc = sm8750_rtc_plan_write(count, (uint64_t)secs, live_cell, &offset);
++	if (plan_rc != 0) {
++		sm8750_rtc_set_refused++;
++		printf("sm8750-rtc: refused SDAM write at %#x (rc %d, live %#x, count %u, target %lld)\n",
++		    sm8750_rtc_sdam_cell, plan_rc, live_cell, count, (long long)secs);
++		return -1;
++	}
++	const uint32_t was = live_cell;
+ 	if (offset == was) {
++		sm8750_rtc_offset = offset;
+ 		return 0;
+ 	}
+ 	uint8_t back[4] = {0};
+ 	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
+ 	sm8750_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
++	__builtin_arm_dsb(DSB_SY);
+ 	sm8750_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)sm8750_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
+ 	const bool written = sm8750_spmi_wait(&sm8750_rtc_sdam_chnl[2]);
+ 	simple_unlock(&sm8750_spmi_lock);
+@@ -2324,14 +2479,41 @@ sm8750_rtc_set_calendar(clock_sec_t secs)
+ 	const bool kept = read && sm8750_rtc_le32(back) == offset;
+ 	if (kept) {
+ 		sm8750_rtc_offset = offset;
++		sm8750_rtc_set_ok++;
+ 	}
+ 	struct sm8750_rtc_date d;
+ 	sm8750_rtc_civil((uint32_t)secs, &d);
+-	printf("sm8750-rtc: the calendar set to %04u-%02u-%02u %02u:%02u:%02u UTC: offset %u -> %u in the SDAM cell %#x (APID %d): %s\n",
++	printf("sm8750-rtc: the calendar set to %04u-%02u-%02u %02u:%02u:%02u UTC: offset %#x -> %#x in the SDAM cell %#x (APID %d): %s\n",
+ 	    d.year, d.month, d.day, d.hour, d.minute, d.second, was, offset, sm8750_rtc_sdam_cell, sm8750_rtc_sdam_apid,
+ 	    kept ? "kept" : !written ? "the write failed" : !read ? "the read-back failed" : "the read-back differs");
+ 	return kept ? 0 : -1;
+ }
++
++size_t baldur_rtc_format(char *buf, size_t len);
++
++size_t
++baldur_rtc_format(char *buf, size_t len)
++{
++	if (sm8750_rtc_state != 1) {
++		int n = snprintf(buf, len, "%s (boot-arg baldur-rtc=1 or sm8750-rtc=1)",
++		    sm8750_rtc_state == 0 ? "idle" : "off/failed");
++		return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++	}
++	uint32_t cur_cnt = sm8750_rtc_boot_count;
++	(void)sm8750_rtc_read_count(sm8750_rtc_spmi_read, (void *)(uintptr_t)sm8750_rtc_apid, &cur_cnt);
++	int n = snprintf(buf, len,
++	    "on spmi=%s(0x%x) rtc=apid:%d/ee:%u cnt=%u sdam=apid:%d/ee:%u/sz:%ux32B cell=%#x off=%#x "
++	    "boot_set=%d wr=%d ok=%u ref=%u probe_bc=%#x(%s) probe_72=%#x(%s)",
++	    sm8750_rtc_v8 ? "v8" : "v7", sm8750_rtc_spmi_ver, sm8750_rtc_apid, sm8750_rtc_owner_ee, cur_cnt,
++	    sm8750_rtc_sdam_ro_apid, sm8750_rtc_sdam_owner_ee, sm8750_rtc_sdam_size, sm8750_rtc_sdam_cell,
++	    sm8750_rtc_offset, sm8750_rtc_boot_applied ? 1 : 0, sm8750_rtc_sdam_apid >= 0 ? 1 : 0,
++	    sm8750_rtc_set_ok, sm8750_rtc_set_refused,
++	    sm8750_rtc_probe_bc, sm8750_rtc_probe_bc_ok ?
++	    sm8750_rtc_cell_state_name(sm8750_rtc_classify_cell(sm8750_rtc_probe_bc, cur_cnt)) : "na",
++	    sm8750_rtc_probe_72, sm8750_rtc_probe_72_ok ?
++	    sm8750_rtc_cell_state_name(sm8750_rtc_classify_cell(sm8750_rtc_probe_72, cur_cnt)) : "na");
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
+ #endif /* defined(XNU_VM_GUEST) */
+ 
+ /*
+diff --git a/osfmk/arm64/sm8750_ipcc.h b/osfmk/arm64/sm8750_ipcc.h
+index abaace9..bacf8de 100644
+--- a/osfmk/arm64/sm8750_ipcc.h
++++ b/osfmk/arm64/sm8750_ipcc.h
+@@ -10,10 +10,10 @@
+ 
+ #include <stdint.h>
+ 
+-/* Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000) */
+-#define SM8750_IPCC_PHYS                 0x00406000ULL
++/* SM8850 (baldur live-fdt: qcom,ipcc@1106000, interrupts = <GIC_SPI 0xf6 IRQ_TYPE_LEVEL_HIGH>) */
++#define SM8750_IPCC_PHYS                 0x01106000ULL
+ #define SM8750_IPCC_SIZE                 0x1000u
+-#define SM8750_IPCC_INTID                (32u + 229u)    /* GIC_SPI 229 */
++#define SM8750_IPCC_INTID                (32u + 246u)    /* GIC_SPI 246 (0xf6) -> INTID 278 */
+ 
+ /* Linux drivers/mailbox/qcom-ipcc.c */
+ #define SM8750_IPCC_RECV_ID              0x10u
+diff --git a/osfmk/arm64/sm8750_pdc.h b/osfmk/arm64/sm8750_pdc.h
+index d5ee976..bf78d36 100644
+--- a/osfmk/arm64/sm8750_pdc.h
++++ b/osfmk/arm64/sm8750_pdc.h
+@@ -2,12 +2,13 @@
+  * SPDX-License-Identifier: APSL-2.0
+  * Copyright (c) 2026 yzddmr6.
+  *
+- * Pure inline C helpers and SM8750/PMK8550 hardware register models for unified PDC wakeup
+- * (Hall GPIO 97, PMK8550 RTC alarm, PMK8550 PON power key) over ArmCpu SPIs and SPMI PIC v7.
+- * Sources (Linux baldur-v1.0.2):
+- *   - drivers/irqchip/qcom-pdc.c & arch/arm64/boot/dts/qcom/sm8750.dtsi (pdc@b220000, spi_cfg@164400f0)
+- *   - drivers/pinctrl/qcom/pinctrl-sm8750.c & pinctrl-msm.c (TLMM INTR_CFG wakeup_enable_bit)
+- *   - drivers/spmi/spmi-pmic-arb.c (pmic_arb_v7 PIC OWNER_ACC_STATUS / CHNLS / qpnpint)
++ * Pure inline C helpers and SM8850/PMK8850 (baldur) + SM8750/PMK8550 hardware register models
++ * for unified PDC wakeup (Hall GPIO 65, PMK8850 RTC alarm, PMK8850 PON power key) over ArmCpu
++ * SPIs and SPMI PIC v8/v7.
++ * Sources (boards/baldur/live-fdt.dtb & Linux kaanapali):
++ *   - drivers/irqchip/qcom-pdc.c & baldur live-fdt (pdc@b220000, spi_cfg@179600f0 size 0xf4)
++ *   - drivers/pinctrl/qcom/pinctrl-kaanapali.c & pinctrl-msm.c (TLMM INTR_CFG wakeup_enable_bit)
++ *   - drivers/spmi/spmi-pmic-arb.c (pmic_arb_v8 / v7 PIC OWNER_ACC_STATUS / CHNLS / qpnpint)
+  *   - drivers/rtc/rtc-pm8xxx.c (pmk8350_regs) & drivers/input/misc/pm8941-pwrkey.c
+  */
+ 
+@@ -18,12 +19,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-/* SM8750 PDC v3.2 (sm8750.dtsi pdc@b220000, drivers/irqchip/qcom-pdc.c pdc_v3_2) */
++/* SM8850 (qcom,canoe-pdc) PDC v3.2+ (baldur live-fdt pdc@b220000, spi_cfg@179600f0 size 0xf4) */
+ #define SM8750_PDC_BASE_PA           0x0B220000ULL
+ #define SM8750_PDC_SIZE              0x10000u
+-#define SM8750_PDC_SPI_CFG_PAGE_PA   0x16440000ULL /* page containing 0x164400f0 (+0xf0..+0x154) */
++#define SM8750_PDC_SPI_CFG_PAGE_PA   0x17960000ULL /* page containing 0x179600f0 (+0xf0..+0x1e4) */
+ #define SM8750_PDC_SPI_CFG_PAGE_OFF  0xF0u
+-#define SM8750_PDC_SPI_CFG_SIZE      0x64u
++#define SM8750_PDC_SPI_CFG_SIZE      0xF4u
+ 
+ #define SM8750_PDC_VERSION_REG       0x1000u
+ #define SM8750_PDC_MIN_VERSION       0x00030200u   /* PDC_VERSION_3_2 */
+@@ -35,13 +36,13 @@
+ #define SM8750_PDC_GPIO_MASK         (1u << 4)     /* pdc_cfg_v3_2.gpio_irq_mask */
+ #define SM8750_PDC_GPIO_STS          (1u << 5)     /* pdc_cfg_v3_2.gpio_irq_sts */
+ 
+-#define SM8750_PDC_SPMI_PIN          1u            /* sm8750.dtsi spmi@c400000 <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
+-#define SM8750_PDC_SPMI_INTID        778u          /* qcom,pdc-ranges <0 745 51>: 745 + 1 + 32 = 778 */
+-#define SM8750_PDC_HALL_GPIO         97u           /* sm8750-baldur.dts switch-lid gpio97 */
+-#define SM8750_PDC_HALL_PIN          100u          /* pinctrl-sm8750.c { 97, 100 } */
+-#define SM8750_PDC_HALL_INTID        643u          /* qcom,pdc-ranges <98 609 32>: 609 + (100 - 98) + 32 = 643 */
++#define SM8750_PDC_SPMI_PIN          1u            /* baldur live-fdt spmi@c426000 <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
++#define SM8750_PDC_SPMI_INTID        778u          /* qcom,pdc-ranges <0x00 0x2e9 0x26>: 745 + 1 + 32 = 778 */
++#define SM8750_PDC_HALL_GPIO         65u           /* baldur-keys.dtsi / board.toml: ROHM BU52053NVX Hall gpio65 */
++#define SM8750_PDC_HALL_PIN          107u          /* pinctrl-kaanapali.c / baldur-keys.dtsi { 65, 107 } */
++#define SM8750_PDC_HALL_INTID        650u          /* qcom,pdc-ranges <0x62 0x261 0x20>: 609 + (107 - 98) + 32 = 650 */
+ #define SM8750_PDC_KBD_GPIO          96u
+-#define SM8750_PDC_KBD_PIN           129u          /* pinctrl-sm8750.c { 96, 129 } */
++#define SM8750_PDC_KBD_PIN           129u
+ 
+ /* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c) */
+ #define BALDUR_HALL_DEBOUNCE_US      5000u
+@@ -61,15 +62,65 @@
+ #define SM8750_TLMM_TARGET_MASK      (7u << 8)
+ #define SM8750_TLMM_TARGET_KPSS      (3u << 8)     /* pinctrl-sm8750.c intr_target_kpss_val = 3 */
+ 
+-/* PMK8550 SPMI peripherals & PIC (pmk8550.dtsi + drivers/spmi/spmi-pmic-arb.c v7) */
+-#define SM8750_SPMI_INTR_PA          0x0C4C0000ULL /* sm8750.dtsi spmi@c400000 "intr" */
+-#define SM8750_SPMI_CHNLS_PA         0x0C500000ULL /* sm8750.dtsi spmi@c400000 "chnls" */
++/* PMK8850 (SM8850 v8) & PMK8550 (SM8750 v7) SPMI peripherals & PIC (drivers/spmi/spmi-pmic-arb.c) */
++#define SM8750_SPMI_INTR_PA          0x0C4C0000ULL /* v7 spmi@c400000 "intr" */
++#define SM8750_SPMI_CHNLS_PA         0x0C500000ULL /* v7 spmi@c400000 "chnls" */
+ #define SM8750_SPMI_CHNL_STRIDE      0x1000u       /* spmi-pmic-arb.c pmic_arb_offset_v7 */
+-#define SM8750_SPMI_PIC_ACC_ENABLE   0x100u        /* pmic_arb_acc_enable_v7 */
+-#define SM8750_SPMI_PIC_IRQ_STATUS   0x104u        /* pmic_arb_irq_status_v7 */
+-#define SM8750_SPMI_PIC_IRQ_CLEAR    0x108u        /* pmic_arb_irq_clear_v7 */
++#define SM8850_SPMI_MAP_PA           0x0C403000ULL /* v8 qcom,canoe-spmi-pmic-arb "chnl_map" (0x8000) */
++#define SM8850_SPMI_MAP_SIZE         0x8000u
++#define SM8850_SPMI_OWNER0_PA        0x0C42A000ULL /* v8 bus0 spmi@c426000 "chnl_owner" (0x8000) */
++#define SM8850_SPMI_OWNER0_SIZE      0x8000u
++#define SM8850_SPMI_OBSV_PA          0x0C4C0000ULL /* v8 "obsrvr" (stride 0x20, bus0 2048 APIDs = 0x10000) */
++#define SM8850_SPMI_INTR0_PA         0x0C8C0000ULL /* v8 bus0 "intr" OWNER_ACC_STATUS (EE0 at +0, 64 words) */
++#define SM8850_SPMI_CHNLS_PA         0x0C900000ULL /* v8 "chnls" (stride 0x200) */
++#define SM8850_SPMI_CHNL_STRIDE      0x200u        /* spmi-pmic-arb.c pmic_arb_offset_v8 / *_v8 */
++#define SM8850_SPMI_BUS0_MAX_APIDS   2048u         /* live-fdt feat=0x2000c800 -> bus0_cnt = 2048 */
++#define SM8750_SPMI_PIC_ACC_ENABLE   0x100u        /* pmic_arb_acc_enable_v7 / _v8 (+0x100 in chnl) */
++#define SM8750_SPMI_PIC_IRQ_STATUS   0x104u        /* pmic_arb_irq_status_v7 / _v8 (+0x104 in chnl) */
++#define SM8750_SPMI_PIC_IRQ_CLEAR    0x108u        /* pmic_arb_irq_clear_v7 / _v8 (+0x108 in chnl) */
+ #define SM8750_SPMI_PIC_ACC_EN_BIT   (1u << 0)     /* SPMI_PIC_ACC_ENABLE_BIT */
+-#define SM8750_SPMI_MAX_WORDS        32u           /* up to 1024 APIDs */
++#define SM8750_SPMI_MAX_WORDS        64u           /* up to 2048 Bus 0 APIDs on SPMI v8 */
++
++static inline bool
++sm8750_spmi_is_v8(uint32_t version)
++{
++	return (version >> 28) >= 8u;
++}
++
++static inline uint32_t
++sm8750_spmi_apid_count(uint32_t version, uint32_t feat)
++{
++	if (sm8750_spmi_is_v8(version)) {
++		const uint32_t c = feat & 0x1fffu;
++		return (c != 0u && c <= SM8850_SPMI_BUS0_MAX_APIDS) ? c : 0u;
++	}
++	if ((version >> 28) == 7u) {
++		const uint32_t c = feat & 0x7ffu;
++		return (c != 0u && c <= 1024u) ? c : 0u;
++	}
++	return 0u;
++}
++
++static inline uint32_t
++sm8750_spmi_map_ppid(uint32_t version, uint32_t map_word)
++{
++	return sm8750_spmi_is_v8(version) ? (map_word & 0xfffu) : ((map_word >> 8) & 0xfffu);
++}
++
++static inline uint64_t
++sm8750_spmi_chnl_pa(bool v8, uint32_t apid)
++{
++	return v8 ? (SM8850_SPMI_CHNLS_PA + (uint64_t)apid * SM8850_SPMI_CHNL_STRIDE) :
++	    (SM8750_SPMI_CHNLS_PA + (uint64_t)apid * SM8750_SPMI_CHNL_STRIDE);
++}
++
++/* XPU safety gate: before writing a channel, read-only TYPE/SUBTYPE (0x04..0x05) must match obsrvr. */
++static inline bool
++sm8750_spmi_kind_matches(const uint8_t obsv_kind[2], const uint8_t chnl_kind[2])
++{
++	return obsv_kind[0] == chnl_kind[0] && obsv_kind[1] == chnl_kind[1] &&
++	    (obsv_kind[0] != 0u || obsv_kind[1] != 0u);
++}
+ 
+ /* PMIC peripheral QPNPINT registers (drivers/spmi/spmi-pmic-arb.c enum qpnpint_regs) */
+ #define SM8750_QPNPINT_SET_TYPE      0x11u
+@@ -98,17 +149,35 @@ struct sm8750_pdc_range {
+ 	uint32_t count;
+ };
+ 
+-/* sm8750.dtsi qcom,pdc-ranges -> GIC INTID (SPI + 32) */
++/* baldur live-fdt (qcom,canoe-pdc) qcom,pdc-ranges -> GIC INTID (SPI + 32) */
+ static inline uint32_t
+ sm8750_pdc_pin_to_intid(uint32_t pin)
+ {
+ 	static const struct sm8750_pdc_range ranges[] = {
+-		{ 0u,   745u, 51u },
+-		{ 51u,  527u, 47u },
+-		{ 98u,  609u, 32u },
+-		{ 130u, 717u, 12u },
+-		{ 142u, 251u,  5u },
+-		{ 147u, 796u, 16u },
++		{ 0x00u, 0x2e9u, 0x26u }, /* 0..37   -> SPI 745..782 (pin 1 SPMI Bus0 = INTID 778) */
++		{ 0x28u, 0x311u, 0x0bu }, /* 40..50  -> SPI 785..795 */
++		{ 0x33u, 0x20fu, 0x04u }, /* 51..54  -> SPI 527..530 */
++		{ 0x3au, 0x216u, 0x02u }, /* 58..59  -> SPI 534..535 */
++		{ 0x3du, 0x219u, 0x14u }, /* 61..80  -> SPI 537..556 */
++		{ 0x54u, 0x22fu, 0x0eu }, /* 84..97  -> SPI 559..572 */
++		{ 0x62u, 0x261u, 0x20u }, /* 98..129 -> SPI 609..640 (pin 107 Hall GPIO65 = INTID 650) */
++		{ 0x82u, 0x2cdu, 0x0cu }, /* 130..141 -> SPI 717..728 */
++		{ 0x8eu, 0x0fbu, 0x05u }, /* 142..146 -> SPI 251..255 */
++		{ 0x93u, 0x31cu, 0x10u }, /* 147..162 -> SPI 796..811 */
++		{ 0xa3u, 0x30fu, 0x02u }, /* 163..164 -> SPI 783..784 */
++		{ 0xa5u, 0x213u, 0x02u }, /* 165..166 -> SPI 531..532 */
++		{ 0xa7u, 0x218u, 0x01u }, /* 167 -> SPI 536 */
++		{ 0xa8u, 0x22du, 0x02u }, /* 168..169 -> SPI 557..558 */
++		{ 0xaau, 0x19fu, 0x01u }, /* 170 -> SPI 415 */
++		{ 0xabu, 0x1b6u, 0x01u }, /* 171 -> SPI 438 */
++		{ 0xacu, 0x243u, 0x01u }, /* 172 -> SPI 579 */
++		{ 0xadu, 0x2bfu, 0x01u }, /* 173 -> SPI 703 */
++		{ 0xaeu, 0x2c4u, 0x01u }, /* 174 -> SPI 708 */
++		{ 0xafu, 0x2cau, 0x01u }, /* 175 -> SPI 714 */
++		{ 0xb0u, 0x044u, 0x01u }, /* 176 -> SPI 68 */
++		{ 0xb1u, 0x056u, 0x01u }, /* 177 -> SPI 86 */
++		{ 0xb2u, 0x060u, 0x01u }, /* 178 -> SPI 96 */
++		{ 0xb3u, 0x0f9u, 0x01u }, /* 179 -> SPI 249 */
+ 	};
+ 	for (uint32_t i = 0; i < (uint32_t)(sizeof(ranges) / sizeof(ranges[0])); i++) {
+ 		if (pin >= ranges[i].pin_base && pin - ranges[i].pin_base < ranges[i].count) {
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 30f0b8f..903a996 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -163,6 +163,8 @@ bool sm8750_cpuidle_on;                     /* the idle loop calls sm8750_cpuidl
+ static int sm8750_cpuidle_max;              /* sm8750-cpuidle=N: the deepest level allowed */
+ static _Atomic int sm8750_cpuidle_cur;      /* the level in force (machdep.sm8750_cpuidle_level) */
+ static bool sm8750_cpuidle_pd;              /* sm8750-cpuidle-pd=1 */
++static bool baldur_cpuidle_allow_cluster;   /* baldur-cpuidle-allow-cluster=1: override TB323FU runtime cl5/ss3 cap */
++static _Atomic uint32_t baldur_cpuidle_wfi_holds; /* runtime-only WFI hold count (e.g. SM8850 USB host quirk) */
+ static uint32_t sm8750_cpuidle_period = 60; /* sm8750-cpuidle-period=S */
+ static uint64_t sm8750_resume_pa;           /* the entry point for a power-down: the reset vector */
+ static thread_call_t sm8750_cpuidle_call;
+@@ -200,7 +202,7 @@ static int64_t sm8750_psci_version = -1, sm8750_psci_suspend_features = -1, sm87
+  */
+ #define SM8750_RPMH_STATS        0x0C3F0000ULL
+ #define SM8750_RPMH_RECORDS      0x48
+-#define SM8750_APPS_RSC_DRV2     0x16520000ULL
++#define SM8750_APPS_RSC_DRV2     0x18920000ULL /* baldur SM8850 apps_rsc@18900000 drv-2 */
+ 
+ static volatile uint32_t *sm8750_rpmh_stats;
+ static const volatile uint32_t *sm8750_smem;
+@@ -318,9 +320,10 @@ sm8750_rpmh_ensure_init(void)
+ 			sm8750_rpmh_ncpt = ncpt;
+ 		}
+ 	}
+-	sm8750_gcc_disp_ahb = (volatile uint8_t *)ml_io_map(SM8750_GCC_DISP_AHB_PA, SM8750_GCC_DISP_AHB_SIZE);
+-	sm8750_dispcc_gate = (volatile uint8_t *)ml_io_map(SM8750_DISPCC_GATE_PA, SM8750_DISPCC_GATE_SIZE);
+-	sm8750_disp_rsc = (volatile uint8_t *)ml_io_map(SM8750_DISP_RSC_PA, SM8750_DISP_RSC_SIZE);
++	/* Baldur SM8850: do not map/read SM8750 GCC_DISP/DISPCC or cam_rsc@0x09545000 (unclocked abort on sleep entry). */
++	sm8750_gcc_disp_ahb = NULL;
++	sm8750_dispcc_gate = NULL;
++	sm8750_disp_rsc = NULL;
+ 	sm8750_soccp_dstate_reg = NULL; /* Baldur SM8850: do not touch SM8750 TCSR 0x01FDA000 */
+ 	/* Linux drivers/soc/qcom/cmd-db.c: MEMREMAP_WC on aop-cmd-db@81c60000; map RO unmappable once, then release. */
+ 	const void *cmddb = (const void *)io_map(SM8750_CMD_DB_PA, SM8750_CMD_DB_SIZE, VM_WIMG_WCOMB, VM_PROT_READ, true);
+@@ -817,14 +820,14 @@ sm8750_smem_sleep_line(char *buf, size_t len)
+  * TRP_ATTR0 (reserved ways) at 0x41000 + 64 n and TRP_ATTR1 (bonus ways) at +8, through the broadcast base 0x26800000;
+  * ISLAND1 is SCID 12 and needs reserved ways 0x7fffffff and no bonus ways. Read only.
+  */
+-#define SM8750_LLCC_BROADCAST    0x26800000ULL
++#define SM8750_LLCC_BROADCAST    SM8750_LLCC_BCAST_OR_PA /* SM8850 0x34800000 (baldur live-fdt) */
+ #define SM8750_LLCC_TRP_ATTR     0x41000ULL
+ #define SM8750_LLCC_ISLAND1      12
+ 
+ static int sm8750_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+ static uint32_t sm8750_llcc_res, sm8750_llcc_bonus;
+ static uint32_t sm8750_llcc_override;  /* sm8750-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+-static uint32_t sm8750_llcc_early = 1; /* pre-ADSP SCID 12 reservation at EARLY_BOOT; sm8750-llcc-early=0 skips it */
++static uint32_t sm8750_llcc_early = 0; /* Baldur SM8850: read-only LLCC probe by default; sm8750-llcc-early=1 opts into SCID 12 write */
+ static bool sm8750_llcc_early_programmed;
+ static volatile uint32_t *sm8750_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
+ 
+@@ -1199,7 +1202,9 @@ sm8750_cpuidle_enter(cpu_data_t *cdp)
+ 	}
+ 	const uint64_t t0 = sm8750_counter();
+ 	uint32_t param = 0;
+-	int level = sm8750_idle_pick(pc, cdp->cpu_number, os_atomic_load(&sm8750_cpuidle_cur, relaxed), mach_absolute_time(),
++	const int eff_level = baldur_cpuidle_effective_level(os_atomic_load(&sm8750_cpuidle_cur, relaxed),
++	    os_atomic_load(&baldur_cpuidle_wfi_holds, relaxed), baldur_cpuidle_allow_cluster);
++	int level = sm8750_idle_pick(pc, cdp->cpu_number, eff_level, mach_absolute_time(),
+ 	    cdp->rtcPop, &param);
+ 	(void)sm8750_idle_do(cdp, pc, level, param, t0, true);
+ }
+@@ -1268,6 +1273,30 @@ sm8750_cpuidle_latency_release(int handle)
+ 	simple_unlock(&sm8750_latency_lock);
+ }
+ 
++__attribute__((used)) void
++baldur_cpuidle_wfi_hold(void)
++{
++	os_atomic_inc(&baldur_cpuidle_wfi_holds, acq_rel);
++}
++
++__attribute__((used)) void
++baldur_cpuidle_wfi_release(void)
++{
++	uint32_t cur = os_atomic_load(&baldur_cpuidle_wfi_holds, acquire);
++	while (cur != 0u) {
++		if (os_atomic_cmpxchg(&baldur_cpuidle_wfi_holds, cur, cur - 1u, acq_rel)) {
++			return;
++		}
++		cur = os_atomic_load(&baldur_cpuidle_wfi_holds, acquire);
++	}
++}
++
++__attribute__((used)) uint32_t
++baldur_cpuidle_wfi_hold_count(void)
++{
++	return os_atomic_load(&baldur_cpuidle_wfi_holds, acquire);
++}
++
+ /* ---- the report ---- */
+ 
+ static int sm8750_sleep_visible_level(void);
+@@ -1344,10 +1373,11 @@ sm8750_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __un
+ size_t
+ sm8750_cpuidle_format(char *buf, size_t len)
+ {
+-	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode%s, latency limit %u us; psci version %#llx, CPU_SUSPEND "
+-	    "features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
+-	    "platform-coordinated", sm8750_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&sm8750_latency_us, relaxed),
+-	    sm8750_psci_version, sm8750_psci_suspend_features);
++	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode%s, latency limit %u us, wfi holds %u, cluster-idle %s; "
++	    "psci version %#llx, CPU_SUSPEND features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max,
++	    sm8750_osi ? "OS-initiated" : "platform-coordinated", sm8750_cpuidle_pd ? ", ret as power-down" : "",
++	    os_atomic_load(&sm8750_latency_us, relaxed), os_atomic_load(&baldur_cpuidle_wfi_holds, relaxed),
++	    baldur_cpuidle_allow_cluster ? "allowed" : "capped-ret", sm8750_psci_version, sm8750_psci_suspend_features);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
+ 		n += sm8750_cpuidle_line(buf + n, len - n, cpu, false);
+@@ -1416,8 +1446,10 @@ sm8750_pm_domains_setup(int deepest)
+ static void
+ sm8750_cpuidle_init(void)
+ {
+-	uint32_t level = 0, probe = 0, pd = 0;
+-	PE_parse_boot_argn("sm8750-cpuidle", &level, sizeof(level));
++	uint32_t level = 0, probe = 0, pd = 0, allow_cluster = 0, usb_guard = 0;
++	if (!PE_parse_boot_argn("baldur-cpuidle", &level, sizeof(level))) {
++		PE_parse_boot_argn("sm8750-cpuidle", &level, sizeof(level));
++	}
+ 	PE_parse_boot_argn("sm8750-pm-probe", &probe, sizeof(probe));
+ 	if (level == 0 && probe == 0) {
+ 		return;
+@@ -1441,6 +1473,13 @@ sm8750_cpuidle_init(void)
+ 	if (level > SM8750_IDLE_LEVELS - 1) {
+ 		level = SM8750_IDLE_LEVELS - 1;
+ 	}
++	PE_parse_boot_argn("baldur-cpuidle-allow-cluster", &allow_cluster, sizeof(allow_cluster));
++	baldur_cpuidle_allow_cluster = allow_cluster == 1;
++	if (!baldur_cpuidle_allow_cluster && level > 1) {
++		printf("baldur-cpuidle: TB323FU SM8850 erratum: capping runtime cpuidle %u -> 1 (ret 0x00000004 only; "
++		    "s2idle still uses cl5/ss3; set baldur-cpuidle-allow-cluster=1 to override)\n", level);
++		level = 1;
++	}
+ 	if (level == 3 && !sm8750_llcc_island_ok()) {
+ 		if (sm8750_llcc_live) {
+ 			printf("sm8750-cpuidle: level 3 with the LLCC island slice not reserved now: ss3 waits for it (read at each ss3 decision, "
+@@ -1452,6 +1491,16 @@ sm8750_cpuidle_init(void)
+ 	}
+ 	PE_parse_boot_argn("sm8750-cpuidle-pd", &pd, sizeof(pd));
+ 	PE_parse_boot_argn("sm8750-cpuidle-period", &sm8750_cpuidle_period, sizeof(sm8750_cpuidle_period));
++	PE_parse_boot_argn("baldur-cpuidle-usb-guard", &usb_guard, sizeof(usb_guard));
++	if (usb_guard == 1) {
++		uint32_t usbhost = 0, sm_usbhost = 0;
++		PE_parse_boot_argn("baldur-usbhost", &usbhost, sizeof(usbhost));
++		PE_parse_boot_argn("sm8750-usbhost", &sm_usbhost, sizeof(sm_usbhost));
++		if (usbhost != 0 || sm_usbhost != 0) {
++			baldur_cpuidle_wfi_hold();
++			printf("baldur-cpuidle: baldur-cpuidle-usb-guard=1 holding runtime WFI while USB host is active (s2idle unaffected)\n");
++		}
++	}
+ 	sm8750_cpuidle_pd = pd == 1;
+ 	sm8750_pm_domains_setup((int)level);
+ 	sm8750_cpuidle_max = (int)level;
+@@ -1523,7 +1572,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_cpuidle_init);
+ #define SM8750_PON_PPID          0x013u
+ #define SM8750_PON_RT_STS        0x10
+ #define SM8750_TLMM              0x0F100000ULL
+-#define SM8750_GPIO_HALL         80
++#define SM8750_GPIO_HALL         SM8750_PDC_HALL_GPIO
+ #define SM8750_GPIO_KBD_STATUS   95
+ 
+ static bool sm8750_sleep_on;
+@@ -1541,11 +1590,12 @@ static uint32_t sm8750_sleep_wdt = 1;              /* sm8750-sleep-wdt */
+ static uint32_t sm8750_sleep_test_s, sm8750_sleep_test_count = 1;
+ static uint32_t sm8750_gpio_hall = SM8750_GPIO_HALL, sm8750_gpio_kbd_status = SM8750_GPIO_KBD_STATUS;
+ 
+-static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
++static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_map, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
+ static volatile uint32_t *sm8750_spmi_intr, *sm8750_pon_chnl, *sm8750_rtc_alarm_chnl, *sm8750_ipcc;
+ static volatile uint8_t *sm8750_pdc_base;
+ static volatile uint32_t *sm8750_pdc_spicfg;
+-static uint32_t sm8750_spmi_count;
++static uint32_t sm8750_spmi_version, sm8750_spmi_count;
++static bool sm8750_spmi_v8;
+ static int sm8750_pon_apid = -1, sm8750_typec_apid = -1;
+ static int sm8750_rtc_read_apid = -1, sm8750_rtc_alarm_apid = -1;
+ static volatile uint32_t *baldur_hall, *sm8750_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
+@@ -1695,11 +1745,40 @@ sm8750_spmi_write(volatile uint32_t *chnl, uint8_t reg, const uint8_t *value, un
+ static volatile uint32_t *
+ sm8750_spmi_map_ee0_chnl(int apid)
+ {
+-	if (apid < 0 || sm8750_spmi_cnfg == NULL || (sm8750_spmi_cnfg[apid] & 7u) != 0u) {
++	if (apid < 0 || (uint32_t)apid >= sm8750_spmi_count || sm8750_spmi_cnfg == NULL ||
++	    (sm8750_spmi_cnfg[apid] & 7u) != 0u) {
++		return NULL;
++	}
++	const uint64_t pa = sm8750_spmi_chnl_pa(sm8750_spmi_v8, (uint32_t)apid);
++	const vm_offset_t page = ml_io_map(pa & ~0xfffULL, 0x1000);
++	if (page == 0) {
++		return NULL;
++	}
++	volatile uint32_t *chnl = (volatile uint32_t *)(page + (pa & 0xfffULL));
++	/*
++	 * Mandatory XPU safety gate (v8 chnl stride 0x200 / v7 stride 0x1000): verify EE 0 ownership
++	 * and cross-check read-only TYPE/SUBTYPE (regs 0x04..0x05) via chnl against obsrvr before
++	 * returning a writable channel pointer.
++	 */
++	uint8_t obsv_kind[2] = { 0u, 0u };
++	if (sm8750_spmi_read(apid, 0x04u, obsv_kind, 2u) != 0) {
++		printf("sm8750-sleep: SPMI XPU gate refused APID %d (obsrvr TYPE/SUBTYPE read failed)\n", apid);
+ 		return NULL;
+ 	}
+-	return (volatile uint32_t *)ml_io_map(
+-	    SM8750_SPMI_CHNLS_PA + (uint64_t)(uint32_t)apid * SM8750_SPMI_CHNL_STRIDE, 0x1000);
++	(void)sm8750_spmi_done(&chnl[2], 2000);
++	chnl[0] = (1u << 27) | (0x04u << 4) | 1u; /* read-only ExtReadL 2 bytes */
++	if (!sm8750_spmi_done(&chnl[2], 100000)) {
++		printf("sm8750-sleep: SPMI XPU gate refused APID %d (chnl %#llx ExtReadL failed)\n", apid, pa);
++		return NULL;
++	}
++	const uint32_t lo = chnl[6];
++	const uint8_t chnl_kind[2] = { (uint8_t)(lo & 0xffu), (uint8_t)((lo >> 8) & 0xffu) };
++	if (!sm8750_spmi_kind_matches(obsv_kind, chnl_kind)) {
++		printf("sm8750-sleep: SPMI XPU gate refused APID %d (TYPE/SUBTYPE mismatch obsv=%02x/%02x chnl=%02x/%02x)\n",
++		    apid, obsv_kind[0], obsv_kind[1], chnl_kind[0], chnl_kind[1]);
++		return NULL;
++	}
++	return chnl;
+ }
+ 
+ static bool
+@@ -1790,15 +1869,19 @@ sm8750_pdc_set_spi_level(uint32_t intid, bool level)
+ static int
+ sm8750_spmi_apid(uint32_t ppid)
+ {
++	volatile uint32_t *map_tbl = sm8750_spmi_v8 ? sm8750_spmi_map : (sm8750_spmi_core + (0x2000 >> 2));
++	if (map_tbl == NULL || sm8750_spmi_cnfg == NULL) {
++		return -1;
++	}
+ 	int found = -1;
+ 	uint32_t owner = 8;
+ 	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
+-		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
+-		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++		uint32_t map = map_tbl[i];
++		if (map == 0u || map == 0xffffffffu || sm8750_spmi_map_ppid(sm8750_spmi_version, map) != ppid) {
+ 			continue;
+ 		}
+-		uint32_t o = sm8750_spmi_cnfg[i] & 7;
+-		if (found < 0 || (o == 0 && owner != 0)) {
++		uint32_t o = sm8750_spmi_cnfg[i] & 7u;
++		if (found < 0 || (o == 0u && owner != 0u)) {
+ 			found = (int)i;
+ 			owner = o;
+ 		}
+@@ -1811,13 +1894,20 @@ sm8750_spmi_apid(uint32_t ppid)
+ static int
+ sm8750_typec_find(void)
+ {
++	volatile uint32_t *map_tbl = sm8750_spmi_v8 ? sm8750_spmi_map : (sm8750_spmi_core + (0x2000 >> 2));
++	if (map_tbl == NULL) {
++		return -1;
++	}
+ 	bool have = false;
+ 	uint16_t best = 0;
+ 	uint8_t subtype = 0;
+ 	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
+-		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
+-		uint32_t ppid = (map >> 8) & 0xfff;
+-		if (map == 0 || (ppid >> 8) != 7) {
++		uint32_t map = map_tbl[i];
++		if (map == 0u || map == 0xffffffffu) {
++			continue;
++		}
++		uint32_t ppid = sm8750_spmi_map_ppid(sm8750_spmi_version, map);
++		if ((ppid >> 8) != 7) {
+ 			continue;
+ 		}
+ 		uint16_t address = (uint16_t)((ppid & 0xff) << 8);
+@@ -1847,11 +1937,23 @@ sm8750_sleep_hw_setup(void)
+ 	}
+ 	sm8750_sleep_hw_ready = true;
+ 	sm8750_spmi_core = (volatile uint32_t *)ml_io_map(SPMI_ARB_CORE, 0x3000);
+-	sm8750_spmi_cnfg = (volatile uint32_t *)ml_io_map(SPMI_ARB_CNFG, 0x1000);
+-	sm8750_spmi_obsv = (volatile uint32_t *)ml_io_map(SPMI_ARB_OBSV, 0x20 * 1024);
+-	if (sm8750_spmi_core != NULL && sm8750_spmi_cnfg != NULL && sm8750_spmi_obsv != NULL) {
+-		uint32_t version = sm8750_spmi_core[0], count = sm8750_spmi_core[1] & 0x7ff;
+-		if ((version >> 28) == 7 && count != 0 && count <= 1024) {
++	if (sm8750_spmi_core != NULL) {
++		uint32_t version = sm8750_spmi_core[0], feat = sm8750_spmi_core[1];
++		uint32_t count = sm8750_spmi_apid_count(version, feat);
++		bool v8 = sm8750_spmi_is_v8(version);
++		if (v8 && count != 0u) {
++			sm8750_spmi_map = (volatile uint32_t *)ml_io_map(SM8850_SPMI_MAP_PA, SM8850_SPMI_MAP_SIZE);
++			sm8750_spmi_cnfg = (volatile uint32_t *)ml_io_map(SM8850_SPMI_OWNER0_PA, SM8850_SPMI_OWNER0_SIZE);
++			sm8750_spmi_obsv = (volatile uint32_t *)ml_io_map(SM8850_SPMI_OBSV_PA, 0x20u * SM8850_SPMI_BUS0_MAX_APIDS);
++			sm8750_spmi_intr = (volatile uint32_t *)ml_io_map(SM8850_SPMI_INTR0_PA, 0x1000);
++		} else if (!v8 && count != 0u) {
++			sm8750_spmi_cnfg = (volatile uint32_t *)ml_io_map(SPMI_ARB_CNFG, 0x1000);
++			sm8750_spmi_obsv = (volatile uint32_t *)ml_io_map(SPMI_ARB_OBSV, 0x20 * 1024);
++			sm8750_spmi_intr = (volatile uint32_t *)ml_io_map(SM8750_SPMI_INTR_PA, 0x1000);
++		}
++		if (count != 0u && sm8750_spmi_cnfg != NULL && sm8750_spmi_obsv != NULL && (!v8 || sm8750_spmi_map != NULL)) {
++			sm8750_spmi_version = version;
++			sm8750_spmi_v8 = v8;
+ 			sm8750_spmi_count = count;
+ 			sm8750_pon_apid = sm8750_spmi_apid(SM8750_PON_PPID);
+ 			sm8750_rtc_read_apid = sm8750_spmi_apid(SM8750_PPID_RTC_READ);
+@@ -1861,15 +1963,16 @@ sm8750_sleep_hw_setup(void)
+ 			if (sm8750_sleep_wake & SM8750_SRC_USB) {
+ 				sm8750_typec_apid = sm8750_typec_find();
+ 			}
++			printf("sm8750-sleep: SPMI arbiter %s ver %#x, %u bus0 APIDs\n", v8 ? "v8" : "v7", version, count);
+ 		} else {
+-			printf("sm8750-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
++			printf("sm8750-sleep: SPMI arbiter version %#x, feat %#x (%u APIDs): unsupported or unmapped, no power key wake\n",
++			    version, feat, count);
+ 		}
+ 	}
+ 	baldur_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_hall * 0x1000ULL, 0x1000);
+ 	sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_kbd_status * 0x1000ULL, 0x1000);
+ 	sm8750_pdc_base = (volatile uint8_t *)ml_io_map(SM8750_PDC_BASE_PA, SM8750_PDC_SIZE);
+ 	sm8750_pdc_spicfg = (volatile uint32_t *)ml_io_map(SM8750_PDC_SPI_CFG_PAGE_PA, 0x1000);
+-	sm8750_spmi_intr = (volatile uint32_t *)ml_io_map(SM8750_SPMI_INTR_PA, 0x1000);
+ 	sm8750_ipcc = (volatile uint32_t *)ml_io_map(SM8750_IPCC_PHYS, SM8750_IPCC_SIZE);
+ 	if (sm8750_pdc_base != NULL) {
+ 		sm8750_pdc_version = sm8750_pdc_rd32(SM8750_PDC_VERSION_REG);
+@@ -3136,7 +3239,10 @@ static void
+ sm8750_sleep_init(void)
+ {
+ 	uint32_t on = 0;
+-	if (!PE_parse_boot_argn("sm8750-sleep", &on, sizeof(on)) || on != 1) {
++	if (!PE_parse_boot_argn("baldur-s2idle", &on, sizeof(on))) {
++		PE_parse_boot_argn("sm8750-sleep", &on, sizeof(on));
++	}
++	if (on != 1) {
+ 		return;
+ 	}
+ 	sm8750_rpmh_ensure_init();
+@@ -3144,7 +3250,9 @@ sm8750_sleep_init(void)
+ 		printf("sm8750-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
+ 		return;
+ 	}
+-	PE_parse_boot_argn("sm8750-sleep-state", &sm8750_sleep_state, sizeof(sm8750_sleep_state));
++	if (!PE_parse_boot_argn("baldur-s2idle-state", &sm8750_sleep_state, sizeof(sm8750_sleep_state))) {
++		PE_parse_boot_argn("sm8750-sleep-state", &sm8750_sleep_state, sizeof(sm8750_sleep_state));
++	}
+ 	PE_parse_boot_argn("sm8750-sleep-poll", &sm8750_sleep_poll_ms, sizeof(sm8750_sleep_poll_ms));
+ 	PE_parse_boot_argn("sm8750-sleep-wake", &sm8750_sleep_wake, sizeof(sm8750_sleep_wake));
+ 	PE_parse_boot_argn("sm8750-sleep-max", &sm8750_sleep_max_s, sizeof(sm8750_sleep_max_s));
+@@ -3221,6 +3329,22 @@ sm8750_cpuidle_latency_release(int handle __unused)
+ {
+ }
+ 
++__attribute__((used)) void
++baldur_cpuidle_wfi_hold(void)
++{
++}
++
++__attribute__((used)) void
++baldur_cpuidle_wfi_release(void)
++{
++}
++
++__attribute__((used)) uint32_t
++baldur_cpuidle_wfi_hold_count(void)
++{
++	return 0u;
++}
++
+ /* ==== k27 0062 stubs begin ==== */
+ size_t
+ sm8750_sleep_format(char *buf, size_t len)
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index e043750..1a03aec 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -35,6 +35,14 @@ int sm8750_cpuidle_set_level(int level);
+  */
+ int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+ void sm8750_cpuidle_latency_release(int handle);
++/*
++ * Baldur (SM8850) runtime-only WFI hold: forces runtime cpuidle to plain WFI (level 0) while active
++ * (e.g. while USB host is active, avoiding SM8850 OTG inbound transfer stalls) without blocking
++ * system s2idle (ret / cl5 / ss3). Reference-counted and safe from any context.
++ */
++void baldur_cpuidle_wfi_hold(void);
++void baldur_cpuidle_wfi_release(void);
++uint32_t baldur_cpuidle_wfi_hold_count(void);
+ 
+ /* k27 0062: sm8750-sleep=1. machdep.sm8750_sleep (string). */
+ size_t sm8750_sleep_format(char *buf, size_t len);
+diff --git a/osfmk/arm64/sm8750_pm_blockers.h b/osfmk/arm64/sm8750_pm_blockers.h
+index 1aa5458..33ebbdc 100644
+--- a/osfmk/arm64/sm8750_pm_blockers.h
++++ b/osfmk/arm64/sm8750_pm_blockers.h
+@@ -280,19 +280,19 @@ sm8750_smem_read_sleep_stat(const volatile uint32_t *smem, uint32_t smem_size,
+ 	return true;
+ }
+ 
+-/* ---- 2. LLCC ISLAND1 (SCID 12) pre-ADSP reservation plan (Linux llcc-qcom.c) ---- */
++/* ---- 2. LLCC ISLAND1 (SCID 12) pre-ADSP reservation plan (SM8850 kaanapali, baldur live-fdt) ---- */
+ 
+-#define SM8750_LLCC_BCAST_OR_PA     0x26800000ULL /* sm8750.dtsi llcc_broadcast_base */
+-#define SM8750_LLCC_BCAST_AND_PA    0x26C00000ULL /* sm8750.dtsi llcc_broadcast_and_base */
+-#define SM8750_LLCC_BANK0_PA        0x24800000ULL /* sm8750.dtsi llcc0_base */
++#define SM8750_LLCC_BCAST_OR_PA     0x34800000ULL /* baldur live-fdt cache-controller@31800000 llcc_broadcast_base */
++#define SM8750_LLCC_BCAST_AND_PA    0x34C00000ULL /* baldur live-fdt cache-controller@31800000 llcc_broadcast_and_base */
++#define SM8750_LLCC_BANK0_PA        0x31800000ULL /* baldur live-fdt cache-controller@31800000 llcc0_base */
+ #define SM8750_LLCC_V6_HW_INFO_OFF  0x64000u      /* llcc_v6_reg_offset[LLCC_COMMON_HW_INFO] */
+ #define SM8750_LLCC_V6_STATUS0_OFF  0x6400Cu      /* llcc_v6_reg_offset[LLCC_COMMON_STATUS0] */
+-#define SM8750_LLCC_ISLAND1_SCID    12u           /* sm8750_data LLCC_ISLAND1 */
++#define SM8750_LLCC_ISLAND1_SCID    12u           /* kaanapali_data LLCC_ISLAND1 */
+ #define SM8750_LLCC_ISLAND1_STAT    (SM8750_LLCC_ISLAND1_SCID * 0x1000u + 4u)
+ #define SM8750_LLCC_V6_MIN_VER      0x06000000u   /* LLCC_VERSION_6_0_0_0 */
+-#define SM8750_LLCC_ISLAND1_RES     0x7FFFFFFFu   /* sm8750_data .res_ways (commit fe4e21aecb0b) */
++#define SM8750_LLCC_ISLAND1_RES     0x3FFu        /* kaanapali_data .res_ways (Linux llcc-qcom.c) */
+ #define SM8750_LLCC_ISLAND1_BONUS   0u
+-#define SM8750_LLCC_ISLAND1_CAP_KIB 7936u         /* sm8750_data .max_cap */
++#define SM8750_LLCC_ISLAND1_CAP_KIB 1280u         /* kaanapali_data .max_cap */
+ #define SM8750_LLCC_ISLAND1_ATTR2   ((1u << 8) | (7u << 12)) /* fixed_size=1, priority=7 */
+ 
+ enum sm8750_llcc_plan_status {
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index 72f6039..7911dcc 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -99,11 +99,31 @@ sm8750_pm_osi_supported(int64_t features)
+ 	return features >= 0 && (features & 1) != 0;
+ }
+ 
+-/* The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it: reserved ways 0x7fffffff, no bonus ways. */
++/* The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it: SM8850 (0x3ff) or SM8750 (0x7fffffff) reserved ways, no bonus ways. */
+ static inline bool
+ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ {
+-	return reserved_ways == 0x7fffffffu && bonus_ways == 0;
++	return (reserved_ways == 0x3ffu || reserved_ways == 0x7fffffffu) && bonus_ways == 0u;
++}
++
++/*
++ * Baldur (TB323FU / SM8850) runtime cpuidle policy cap (never applied to system s2idle):
++ *   1. If any runtime WFI hold is active (SM8850 USB OTG inbound transfer quirk), stay in WFI (0).
++ *   2. Unless allow_cluster is explicitly opted in, cap runtime cpuidle at level 1 (ret 0x00000004)
++ *      per TB323FU firmware erratum (cl5/ss3 in runtime cpuidle stalls cluster0 CPUs / resets SoC,
++ *      while s2idle still uses cl5/ss3 safely).
++ */
++static inline int
++baldur_cpuidle_effective_level(int configured_level, uint32_t wfi_holds, bool allow_cluster)
++{
++	if (wfi_holds != 0u || configured_level <= 0) {
++		return 0;
++	}
++	int level = configured_level < SM8750_PM_LEVELS ? configured_level : (SM8750_PM_LEVELS - 1);
++	if (!allow_cluster && level > 1) {
++		level = 1;
++	}
++	return level;
+ }
+ 
+ /* ---- k27 0062: the wake sources ---- */
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index 6cf6552..436ac3a 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -1853,8 +1853,10 @@ sm8750_rpmh_preserve_mmcx_sleep(struct sm8750_rpmh_cache *c)
+ 	c->dirty = true;
+ }
+ 
+-/* Linux drivers/soc/qcom/qcom_stats.c rpmh_data.ddr_stats_offset = 0xb8 (SM8750_RPMH_STATS + 0xb8). */
++/* Linux drivers/soc/qcom/qcom_stats.c: SM8750 ddr_stats_offset = 0xb8; SM8850 rpmh-stats-v4 may shift inside 0x400 SRAM. */
+ #define SM8750_DDR_STATS_OFF        0xB8u
++#define SM8750_DDR_STATS_SCAN_MAX   0x200u
++#define SM8750_RPMH_STATS_SIZE      0x400u
+ #define SM8750_DDR_STATS_MAGIC      0xA1157A75u
+ #define SM8750_DDR_STATS_MAX_MODES  20u
+ #define SM8750_DDR_STATS_TYPE_LPM   0u
+@@ -1883,10 +1885,22 @@ sm8750_ddr_stats_capture(const volatile uint32_t *rpmh_stats, struct sm8750_ddr_
+ 	if (rpmh_stats == NULL) {
+ 		return;
+ 	}
+-	const uint32_t base32 = SM8750_DDR_STATS_OFF / 4u;
+-	out->magic = rpmh_stats[base32 + 0u];
++	uint32_t byte_off = SM8750_DDR_STATS_OFF;
++	uint32_t magic = rpmh_stats[byte_off / 4u];
++	if (magic != SM8750_DDR_STATS_MAGIC) {
++		for (uint32_t scan = SM8750_DDR_STATS_OFF + 4u; scan <= SM8750_DDR_STATS_SCAN_MAX; scan += 4u) {
++			if (rpmh_stats[scan / 4u] == SM8750_DDR_STATS_MAGIC) {
++				byte_off = scan;
++				magic = SM8750_DDR_STATS_MAGIC;
++				break;
++			}
++		}
++	}
++	const uint32_t base32 = byte_off / 4u;
++	out->magic = magic;
+ 	out->count = rpmh_stats[base32 + 1u];
+-	if (out->magic != SM8750_DDR_STATS_MAGIC || out->count > SM8750_DDR_STATS_MAX_MODES) {
++	if (out->magic != SM8750_DDR_STATS_MAGIC || out->count > SM8750_DDR_STATS_MAX_MODES ||
++	    byte_off + 8u + out->count * 16u > SM8750_RPMH_STATS_SIZE) {
+ 		return;
+ 	}
+ 	for (uint32_t i = 0u; i < out->count; i++) {
+diff --git a/osfmk/arm64/sm8750_rtc.h b/osfmk/arm64/sm8750_rtc.h
+index c0f7d72..8f6e2ed 100644
+--- a/osfmk/arm64/sm8750_rtc.h
++++ b/osfmk/arm64/sm8750_rtc.h
+@@ -19,7 +19,9 @@
+ #define SM8750_RTC_EN_CTL 0x46u
+ #define SM8750_RTC_ENABLED 0x80u
+ #define SM8750_RTC_RDATA 0x48u
+-#define SM8750_RTC_SDAM_OFFSET 0x72u
++#define SM8750_RTC_SDAM_SIZE_REG 0x44u /* SDAM block count (usable SRAM: [0x40, 0x40 + size * 32)) */
++#define SM8750_RTC_SDAM_OFFSET 0x72u   /* legacy SM8750/v7 default */
++#define BALDUR_RTC_SDAM_OFFSET 0xBCu   /* SM8850/baldur default (unclaimed in live-fdt, matches board.toml [rtc] & OPD2515) */
+ /* A sum outside [2026-01-01, 2100-01-01) is not taken as the date: a zero, erased or stale offset. */
+ #define SM8750_RTC_UTC_MIN 1767225600u
+ #define SM8750_RTC_UTC_MAX 4102444800u
+@@ -63,6 +65,61 @@ static inline int sm8750_rtc_plausible(uint32_t utc)
+ 	return utc >= SM8750_RTC_UTC_MIN && utc < SM8750_RTC_UTC_MAX;
+ }
+ 
++/*
++ * SDAM offset cell safety guard (prevents overwriting unrecognized Qualcomm SDAM cells):
++ *   - EMPTY:   0x00000000 or 0xffffffff (uninitialized / erased; safe to claim)
++ *   - VALID:   count + cell in [2026-01-01, 2100-01-01) (wall-clock offset; safe to update)
++ *   - FOREIGN: non-zero value yielding an implausible date (NEVER overwrite!)
++ */
++enum sm8750_rtc_cell_state {
++	SM8750_RTC_CELL_EMPTY   = 0,
++	SM8750_RTC_CELL_VALID   = 1,
++	SM8750_RTC_CELL_FOREIGN = 2,
++};
++
++static inline enum sm8750_rtc_cell_state sm8750_rtc_classify_cell(uint32_t cell_val, uint32_t rtc_count)
++{
++	if (cell_val == 0u || cell_val == 0xffffffffu) {
++		return SM8750_RTC_CELL_EMPTY;
++	}
++	return sm8750_rtc_plausible(sm8750_rtc_utc(rtc_count, cell_val)) ? SM8750_RTC_CELL_VALID : SM8750_RTC_CELL_FOREIGN;
++}
++
++static inline const char *sm8750_rtc_cell_state_name(enum sm8750_rtc_cell_state st)
++{
++	return st == SM8750_RTC_CELL_EMPTY ? "empty" : st == SM8750_RTC_CELL_VALID ? "valid" : "foreign";
++}
++
++/* Verify 4-byte SDAM cell [cell_off, cell_off+4) fits inside usable SRAM [0x40, 0x40 + size_reg * 32). */
++static inline int sm8750_rtc_sdam_cell_in_bounds(uint8_t sdam_size_reg, uint32_t cell_off)
++{
++	if (cell_off < 0x40u || cell_off > 0xfcu || sdam_size_reg == 0u) {
++		return 0;
++	}
++	const uint32_t end = 0x40u + (uint32_t)sdam_size_reg * 32u;
++	return (cell_off + 4u) <= end;
++}
++
++/*
++ * Plan an SDAM offset write for TARGET_UTC in [2026, 2100). Returns 0 and sets *out_offset on success,
++ * -1 if target_utc/args are invalid, -2 if EXISTING_CELL is FOREIGN (refused), -3 if offset hits sentinel.
++ */
++static inline int sm8750_rtc_plan_write(uint32_t rtc_count, uint64_t target_utc, uint32_t existing_cell, uint32_t *out_offset)
++{
++	if (!out_offset || target_utc < SM8750_RTC_UTC_MIN || target_utc >= SM8750_RTC_UTC_MAX) {
++		return -1;
++	}
++	if (sm8750_rtc_classify_cell(existing_cell, rtc_count) == SM8750_RTC_CELL_FOREIGN) {
++		return -2;
++	}
++	const uint32_t new_off = (uint32_t)target_utc - rtc_count;
++	if (new_off == 0u || new_off == 0xffffffffu) {
++		return -3;
++	}
++	*out_offset = new_off;
++	return 0;
++}
++
+ struct sm8750_rtc_date {
+ 	uint32_t year, month, day, hour, minute, second;
+ };
+-- 
+2.39.5
+

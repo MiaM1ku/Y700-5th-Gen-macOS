@@ -911,6 +911,127 @@ static void directZeroWarmupTests() {
   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
   CHECK(tx.shutdown() == 0);
 }
+struct PeerSm8850 : Peer {
+  struct Sm8850Ops {
+    bool fault = false, watchdog = false;
+    uint64_t lastWdPa = 0;
+    uint32_t rd(uint64_t pa)
+    {
+      if (pa == sm8850::kIris + kWrapperIntrStatus) {
+        lastWdPa = pa;
+        return watchdog ? 8u : 0u;
+      }
+      return (fault && (pa & 4095) == vsmmu::kFsr) ? 2u : 0u;
+    }
+  } ops;
+  SocProfile socProfile() const { return SocProfile::Sm8850; }
+};
+static void vpu4DecoderSessionTests()
+{
+  // SM8850 Iris VPU 4.0 decoder session: verifies HFI_PROP_PIPE == 2 (both pre- and post-PSC),
+  // vpu4=true layout/persist, and watchdog polling at 0x020b000c (not SM8750 0x0aab000c).
+  PeerSm8850 p;
+  p.hevc = true;
+  p.depth = 10;
+  p.hevcPicture = 1;
+  p.firmwareMinimum = 6;
+  CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 10, true));
+  Layout layout;
+  CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 10, 0, true));
+  CHECK(layout.geo.vpu4x && layout.geo.numPipes == 2 && layout.persistBytes() == 733440u);
+  p.expectedInputCap = layout.inputBytes();
+  SelfTest<PeerSm8850> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = 320;
+  tx.activeHeight = 256;
+  tx.expectedDepth = 10;
+  tx.expectedProfile = 2;
+  tx.expectedLevel = 4;
+  tx.expectedTier = 0;
+  tx.psc.resolution = 0x01400100;
+  tx.psc.depth = 0x000a000a;
+  tx.psc.profile = 2;
+  tx.psc.level = 4;
+  tx.psc.tier = 0;
+  tx.initialPsc = tx.psc;
+  tx.sessionId = 0x56358850;
+  tx.checkGolden = false;
+  tx.accessUnit = nullptr;
+  tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0);
+  CHECK(tx.nativeInput(0x56358850, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0);
+  CHECK(layout.geo.vpu4x && layout.geo.numPipes == 2); // adoptPscGeometry must preserve VPU 4.0 profile
+  unsigned pipeProps = 0;
+  for (const auto &v : p.properties) {
+    if (v[0] == 0x0300010b) {
+      CHECK(v[3] == 2u); // SM8850 Iris VPU 4.0 has 2 VPP pipes, never 4!
+      ++pipeProps;
+    }
+  }
+  CHECK(pipeProps >= 2u); // both pre-PSC and post-PSC HFI_PROP_PIPE sent with 2
+  CHECK(p.ops.lastWdPa == sm8850::kIris + kWrapperIntrStatus);
+  SelfTest<PeerSm8850>::OutputFrame out;
+  CHECK(tx.popOutput(out) && out.token == kTimestamp && out.bytes == p.hg.raw);
+  CHECK(tx.releaseOutput(out.index, out.token) == 0);
+  CHECK(tx.shutdown() == 0 && tx.r.closed);
+  // Boot #3 live SM8850 regression: 4K 10-bit HEVC (initCodec 3840x2176 minDpb=6 -> PSC 3840x2160 depth=10 N=8).
+  // Previously failed at phase 4 (-19) because pscGeometry/adoptPscGeometry omitted layout.geo.vpu4x, checking VPU 3.5
+  // LINE (5,956,096 B) against VPU 4.0 LINE capacity (5,220,352 B).
+  {
+    PeerSm8850 p4k;
+    p4k.hevc = true;
+    p4k.depth = 10;
+    p4k.hevcPicture = 1;
+    p4k.firmwareMinimum = 8;
+    CHECK(p4k.hg.configure(caps::CodecId::Hevc, 3840, 2160, 10, true));
+    Layout l4k;
+    CHECK(l4k.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 6, true));
+    CHECK(l4k.geo.vpu4x && l4k.geo.numPipes == 2 && l4k.dpbCount == 10u);
+    p4k.expectedInputCap = l4k.inputBytes();
+    SelfTest<PeerSm8850> t4k(p4k, l4k);
+    t4k.streaming = true;
+    t4k.activeWidth = 3840;
+    t4k.activeHeight = 2160;
+    t4k.expectedDepth = 10;
+    t4k.expectedProfile = 2;
+    t4k.expectedLevel = 11;
+    t4k.expectedTier = 0;
+    t4k.psc.resolution = 0x0f000880;
+    t4k.psc.depth = 0x000a000a;
+    t4k.psc.profile = 2;
+    t4k.psc.level = 11;
+    t4k.psc.tier = 0;
+    t4k.initialPsc = t4k.psc;
+    t4k.sessionId = 0x56360001;
+    t4k.checkGolden = false;
+    t4k.accessUnit = nullptr;
+    t4k.accessUnitBytes = 0;
+    CHECK(t4k.prepareInput() == 0);
+    CHECK(t4k.nativeInput(0x56360001, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+    CHECK(t4k.transaction() == 0 && t4k.pump() == 0);
+    CHECK(l4k.geo.vpu4x && l4k.geo.numPipes == 2 && l4k.geo.width == 3840u && l4k.geo.height == 2160u);
+    CHECK(t4k.r.psc == 1 && t4k.psc.n == 8u && p4k.dpbs == 8u);
+    CHECK(!p4k.comvSizes.empty() && p4k.comvSizes.back() == 8355840u * 8u + 512u);
+    SelfTest<PeerSm8850>::OutputFrame out4k;
+    CHECK(t4k.popOutput(out4k) && out4k.token == kTimestamp && out4k.bytes == p4k.hg.raw);
+    CHECK(t4k.releaseOutput(out4k.index, out4k.token) == 0);
+    CHECK(t4k.shutdown() == 0 && t4k.r.closed);
+  }
+  // Watchdog interrupt at SM8850 wrapper base 0x020b000c fails closed.
+  {
+    PeerSm8850 pw;
+    pw.hevc = true; pw.depth = 8; pw.firmwareMinimum = 4;
+    CHECK(pw.hg.configure(caps::CodecId::Hevc, 320, 256, 8, true));
+    Layout lw; CHECK(lw.initCodec(caps::CodecId::Hevc, 320, 256, 8, 0, true));
+    SelfTest<PeerSm8850> tw(pw, lw);
+    tw.streaming = true; tw.activeWidth = 320; tw.activeHeight = 256; tw.expectedDepth = 8;
+    tw.psc.resolution = 0x01400100; tw.psc.depth = 0x00080008; tw.initialPsc = tw.psc;
+    CHECK(tw.prepareInput() == 0);
+    pw.ops.watchdog = true;
+    CHECK(tw.pump() == kErrWatchdog && pw.ops.lastWdPa == sm8850::kIris + kWrapperIntrStatus);
+  }
+}
 int main()
 {
   hevcProtocolTests();
@@ -919,6 +1040,7 @@ int main()
   directZeroWarmupTests();
   generalGeometryTests();
   vp9AndAv1SessionTests();
+  vpu4DecoderSessionTests();
   nativeTests();
   layoutTests();
   for (unsigned n : {1u, 4u, 7u, 64u})

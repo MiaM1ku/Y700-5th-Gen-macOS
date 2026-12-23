@@ -417,7 +417,8 @@ int sm8750_video_vt_attach(void) {
     droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published; write 1 to publish";
     droidvm_vtpv_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&droidvm_vtpv_oid);
-    uint32_t enabled = 0;
+    uint32_t enabled = 0, baldurEnabled = 0;
     PE_parse_boot_argn("sm8750-video-vt", &enabled, sizeof enabled);
-    return enabled ? publish() : 0;
+    PE_parse_boot_argn("baldur-video-vt", &baldurEnabled, sizeof baldurEnabled);
+    return (enabled || baldurEnabled) ? publish() : 0;
 }

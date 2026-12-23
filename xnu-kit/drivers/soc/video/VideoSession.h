@@ -202,7 +202,7 @@ public:
     if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
     if ((psc.returned & 0x2au) != 0x2au) return false; // coded resolution, bit depth and firmware minimum are mandatory
     CodecGeometry g;
-    if (!g.configure(layout.codec, w, h, expectedDepth) || w > layout.geo.width || h > layout.geo.height ||
+    if (!g.configure(layout.codec, w, h, expectedDepth, layout.geo.vpu4x) || w > layout.geo.width || h > layout.geo.height ||
         g.raw > layout.rawBytes() || g.dpb > layout.dpbBytes()) return false;
     for (unsigned i = 0; i < layout.scratchCount(); ++i) {
       const Buffer *bp = layout.find(scratchType[i], 1);
@@ -214,7 +214,7 @@ public:
   bool adoptPscGeometry() {
     if (!layout.general) return true;
     CodecGeometry g;
-    if (!g.configure(layout.codec, psc.resolution >> 16, psc.resolution & 65535u, expectedDepth)) return false;
+    if (!g.configure(layout.codec, psc.resolution >> 16, psc.resolution & 65535u, expectedDepth, layout.geo.vpu4x)) return false;
     for (unsigned i = 0; i < layout.used; ++i) {
       auto &b = layout.buf[i];
       const uint32_t size = b.type == Raw ? g.raw : b.type == Dpb ? g.dpb : b.size;
@@ -850,7 +850,7 @@ public:
       }
     }
     o.drainDebug();
-    const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
+    const uint32_t irq = o.ops.rd(irisBaseOf(ownerSocProfile(o)) + kWrapperIntrStatus);
     ++o.watchdogSamples;
     o.watchdogSeen |= irq & (1u << 3);
     if (o.watchdogSeen) {
@@ -953,7 +953,7 @@ public:
     if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) ||
         property(0x03000108, streaming ? expectedLevel : 18, 2, 9) ||
         property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
-        property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, 4, 0) ||
+        property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, vppPipesOf(ownerSocProfile(o)), 0) ||
         buffer(*layout.find(Persist, 0)) || scratch(0, initScratchN) ||
         subscribe(1, false) || subscribe(1, true))
       return r.error;
@@ -994,7 +994,7 @@ public:
       if (Buffer *bp = layout.find(scratchType[i], 0))
         if (buffer(*bp, true)) return r.error;
     // iris_hfi_gen2_command.c:1293-1305: post-PSC COMV uses fw_min_count (psc.n).
-    if (scratch(1, psc.n) || property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, 4, 0))
+    if (scratch(1, psc.n) || property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, vppPipesOf(ownerSocProfile(o)), 0))
       return r.error;
     const uint32_t cause = Settings;
     if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))

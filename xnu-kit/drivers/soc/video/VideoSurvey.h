@@ -27,12 +27,19 @@ inline bool gdscOn(uint32_t gdscr) { return (gdscr >> 31) & 1u; }   // GDSCR bit
 
 // ------------------------------------------------------------------------------------------------------------- the clocks
 struct Clocks {
+  SocProfile soc = SocProfile::Sm8750;
   uint32_t gccAhb = 0, gccXo = 0, gccAxi0 = 0, gccAxi1 = 0;
   bool ccRead = false;   // VIDEO_CC was loaded
   uint32_t pllMode = 0, pllOpmode = 0, pllState = 0, pllL = 0, pllAlpha = 0;
+  uint32_t pll1Mode = 0, pll1Opmode = 0, pll1L = 0, pll1Alpha = 0;
+  uint32_t pll2Mode = 0, pll2Opmode = 0, pll2L = 0, pll2Alpha = 0;
+  uint32_t pll3Mode = 0, pll3Opmode = 0, pll3L = 0, pll3Alpha = 0;
   uint32_t mvs0RcgCmd = 0, mvs0RcgCfg = 0, ahbRcgCmd = 0, ahbRcgCfg = 0;
+  uint32_t mvs0cRcgCmd = 0, mvs0cRcgCfg = 0, mvs0bRcgCmd = 0, mvs0bRcgCfg = 0, mvs0aRcgCmd = 0, mvs0aRcgCfg = 0;
   uint32_t mvs0cGdsc = 0, mvs0cGdscCfg = 0, mvs0Gdsc = 0, mvs0GdscCfg = 0;
+  uint32_t vpp0Gdsc = 0, vpp0GdscCfg = 0, vpp1Gdsc = 0, vpp1GdscCfg = 0, mvs0aGdsc = 0, mvs0aGdscCfg = 0;
   uint32_t mvs0c = 0, mvs0cFreerun = 0, mvs0cDiv2 = 0, mvs0 = 0, mvs0Freerun = 0, mvs0FreerunMem = 0, mvs0Div = 0;
+  uint32_t mvs0b = 0, vpp0 = 0, vpp1 = 0, mvs0a = 0, tsXo = 0;
   uint32_t ahb = 0, xo = 0, sleep = 0, mvs0Shift = 0, mvs0cShift = 0;
   bool controller = false;   // the controller's registers may be loaded
   bool codec = false;        // the codec's registers may be loaded
@@ -41,20 +48,22 @@ struct Clocks {
 
 // (1) GCC's four video branches: always readable.
 template <class Load>
-void surveyGcc(Clocks &c, Load load, unsigned *loads)
+void surveyGcc(Clocks &c, Load load, unsigned *loads, SocProfile soc = SocProfile::Sm8750)
 {
+  c.soc = soc;
   c.gccAhb = load(kGcc + kGccVideoAhb);
-  c.gccXo = load(kGcc + kGccVideoXo);
+  c.gccXo = load(kGcc + gccVideoXoOf(soc));
   c.gccAxi0 = load(kGcc + kGccVideoAxi0);
-  c.gccAxi1 = load(kGcc + kGccVideoAxi1);
+  c.gccAxi1 = load(kGcc + gccVideoAxi1Of(soc));
   *loads += 4;
 }
 
 // (2) VIDEO_CC behind GCC's video AHB, and the gate for the core. ccLevel 0: VIDEO_CC is not read at all (sm8750-video-cc=0: the
 // fallback if a load there ever stalls).
 template <class Load>
-void surveyVideoCc(Clocks &c, Load load, unsigned ccLevel, unsigned *loads)
+void surveyVideoCc(Clocks &c, Load load, unsigned ccLevel, unsigned *loads, SocProfile soc = SocProfile::Sm8750)
 {
+  c.soc = soc;
   if (!ccLevel) {
     c.why = "VIDEO_CC not read (sm8750-video-cc=0): the core's state is unknown";
     return;
@@ -63,22 +72,59 @@ void surveyVideoCc(Clocks &c, Load load, unsigned ccLevel, unsigned *loads)
     c.why = "GCC video AHB clock off: VIDEO_CC and the core not read (cold, as nothing before XNU uses the video core)";
     return;
   }
-  struct {
-    uint32_t off;
-    uint32_t *to;
-  } const words[] = {
-      {kCcPll0, &c.pllMode},           {kCcPll0 + kPllOpmode, &c.pllOpmode}, {kCcPll0 + kPllState, &c.pllState},
-      {kCcPll0 + kPllL, &c.pllL},      {kCcPll0 + kPllAlpha, &c.pllAlpha},   {kCcMvs0Rcg, &c.mvs0RcgCmd},
-      {kCcMvs0Rcg + 4, &c.mvs0RcgCfg}, {kCcAhbRcg, &c.ahbRcgCmd},           {kCcAhbRcg + 4, &c.ahbRcgCfg},
-      {kCcMvs0cGdsc, &c.mvs0cGdsc},    {kCcMvs0cGdsc + kGdscCfg, &c.mvs0cGdscCfg},
-      {kCcMvs0Gdsc, &c.mvs0Gdsc},      {kCcMvs0Gdsc + kGdscCfg, &c.mvs0GdscCfg},
-      {kCcMvs0cClk, &c.mvs0c},         {kCcMvs0cFreerun, &c.mvs0cFreerun},   {kCcMvs0cDiv2, &c.mvs0cDiv2},
-      {kCcMvs0Clk, &c.mvs0},           {kCcMvs0Freerun, &c.mvs0Freerun},     {kCcMvs0FreerunMem, &c.mvs0FreerunMem},
-      {kCcMvs0Div, &c.mvs0Div},        {kCcAhbClk, &c.ahb},                  {kCcXoClk, &c.xo},
-      {kCcSleepClk, &c.sleep},         {kCcMvs0Shift, &c.mvs0Shift},         {kCcMvs0cShift, &c.mvs0cShift},
-  };
-  for (const auto &w : words) *w.to = load(kVideoCc + w.off);
-  *loads += sizeof words / sizeof words[0];
+  if (soc == SocProfile::Sm8850) {
+    struct {
+      uint32_t off;
+      uint32_t *to;
+    } const words[] = {
+        {sm8850::kCcPll0, &c.pllMode},             {sm8850::kCcPll0 + kPllOpmode, &c.pllOpmode},
+        {sm8850::kCcPll0 + kPllState, &c.pllState},{sm8850::kCcPll0 + kPllL, &c.pllL},
+        {sm8850::kCcPll0 + kPllAlpha, &c.pllAlpha},{sm8850::kCcPll1, &c.pll1Mode},
+        {sm8850::kCcPll1 + kPllOpmode, &c.pll1Opmode}, {sm8850::kCcPll1 + kPllL, &c.pll1L},
+        {sm8850::kCcPll1 + kPllAlpha, &c.pll1Alpha}, {sm8850::kCcPll2, &c.pll2Mode},
+        {sm8850::kCcPll2 + kPllOpmode, &c.pll2Opmode}, {sm8850::kCcPll2 + kPllL, &c.pll2L},
+        {sm8850::kCcPll2 + kPllAlpha, &c.pll2Alpha}, {sm8850::kCcPll3, &c.pll3Mode},
+        {sm8850::kCcPll3 + kPllOpmode, &c.pll3Opmode}, {sm8850::kCcPll3 + kPllL, &c.pll3L},
+        {sm8850::kCcPll3 + kPllAlpha, &c.pll3Alpha},
+        {sm8850::kCcMvs0Rcg, &c.mvs0RcgCmd},       {sm8850::kCcMvs0Rcg + 4, &c.mvs0RcgCfg},
+        {sm8850::kCcMvs0cRcg, &c.mvs0cRcgCmd},     {sm8850::kCcMvs0cRcg + 4, &c.mvs0cRcgCfg},
+        {sm8850::kCcMvs0bRcg, &c.mvs0bRcgCmd},     {sm8850::kCcMvs0bRcg + 4, &c.mvs0bRcgCfg},
+        {sm8850::kCcMvs0aRcg, &c.mvs0aRcgCmd},     {sm8850::kCcMvs0aRcg + 4, &c.mvs0aRcgCfg},
+        {sm8850::kCcAhbRcg, &c.ahbRcgCmd},         {sm8850::kCcAhbRcg + 4, &c.ahbRcgCfg},
+        {sm8850::kCcMvs0cGdsc, &c.mvs0cGdsc},      {sm8850::kCcMvs0cGdsc + kGdscCfg, &c.mvs0cGdscCfg},
+        {sm8850::kCcMvs0Gdsc, &c.mvs0Gdsc},        {sm8850::kCcMvs0Gdsc + kGdscCfg, &c.mvs0GdscCfg},
+        {sm8850::kCcVpp0Gdsc, &c.vpp0Gdsc},        {sm8850::kCcVpp0Gdsc + kGdscCfg, &c.vpp0GdscCfg},
+        {sm8850::kCcVpp1Gdsc, &c.vpp1Gdsc},        {sm8850::kCcVpp1Gdsc + kGdscCfg, &c.vpp1GdscCfg},
+        {sm8850::kCcMvs0aGdsc, &c.mvs0aGdsc},      {sm8850::kCcMvs0aGdsc + kGdscCfg, &c.mvs0aGdscCfg},
+        {sm8850::kCcMvs0cClk, &c.mvs0c},           {sm8850::kCcMvs0cFreerun, &c.mvs0cFreerun},
+        {sm8850::kCcMvs0Clk, &c.mvs0},             {sm8850::kCcMvs0Freerun, &c.mvs0Freerun},
+        {sm8850::kCcMvs0FreerunMem, &c.mvs0FreerunMem}, {sm8850::kCcMvs0bClk, &c.mvs0b},
+        {sm8850::kCcVpp0Clk, &c.vpp0},             {sm8850::kCcVpp1Clk, &c.vpp1},
+        {sm8850::kCcMvs0aClk, &c.mvs0a},           {sm8850::kCcAhbClk, &c.ahb},
+        {sm8850::kCcXoClk, &c.xo},                 {sm8850::kCcTsXoClk, &c.tsXo},
+        {sm8850::kCcSleepClk, &c.sleep},           {sm8850::kCcMvs0Shift, &c.mvs0Shift},
+        {sm8850::kCcMvs0cShift, &c.mvs0cShift},
+    };
+    for (const auto &w : words) *w.to = load(sm8850::kVideoCc + w.off);
+    *loads += sizeof words / sizeof words[0];
+  } else {
+    struct {
+      uint32_t off;
+      uint32_t *to;
+    } const words[] = {
+        {kCcPll0, &c.pllMode},           {kCcPll0 + kPllOpmode, &c.pllOpmode}, {kCcPll0 + kPllState, &c.pllState},
+        {kCcPll0 + kPllL, &c.pllL},      {kCcPll0 + kPllAlpha, &c.pllAlpha},   {kCcMvs0Rcg, &c.mvs0RcgCmd},
+        {kCcMvs0Rcg + 4, &c.mvs0RcgCfg}, {kCcAhbRcg, &c.ahbRcgCmd},           {kCcAhbRcg + 4, &c.ahbRcgCfg},
+        {kCcMvs0cGdsc, &c.mvs0cGdsc},    {kCcMvs0cGdsc + kGdscCfg, &c.mvs0cGdscCfg},
+        {kCcMvs0Gdsc, &c.mvs0Gdsc},      {kCcMvs0Gdsc + kGdscCfg, &c.mvs0GdscCfg},
+        {kCcMvs0cClk, &c.mvs0c},         {kCcMvs0cFreerun, &c.mvs0cFreerun},   {kCcMvs0cDiv2, &c.mvs0cDiv2},
+        {kCcMvs0Clk, &c.mvs0},           {kCcMvs0Freerun, &c.mvs0Freerun},     {kCcMvs0FreerunMem, &c.mvs0FreerunMem},
+        {kCcMvs0Div, &c.mvs0Div},        {kCcAhbClk, &c.ahb},                  {kCcXoClk, &c.xo},
+        {kCcSleepClk, &c.sleep},         {kCcMvs0Shift, &c.mvs0Shift},         {kCcMvs0cShift, &c.mvs0cShift},
+    };
+    for (const auto &w : words) *w.to = load(kVideoCc + w.off);
+    *loads += sizeof words / sizeof words[0];
+  }
   c.ccRead = true;
   if (!gdscOn(c.mvs0cGdsc)) {
     c.why = "controller GDSC (MVS0C) collapsed: the core is cold and not read (as expected before any video driver)";
@@ -96,11 +142,11 @@ void surveyVideoCc(Clocks &c, Load load, unsigned ccLevel, unsigned *loads)
 
 // Both steps, in the kext's order.
 template <class Load>
-Clocks surveyClocks(Load load, unsigned ccLevel, unsigned *loads)
+Clocks surveyClocks(Load load, unsigned ccLevel, unsigned *loads, SocProfile soc = SocProfile::Sm8750)
 {
   Clocks c;
-  surveyGcc(c, load, loads);
-  surveyVideoCc(c, load, ccLevel, loads);
+  surveyGcc(c, load, loads, soc);
+  surveyVideoCc(c, load, ccLevel, loads, soc);
   return c;
 }
 
@@ -117,22 +163,36 @@ inline Rcg rcg(uint32_t cmd, uint32_t cfg)
   const unsigned field = cfg & 0x1fu;
   return {bool(cmd >> 31), bool((cmd >> 1) & 1u), (cfg >> 8) & 7u, field ? field + 1 : 2};
 }
-// The rate mvs0_clk_src produces from its configuration (source 0 XO, 1 PLL0 at the PLL's configured rate), and after the mvs0
-// divider (the OPP clock): 0 when the source is unknown.
+// The rate mvs0_clk_src produces from its configuration (SM8750: source 1 = PLL0 + mvs0_div; SM8850: source 1 = PLL1,
+// no separate mvs0_div register, RCG hid=3 divides PLL1 by 2).
 inline uint64_t mvs0SourceHz(const Clocks &c)
 {
   const Rcg r = rcg(c.mvs0RcgCmd, c.mvs0RcgCfg);
+  const uint64_t pll = c.soc == SocProfile::Sm8850 ? pllHz(c.pll1L, c.pll1Alpha) : pllHz(c.pllL, c.pllAlpha);
+  const uint64_t parent = r.source == 0 ? kXoHz : r.source == 1 ? pll : 0;
+  return r.halfDivider ? parent * 2 / r.halfDivider : 0;
+}
+inline uint64_t mvs0Hz(const Clocks &c)
+{
+  if (c.soc == SocProfile::Sm8850) return mvs0SourceHz(c);
+  return mvs0SourceHz(c) / ((c.mvs0Div & 0xfu) + 1);
+}
+inline uint64_t mvs0cHz(const Clocks &c)
+{
+  if (c.soc != SocProfile::Sm8850) return mvs0SourceHz(c) / ((c.mvs0cDiv2 & 0xfu) + 1);
+  const Rcg r = rcg(c.mvs0cRcgCmd, c.mvs0cRcgCfg);
   const uint64_t parent = r.source == 0 ? kXoHz : r.source == 1 ? pllHz(c.pllL, c.pllAlpha) : 0;
   return r.halfDivider ? parent * 2 / r.halfDivider : 0;
 }
-inline uint64_t mvs0Hz(const Clocks &c) { return mvs0SourceHz(c) / ((c.mvs0Div & 0xfu) + 1); }
 // The OPP (DT iris_opp_table) a rate is within 2 MHz of, or -1.
-inline int oppIndex(uint64_t hz)
+inline int oppIndex(uint64_t hz, SocProfile soc = SocProfile::Sm8750)
 {
-  for (unsigned i = 0; i < sizeof kOppMHz / sizeof kOppMHz[0]; ++i) {
-    const uint64_t mhz = hz / 1000000;
-    if (mhz + 2 >= kOppMHz[i] && mhz <= kOppMHz[i] + 2) return int(i);
-  }
+  const uint32_t *table = soc == SocProfile::Sm8850 ? sm8850::kOppMHz : kOppMHz;
+  const unsigned count = soc == SocProfile::Sm8850 ? unsigned(sizeof sm8850::kOppMHz / sizeof sm8850::kOppMHz[0])
+                                                   : unsigned(sizeof kOppMHz / sizeof kOppMHz[0]);
+  const uint64_t mhz = hz / 1000000;
+  for (unsigned i = 0; i < count; ++i)
+    if (mhz + 2 >= table[i] && mhz <= table[i] + 2) return int(i);
   return -1;
 }
 inline const char *gdscState(uint32_t gdscr)
@@ -143,8 +203,10 @@ inline const char *gdscState(uint32_t gdscr)
 
 // ---------------------------------------------------------------------------------------------------------------- the core
 struct Core {
+  SocProfile soc = SocProfile::Sm8750;
   bool controllerRead = false, codecRead = false;
-  uint32_t hwVersion = 0, ctrlInit = 0, ctrlStatus = 0, qtblInfo = 0, qtblAddr = 0, sciaArg3 = 0, sfrAddr = 0, ucAddr = 0, ucSize = 0;
+  uint32_t hwVersion = 0, efuseMonitor = 0, ctrlInit = 0, ctrlStatus = 0, qtblInfo = 0, qtblAddr = 0, sciaArg3 = 0, sfrAddr = 0,
+           ucAddr = 0, ucSize = 0;
   uint32_t h2xIntEn = 0, bridgeReset = 0, x2rpmh = 0;
   uint32_t intrStatus = 0, intrMask = 0, dbgLpiCtl = 0, dbgLpiStatus = 0, cpuNocLpiCtl = 0, cpuNocLpiStatus = 0, spare0 = 0;
   uint32_t powerStatus = 0, clockConfig = 0;
@@ -152,12 +214,14 @@ struct Core {
   uint32_t aonLpiCtl = 0, aonLpiStatus = 0, aonSwReset = 0, aonClkCtl = 0, aonSpare = 0, aonVideoLpiCtl = 0, aonVideoLpiStatus = 0;
   uint32_t idle[kVppPipes] = {};
 };
-// The registers the survey loads from the core, each once: offsets from kIris. Never kCpuCsA2hSoftIntClr or kCpuIcSoftInt.
+// The registers the survey loads from the core, each once: offsets from irisBaseOf(c.soc). Never kCpuCsA2hSoftIntClr or kCpuIcSoftInt.
 template <class Load>
 Core surveyCore(const Clocks &c, Load load, unsigned *loads)
 {
   Core r;
+  r.soc = c.soc;
   if (!c.controller) return r;
+  const uint64_t iris = irisBaseOf(c.soc);
   struct {
     uint32_t off;
     uint32_t *to;
@@ -174,12 +238,17 @@ Core surveyCore(const Clocks &c, Load load, unsigned *loads)
       {kAonNocCoreClkCtl, &r.aonClkCtl}, {kAonSpare, &r.aonSpare},           {kAonVideoCtlNocLpiCtl, &r.aonVideoLpiCtl},
       {kAonVideoCtlNocLpiStatus, &r.aonVideoLpiStatus},
   };
-  for (const auto &w : words) *w.to = load(kIris + w.off);
+  for (const auto &w : words) *w.to = load(iris + w.off);
   *loads += sizeof words / sizeof words[0];
+  if (c.soc == SocProfile::Sm8850) {
+    r.efuseMonitor = load(iris + sm8850::kWrapperEfuseMonitor);
+    ++*loads;
+  }
   r.controllerRead = true;
   if (c.codec) {
-    for (unsigned i = 0; i < kVppPipes; ++i) r.idle[i] = load(kIris + kVcodecIdleStatus + 4 * i);
-    *loads += kVppPipes;
+    const unsigned pipes = vppPipesOf(c.soc);
+    for (unsigned i = 0; i < pipes; ++i) r.idle[i] = load(iris + kVcodecIdleStatus + 4 * i);
+    *loads += pipes;
     r.codecRead = true;
   }
   return r;
@@ -252,7 +321,7 @@ struct SmmuEntry {
 struct SmmuSurvey {
   uint32_t scr0 = 0, idr0 = 0, idr1 = 0, groups = 0, banks = 0, pages = 0;
   const char *error = nullptr;
-  SmmuEntry found[6];
+  SmmuEntry found[8];
   unsigned count = 0, more = 0;
   unsigned freeGroups = 0;      // stream-match groups without the valid bit
   unsigned banksReferenced = 0; // distinct banks a valid group translates through
@@ -265,7 +334,7 @@ inline bool smrCovers(uint32_t smr, uint16_t sid)
 }
 inline bool coherentWalks(const SmmuSurvey &s) { return (s.idr0 >> 14) & 1u; }
 template <class Read>
-SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
+SmmuSurvey surveySmmu(unsigned level, Read rd, SocProfile soc = SocProfile::Sm8750)   // rd(offset from kSmmu)
 {
   SmmuSurvey r;
   auto ld = [&](uint32_t off) {
@@ -295,6 +364,8 @@ SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
     if (type == 0 && bank < r.banks) used[bank / 32] |= 1u << (bank % 32);
     bool hit = false;
     for (uint32_t sid = kStreamFirst; sid <= kStreamScanLast; ++sid) hit |= smrCovers(smr, uint16_t(sid));
+    if (soc == SocProfile::Sm8850)
+      for (uint32_t sid = sm8850::kStreamAuxFirst; sid <= sm8850::kStreamAuxLast; ++sid) hit |= smrCovers(smr, uint16_t(sid));
     if (!hit) continue;
     if (r.count >= sizeof r.found / sizeof r.found[0]) {
       ++r.more;
@@ -351,9 +422,26 @@ inline const char *streamWord(const SmmuSurvey &s, uint16_t sid)
   if (!e->bank.read) return "bank";
   return (e->bank.sctlr & 1u) ? "bank-on" : "bank-off";
 }
-inline const char *routeVerdict(const SmmuSurvey &s)
+inline const char *routeVerdict(const SmmuSurvey &s, SocProfile soc = SocProfile::Sm8750)
 {
   if (s.error || !s.idr1) return "SMMU not read";
+  if (soc == SocProfile::Sm8850) {
+    bool any = false, bypass = false;
+    for (uint16_t sid : sm8850::kStreams) {
+      const SmmuEntry *e = entryFor(s, sid);
+      if (!e) continue;
+      any = true;
+      if (((e->s2cr >> 16) & 3u) == 1) bypass = true;
+    }
+    if (!any)
+      return "no stream-match entry for 0x1940/0x1943/0x1944/0x1a20 (the boot stages never ran the video core): level 4 takes four "
+             "free groups and one free bank, stage 1 with XNU's tables, IOVAs in [0x40000000, 0xe0000000)";
+    if (bypass)
+      return "a video stream bypasses: device addresses would be physical, and no XNU page (all above 4 GiB) is below the core's "
+             "0xe0000000 limit: level 4 must give the stream a translating bank instead";
+    return "a video stream already has an entry: someone before XNU set it up; level 4 must decide whether to reuse or replace it "
+           "(record the bank, its translation and its owner)";
+  }
   const SmmuEntry *a = entryFor(s, kStreamFirst), *b = entryFor(s, kStreamSecond);
   if (!a && !b)
     return "no stream-match entry for 0x1940/0x1947 (the boot stages never ran the video core): level 4 takes a free group per "
@@ -371,10 +459,11 @@ struct Carveout {
   uint32_t words[8] = {};
 };
 template <class Load>
-Carveout surveyCarveout(Load load, unsigned *loads)
+Carveout surveyCarveout(Load load, unsigned *loads, SocProfile soc = SocProfile::Sm8750)
 {
   Carveout c;
-  for (unsigned i = 0; i < 8; ++i) c.words[i] = load(kCarveout + 4 * i);
+  const uint64_t base = carveoutOf(soc);
+  for (unsigned i = 0; i < 8; ++i) c.words[i] = load(base + 4 * i);
   *loads += 8;
   c.read = true;
   return c;

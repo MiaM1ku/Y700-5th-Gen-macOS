@@ -84,13 +84,14 @@ struct Layout {
     initGeo = CodecGeometry{};
     return populate();
   }
-  bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0)
+  bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0,
+                 bool vpu4 = false)
   {
     used = bytes = 0;
     general = false;
     codec = id;
-    if (!geo.configure(id, codedWidth, codedHeight, depth) ||
-        !initGeo.configure(id, kDefaultWidth, kDefaultHeight, depth)) {
+    if (!geo.configure(id, codedWidth, codedHeight, depth, vpu4) ||
+        !initGeo.configure(id, kDefaultWidth, kDefaultHeight, depth, vpu4)) {
       geo = CodecGeometry{};
       initGeo = CodecGeometry{};
       return false;
