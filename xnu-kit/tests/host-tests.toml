@@ -713,6 +713,16 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "rotate-blocked-retry"
+paths = ["drivers/soc/sensors/Sm8750Rotate/", "drivers/soc/sensors/Sm8750Sensors/"]
+run = '''
+python3 drivers/soc/sensors/board-header.py boards/baldur/board.toml "$OUT/BaldurSensorsBoard.h"
+s=drivers/soc/sensors/Sm8750Sensors
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$s" -Idrivers/soc/sensors/Sm8750Rotate -Idrivers/common/include drivers/soc/sensors/Sm8750Rotate/tests/blocked_host.c drivers/soc/sensors/Sm8750Rotate/AutoRotate.c "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsFixed.c" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gop-beam-pacer"
 paths = ["drivers/soc/display/NativeGopDisplay/"]
 run = '''

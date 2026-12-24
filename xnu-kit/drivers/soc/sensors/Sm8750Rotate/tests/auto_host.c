@@ -269,6 +269,7 @@ static void test_rotate(void)
     CHECK(par_step(&a, 1000, 0).apply == -1);
     d = par_step(&a, 1600, 0);
     CHECK(d.apply == -1 && d.want == 180);
+    CHECK(par_deadline(&a, 1600) == 2100);                            // looked at again later, not at once
     CHECK(par_step(&a, 2600, 1).apply == 180);
 
     // touch: refused -> told again after touch_retry_ms

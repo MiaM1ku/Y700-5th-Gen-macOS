@@ -184,6 +184,29 @@ static int onConsole(void)
     return on;
 }
 
+// The boot and the login leave the display alone: a tablet held turned rotated it while WindowServer, loginwindow and the progress
+// screen were still setting it up. In a user's session the first rotation waits until the login has been done for 3 s; without a
+// login (the login window) until this agent has run for 15 s. Once settled, it stays so.
+#define LOGIN_SETTLE_MS 3000
+#define NO_LOGIN_SETTLE_MS 15000
+static int sessionSettled(void)
+{
+    static int settled;
+    static uint64_t started, loginSeen;
+    if (settled) return 1;
+    const uint64_t now = nowMs();
+    if (!started) started = now;
+    CFDictionaryRef s = CGSessionCopyCurrentDictionary();
+    if (s) {
+        CFBooleanRef b = (CFBooleanRef)CFDictionaryGetValue(s, kCGSessionLoginDoneKey);
+        if (!loginSeen && b && CFGetTypeID(b) == CFBooleanGetTypeID() && CFBooleanGetValue(b)) loginSeen = now ? now : 1;
+        CFRelease(s);
+    }
+    settled = (loginSeen && now - loginSeen >= LOGIN_SETTLE_MS) || now - started >= NO_LOGIN_SETTLE_MS;
+    if (settled) note("the session is settled (%s): rotating from now on", loginSeen ? "login done" : "no login seen");
+    return settled;
+}
+
 // ------------------------------------------------------------------------------------------------------------- WindowServer's rotation
 // MonitorPanel (System Settings' display code), by its runtime names; the type encodings are compared without their offsets.
 static struct {
@@ -325,7 +348,9 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
     }
     const int before = degreesShown(d);
     CGDisplayFadeReservationToken fadeTok = kCGDisplayFadeReservationInvalidToken;
-    const int doFade = (before >= 0 && before != degrees &&
+    // Not on the first rotation: right after the login a black display that has to come back is one thing more that can go wrong.
+    static int rotatedBefore;
+    const int doFade = (rotatedBefore++ && before >= 0 && before != degrees &&
                         CGAcquireDisplayFadeReservation(2.0f, &fadeTok) == kCGErrorSuccess);
     if (doFade) {
         CGDisplayFade(fadeTok, 0.09f, kCGDisplayBlendNormal, kCGDisplayBlendSolidColor, 0.0f, 0.0f, 0.0f, true);
@@ -451,7 +476,7 @@ static void runPolicy(void)
             gLastShown = shown;
         }
         if (shown >= 0) par_observed(&gAgent, shown, now);
-        const int can = gLevel >= 2 && gMp.ready && display && !CGDisplayIsAsleep(display) && onConsole();
+        const int can = gLevel >= 2 && gMp.ready && display && !CGDisplayIsAsleep(display) && onConsole() && sessionSettled();
         const ParDecision d = par_step(&gAgent, now, can);
         if (d.want != gLastWant || d.why != gLastWhy) {
             if (d.want >= 0) note("wants %d degrees: %s%s", d.want, d.why, d.apply < 0 && gLevel < 2 ? " (observing only)" : "");

@@ -10,6 +10,7 @@ void par_defaults(ParConfig *c)
     c->verify_ms = 2000;
     c->retry_first_ms = 2000;
     c->retry_max_ms = 60000;
+    c->blocked_retry_ms = 500;
     c->touch_retry_ms = 5000;
     c->cover_lock = PAR_LOCK_HOLD;
     c->unknown_cover_attached = 0;
@@ -35,6 +36,7 @@ void par_init(ParAgent *a, const ParConfig *c)
     a->manual_edge = PS_EDGE_NONE;
     a->failures = a->backoff_ms = 0;
     a->retry_at = 0;
+    a->blocked_at = 0;
     a->touch = -1;
     a->touch_retry_at = 0;
     a->applies = a->confirmed = a->refused = a->unconfirmed = a->manual_changes = 0;
@@ -153,6 +155,7 @@ void par_touch_done(ParAgent *a, int degrees, int ok, uint64_t now_ms)
 ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
 {
     ParDecision d = {-1, -1, -1, "nothing to do"};
+    a->blocked_at = 0;
     if (a->shown >= 0 && a->touch != a->shown && now_ms >= a->touch_retry_at) d.touch = a->shown;
     if (a->asked >= 0) {
         if (now_ms - a->asked_ms < a->cfg.verify_ms) {
@@ -201,6 +204,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     if (!can_apply || now_ms < a->retry_at) {
         a->rot.rotation = a->shown;
         a->rot.changed_ms = changed;
+        if (!can_apply) a->blocked_at = now_ms;
         d.why = !can_apply ? "wanted, but not now (session, display asleep, or observing only)" : "wanted, backing off after a failure";
         return d;
     }
@@ -228,6 +232,9 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
             const uint64_t interval = a->rot.rotation >= 0 ? a->rot.changed_ms + a->cfg.rot.min_interval_ms : 0;
             at = settle > interval ? settle : interval;
         }
+        /* Not allowed now (login still running, display asleep): the settled edge's time is long past, and without this the caller's
+         * timer came due again at once, about a thousand times a second, for as long as the tablet was held turned. */
+        if (at && a->blocked_at && at < a->blocked_at + a->cfg.blocked_retry_ms) at = a->blocked_at + a->cfg.blocked_retry_ms;
         if (at) TAKE(at > a->retry_at ? at : a->retry_at);
     }
 #undef TAKE
