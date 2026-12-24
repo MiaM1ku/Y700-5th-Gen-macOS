@@ -59,6 +59,21 @@
 >
 > **注意**：12GB 机型切勿刷入 16GB 版 `boot_b` 或 ESP（16GB UEFI 会访问超出 12GB 物理内存的地址导致无法开机）；16GB 机型请同步刷入最新 16GB 版 `boot_b` 与 16GB 版 ESP，刷前核对 `SHA256SUMS.txt`。
 
+> **重要：刷入预编译 `boot_b` 后黑屏 / `macos_nvram` 无日志（防回滚值 `rollback_index` 不匹配）**
+>
+> 在锁 BL + `efisp` 状态下，高通 ABL 虽然放行 `boot_b` 内核哈希校验，但仍严格校验尾部的原厂签名 `vbmeta` 块与**防回滚索引（`rollback_index`）**。若本机系统版本较新（例如 Android 17 / ZUXOS `2.5.10.055`，`rollback_index=1772668800`），高于预编译 `boot-baldur-uefi-v4-*.img`（`1749081600`），ABL 会直接拒载 `boot_b` 导致黑屏并自动回退 Android。
+>
+> **解决办法（Windows CMD / PowerShell，仅需 Python 3，无需 WSL/Docker）**：将本机备份的未修补原厂 `boot_a_backup.img`（96 MiB，未打过 Magisk/KSU 补丁）、解压后的 `boot-baldur-uefi-v4-{12gb|16gb}.img` 以及 [`boot-repack-kernel.py`](https://github.com/joonhoekim/tb323fu-linux/blob/main/tools/boot-repack-kernel.py) 放在同一目录执行：
+>
+> ```bat
+> :: 16GB 机型（12GB 机型请将文件名中的 16gb 全部替换为 12gb）
+> python -c "import struct; b=open('boot-baldur-uefi-v4-16gb.img','rb').read(); n=struct.unpack_from('<I',b,8)[0]; open('baldur-uefi-kernel.img','wb').write(b[4096:4096+n]); print('OK', n)"
+> python boot-repack-kernel.py --self-test boot_a_backup.img
+> python boot-repack-kernel.py boot_a_backup.img baldur-uefi-kernel.img boot-baldur-uefi-v4-16gb-custom.img
+> ```
+>
+> 校验输出 `self-test: repacked image is byte-for-byte the stock image` 后，将生成的 `boot-baldur-uefi-v4-{12gb|16gb}-custom.img` 刷入 **`boot_b`**（保留 `boot_a` 不动）。
+
 > **安全红线**：本机型在锁 BL 状态下使用 [LTBox](https://github.com/miner7222/LTBox) 管理的 `efisp` 引导。**严禁修改 `recovery`、`dtbo`、`vbmeta`、`vendor_boot`、`super`**，也不要手动刷写非本机型的 `efisp`。详见 [docs/EFISP-LOCKED-BL.md](docs/EFISP-LOCKED-BL.md) 与 [docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)。
 
 ### 1. 首次装机（0 → 1）
