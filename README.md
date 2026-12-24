@@ -84,7 +84,15 @@
 2. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
 3. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA，并备份个人 Android 数据。
 4. **在已 Root 的 Android 下自动划分 UFS LUN0 分区**：推送并运行本仓库 [tools/baldur-partition.sh](tools/baldur-partition.sh)（自动调用 Android 系统自带 `sgdisk`，**无需进 9008、无需手算 LBA**，自动兼容原厂 ZUI 15 保护分区与 ColorOS 17 13 保护分区及 256G/512G 机型），不动 `userdata` 之前的任何原厂分区，从 `userdata` 尾部切出 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）、`macos`（默认 **129 GiB**，容纳 128 GiB APFS 系统盘与 4 MiB `SHNGDATA` 头），随后进 Recovery 格式化一次 `userdata`。
-5. **按本机内存版本修补并写入镜像**：**先按上方「必做」步骤用本机原厂 `boot_a_backup.img` + `boot-repack-kernel.py` 生成 `boot-baldur-uefi-v4-{12gb|16gb}-custom.img`** 并写入 `boot_b`，再将 `baldur-macos-disk.img.gz` 写入 `macos`（请确认已使用含 `SHNGDATA` 头的最新系统盘镜像），最后刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
+5. **按本机内存版本修补并写入镜像**：**先按上方「必做」步骤用本机原厂 `boot_a_backup.img` + `boot-repack-kernel.py` 生成 `boot-baldur-uefi-v4-{12gb|16gb}-custom.img`** 并写入 `boot_b`，再将 **未解压的** `baldur-macos-disk.img.gz`（约 **15 GiB**，**不要在电脑上解压成 128 GiB！**）推送到平板端流式解压写入 `macos` 分区（请确认已使用含 `SHNGDATA` 头的最新系统盘镜像）：
+
+```bat
+:: 只推送 15 GiB 的 .img.gz，切勿在 Windows 解压出 128 GiB .img！
+adb push baldur-macos-disk.img.gz /data/local/tmp/baldur-macos-disk.img.gz
+adb shell "su -c 'gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev/block/by-name/macos bs=4M conv=fsync && rm -f /data/local/tmp/baldur-macos-disk.img.gz'"
+```
+
+> 推送 15 GiB `.img.gz` 约 1–2 分钟，平板本地解压写入 UFS 4.1（128 GiB）约 3–5 分钟，写完会自动删除临时包。最后再刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
 
 ### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）
 
