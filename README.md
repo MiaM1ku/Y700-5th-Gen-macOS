@@ -6,7 +6,7 @@
 
 8.8 英寸 · 3040×1904 @ **165Hz** · **Adreno 840v2** · **UFS 4.1 持久化 APFS** · **免解 BL (`efisp`) 无损 Android ↔ macOS 双系统**
 
-[硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [Windows AI 一键装机提示词](docs/AI_WINDOWS_INSTALL_PROMPT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [交流群](#交流群) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
+[实机展示](#实机展示) · [硬件兼容矩阵](#硬件与功能兼容性矩阵) · [刷机与双系统指南](docs/FLASHING_AND_DUALBOOT.md) · [Windows AI 一键装机提示词](docs/AI_WINDOWS_INSTALL_PROMPT.md) · [从源码编译](docs/BUILD_FROM_SOURCE.md) · [免解 BL (`efisp`) 原理](docs/EFISP-LOCKED-BL.md) · [移植进度](PORTING_STATUS.md) · [更新日志](CHANGELOG.md) · [交流群](#交流群) · [赞助支持](#赞助支持) · [AI 安全规范](AGENTS.md)
 
 </div>
 
@@ -14,6 +14,55 @@
 
 > **不是远程桌面、VNC 或模拟器。**
 > 本项目直接在高通 **SM8850（骁龙 8 Elite Gen 5 · 8 核 Oryon）+ UFS 4.1** 上原生启动苹果 **macOS 27.3（`26C5035r` / `Mac17,11`）XNU 内核（EL1）**，完整复用本机 165Hz 显示屏、Novatek NT36536 多点直触、AW99706A 硬件背光、2× AW88461 双扬声器与 WCD9395 麦克风、Iris VPU 4.0 4K 视频硬解、ADSP 6 轴 IMU 四向自动旋屏、WCN7860 Wi-Fi 7 与蓝牙、PMIC-GLINK 真实电池遥测与 iPadOS 风格 Liquid Glass 悬浮/停靠双形态虚拟键盘（`baldur-osk`），并保留原厂 Android（ZUI / ColorOS）通过 A/B 槽位安全一键回退。
+
+---
+
+## 实机展示
+
+以下均为 **Lenovo Legion Tab Y700 5th Gen (`TB-323FU`)** 运行原生 macOS 27.3 的实拍照片：
+
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/dual-display-dp.jpg" alt="USB-C DP 外接 3440×1440 扩展屏" width="100%" /><br />
+      <sub><b>USB-C DP 外接扩展屏</b> · 3440×1440 双屏显示与关于本机</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/testufo-165hz.jpg" alt="内屏高刷 TestUFO 实测" width="100%" /><br />
+      <sub><b>内屏高刷实测</b> · TestUFO 帧率测试</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/coreldraw-adreno840.jpg" alt="CorelDRAW 2026 启用 Adreno 840 硬件加速" width="100%" /><br />
+      <sub><b>CorelDRAW 2026</b> · 已启用 Adreno 840 硬件加速</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/photoshop-2027.jpg" alt="Adobe Photoshop 2027 实机运行" width="100%" /><br />
+      <sub><b>Adobe Photoshop 2027</b> · 实机画布与调色面板</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/wps-office.jpg" alt="WPS Office 表格办公" width="100%" /><br />
+      <sub><b>WPS Office</b> · 外接显示器表格办公</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/daily-apps.jpg" alt="微信、Shadowrocket 与系统设置" width="100%" /><br />
+      <sub><b>日常多任务</b> · 微信、Shadowrocket 与系统设置</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/iqiyi-video.jpg" alt="Safari 爱奇艺视频播放" width="100%" /><br />
+      <sub><b>视频播放</b> · Safari 播放爱奇艺流媒体</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/maps-location.jpg" alt="Apple 地图与定位服务" width="100%" /><br />
+      <sub><b>地图与定位</b> · 原生 Apple 地图与定位服务</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
