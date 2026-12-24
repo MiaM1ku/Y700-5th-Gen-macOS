@@ -12,7 +12,7 @@
 | Phase 1 | SM8850 Mu-Silicium UEFI (`baldurPkg`) + UniXNU 引导链 + 锁 BL `efisp` 双槽方案 | ✅ 完成 | `boot_a` = Android，`boot_b` = macOS UEFI，`baldur-set-tries1` 自动回退 |
 | Phase 2 | XNU 27.3 SM8850 补丁适配、UFS 4.1 持久化 APFS 根盘、进入 macOS 桌面 | ✅ 完成 | 8 核 Oryon 全频运行（PDP SCMI 动态调频 + 55 路 TSENS 温控）；7-Zip (`7zz b`) 单核 **7,492 MIPS @ 4.39 GHz** / 多核 **42,452 MIPS @ 3.68 GHz** |
 | Phase 3 | 多档刷新率（60–165Hz）+ HiDPI、Adreno 840v2 1200 MHz DCVS/Metal + OpenGL-over-Metal 3D（CorelDRAW 2026 3D 实测通过）、USB-C DP/HDMI 外接显示与热插拔（3440×1440 / 1080p@120Hz）、隐私与安全「仍要打开」ACM 授权、2× AW88461 双扬声器 + WCD9395 SoundWire 麦克风（`baldur-audio=3`）、Iris VPU 4.0 4K HEVC 硬解、PMK8850 离线硬件 RTC、PSCI `ret` cpuidle、NT36536 触控、`baldur-osk` Liquid Glass 控制中心与虚拟键盘、6 轴 IMU 自动旋屏、WCN7860 Wi-Fi（含自动回连）& 蓝牙、USB-C OTG 键鼠/Hub、PMIC-GLINK 电池、实体按键、AW99706A 背光 | ✅ 完成 | 均已在真机验证通过 |
-| Phase 4 | S2idle 深度休眠唤醒恢复（USB OTG / 锁屏恢复）、GPU IFPC/ACD 省电优化 | 🔄 进行中 | 8 核 PSCI `ret` cpuidle 已验证，S2idle 唤醒恢复持续调试 |
+| Phase 4 | S2idle 休眠与唤醒、GPU IFPC/ACD 省电优化 | 🔄 进行中 | 8 核 PSCI `ret` cpuidle 与 S2idle 休眠/唤醒已实机验证；GPU IFPC 与亮屏待机功耗优化中 |
 
 ---
 
@@ -38,7 +38,7 @@
 | **USB-C DP / HDMI** | DP0 `0x09ad2000` + DISPCC `0x09ba2000` + QMPv8 `0x088e8000` + DPU13 `0x09800000` + FSA4480（I2C5 `0x43`），支持 3440×1440 / 1080p@120Hz 与热插拔恢复 | `Sm8750Dp` + `NativeGopDisplay` | ✅ 正常 |
 | **电池与电源** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) + `AppleSmartBattery` | `BaldurAdsp` + `BaldurPower` | ✅ 正常 |
 | **实体按键** | PMK8850 PON (`PPID 0x013`, Power / Vol-) + TLMM GPIO101 (Vol+)，支持内核级动态音量键换向 | `BaldurButtons` | ✅ 正常 |
-| **空闲省电 / S2idle** | PSCI `CPU_SUSPEND`（8 核 `ret` cpuidle 已验证；S2idle 唤醒 USB/锁屏修复中）+ PDC v3.2 + RPMh | `xnu-kit/kernel/patches/`（`baldur-sm8850-s2idle`） | 🔄 调试中 |
+| **空闲省电 / S2idle** | PSCI `CPU_SUSPEND`（8 核 `ret` cpuidle 与 S2idle 休眠/唤醒均已验证）+ PDC v3.2 + RPMh | `xnu-kit/kernel/patches/`（`baldur-sm8850-s2idle`） | ✅ 正常 |
 | **音频（扬声器 / 麦克风）** | 2 × AW88461（PID `0x2308`，QUP1 SE4 `i2c4 0x34/0x37`，GPIO 36/37）+ WCD9395 SoundWire（TX `0x07630000` / RX `0x06ad0000`）+ ADSP SPF（`baldur-audio=3`，运行期加载 `/Library/Firmware/BaldurAudio/aw882xx_acf.bin`） | `BaldurAudio`（`audio` + `audio-input`） | ✅ 正常 |
 | **视频硬解** | Iris VPU 4.0 2-pipe（`0x02000000` / `0x020f0000`，4 SMMU SID，PAS 9 `vpu40_2v.mbn`，实测 4K 10-bit HEVC 解码） | `Sm8750Video` | ✅ 正常 |
 | **诊断回传** | `firstboot.sh` 定时落盘至 LUN0 `macos_nvram` 分区 | `tools/build-baldur-project.py` | ✅ 正常 |

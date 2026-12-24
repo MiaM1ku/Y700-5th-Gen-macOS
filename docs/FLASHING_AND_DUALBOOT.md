@@ -159,7 +159,7 @@ adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz &&
 
 ## 三、日常交互与快捷键说明
 
-- **短按电源键**：通过 `BaldurBacklight`（AW99706A）物理关闭或开启背光，同时屏蔽或恢复触控（不触发 macOS 锁屏，瞬时亮屏回桌面）。
+- **短按电源键**：进入 S2idle 休眠（息屏并挂起系统），再次短按唤醒。
 - **长按电源键（≥ 1.2 秒）**：呼出 macOS 原生「重新启动 / 睡眠 / 关机」弹窗。
 - **音量加 / 音量减**：调节系统音量并显示顶部 Liquid Glass 音量指示条。
 - **顶部菜单栏键盘图标（`baldur-osk`）**：
