@@ -236,6 +236,33 @@ void testAnotherSeedsStoreKept (const Case &c)
   assert (!o.active && blank.writes == 0 && blank.syncs == 0);
 }
 
+// One ESP image, disks of different sizes: the size comes from the installed store's header.
+void testSizeFromTheStore ()
+{
+  const uint64_t gib = 1ULL << 18;   // pages
+  uint8_t block[persist::kBlock], seed[32] = {9};
+  const uint32_t both = persist::kSelfContained | persist::kSystem;
+  for (uint64_t pages : {64 * gib, 128 * gib, 200 * gib + 256, 1024 * gib}) {
+    persist::encodeHeader (block, pages, seed, 1, both, pages);
+    const uint64_t need = persist::windowBlocks (pages);
+    assert (persist::systemStorePages (block, need) == pages);
+    assert (persist::systemStorePages (block, need + 12345) == pages);
+    assert (persist::systemStorePages (block, need - 1) == 0);   // a partition too small for its disk
+    block[17] ^= 1;                                              // damaged
+    assert (persist::systemStorePages (block, need) == 0);
+  }
+  for (uint64_t pages : {uint64_t (0), 63 * gib, 128 * gib + 1, 1025 * gib, ~uint64_t (0)}) {
+    persist::encodeHeader (block, pages, seed, 1, both, 0);
+    assert (persist::systemStorePages (block, ~uint64_t (0)) == 0);
+  }
+  for (uint32_t flags : {0u, persist::kSelfContained, persist::kSystem}) {
+    persist::encodeHeader (block, 128 * gib, seed, 1, flags, 0);
+    assert (persist::systemStorePages (block, ~uint64_t (0)) == 0);
+  }
+  memset (block, 0, sizeof block);
+  assert (persist::systemStorePages (block, ~uint64_t (0)) == 0);
+}
+
 }  // namespace
 
 int main (int argc, char **argv)
@@ -251,6 +278,7 @@ int main (int argc, char **argv)
   persist::HeaderInfo info;
   assert (persist::parseHeader (c.header.data (), &info) == 0);
   c.pages = info.pages;
+  testSizeFromTheStore ();
   testHeaderFromTheBuild (c);
   testResumedWithItsEmptySeed (c);
   testSeedChangeKeepsIt (c);

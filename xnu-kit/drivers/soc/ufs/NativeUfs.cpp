@@ -1189,6 +1189,13 @@ static void hostAccountStoreOp (bool write, uint64_t t0)
 }
 }
 
+// The store's header block and the partition's size before the store is opened (NativeRamBlock takes the disk's size from them).
+extern "C" int native_ufs_store_header (void *block, uint64_t *partitionBlocks)
+{
+  if (!block || !partitionBlocks || !storeMode () || !layoutReady () || !gHost.ready || !gAllowedData.first) return 0;
+  *partitionBlocks = gAllowedData.last - gAllowedData.first + 1;
+  return hostRead4k (0, gAllowedData.first, 1, block) == kIOReturnSuccess;
+}
 extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 {
   if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;

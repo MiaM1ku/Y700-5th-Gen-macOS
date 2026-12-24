@@ -363,9 +363,7 @@ else
     ROM_HINT="Custom/other layout ($PROT_COUNT protected partitions)"
 fi
 
-if [ "$MACOS_GIB" -lt 129 ]; then
-    echo "WARNING: --macos-gib=$MACOS_GIB is < 129 GiB. The prebuilt 128 GiB APFS disk + 4 MiB SHNGDATA header requires >= 129 GiB!" >&2
-fi
+[ "$MACOS_GIB" -ge 129 ] || die "--macos-gib=$MACOS_GIB is too small: the prebuilt 128 GiB system disk plus its 4 MiB header needs >= 129 GiB"
 
 ESP_SECTORS=$((ESP_MIB * SECTORS_PER_MIB))
 NVRAM_SECTORS=$((NVRAM_MIB * SECTORS_PER_MIB))

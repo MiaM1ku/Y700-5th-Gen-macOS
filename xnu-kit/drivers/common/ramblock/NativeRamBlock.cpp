@@ -56,6 +56,7 @@ uint8_t native_ram_block_seed_sha256[32];
 // without the provider keeps the volatile disk.
 unsigned native_ufs_store_mode(void);
 int native_ufs_store_open(uint64_t, uint64_t *, const char **);
+int native_ufs_store_header(void *, uint64_t *);
 int native_ufs_store_read(uint64_t, uint32_t, void *);
 int native_ufs_store_write(uint64_t, uint32_t, const void *);
 int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);
@@ -602,6 +603,39 @@ public:
     baldur_log::logf("NativeRamBlock: ", "the storage controller failed (%s): the macos partition cannot be opened; Data runs in RAM "
                     "this boot and everything written to it is lost at the next boot", why);
   }
+  // An empty seed of another size than the installed system disk (one ESP image, macos partitions of different sizes): the disk takes
+  // the store's size, once the header proves to be a system store made for the empty seed of that size. Before the disk is published.
+  void adoptStoreSize() {
+    if (!&native_ufs_store_header) return;
+    uint8_t *block = static_cast<uint8_t *>(IOMallocZero(persist::kBlock));
+    if (!block) return;
+    uint64_t room = 0;
+    persist::HeaderInfo info;
+    if (native_ufs_store_header(block, &room) && !persist::parseHeader(block, &info) && info.pages != big.bytes / 4096) {
+      const uint64_t pages = persist::systemStorePages(block, room);
+      SeedDisk empty;
+      empty.bytes = pages * 4096;
+      uint8_t hash[32] = {};
+      SHA256_CTX context;
+      if (pages)
+        seedIdentity(empty, context, [](SHA256_CTX &c) { SHA256_Init(&c); },
+                     [](SHA256_CTX &c, const void *p, size_t n) { SHA256_Update(&c, p, n); },
+                     [](SHA256_CTX &c, uint8_t *out) { SHA256_Final(out, &c); }, hash);
+      if (pages && !memcmp(hash, info.seed, 32)) {
+        IOLog("NativeRamBlock: the installed system disk has %llu MiB, the boot bundle says %llu MiB: the installed disk's size is used\n",
+              pages / 256, big.bytes >> 20);
+        big.bytes = sparse.bytes = empty.bytes;
+        capacity = empty.bytes / 512;
+        memcpy(seedHash, hash, 32);
+        memcpy(native_ram_block_seed_sha256, hash, 32);
+        native_ram_block_bytes = empty.bytes;
+      } else {
+        IOLog("NativeRamBlock: the installed system disk's header says %llu MiB (boot bundle %llu MiB, macos partition %llu MiB) and is not "
+              "usable: not a system disk, or larger than the partition\n", info.pages / 256, big.bytes >> 20, room / 256);
+      }
+    }
+    IOFree(block, persist::kBlock);
+  }
   void attachStore() {
     if (!gate) return;
     IOLockLock(gate);
@@ -613,6 +647,8 @@ public:
     // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem). The macos
     // partition holds only that store, so any other seed leaves it closed: no other store is ever made or replaced there.
     const bool systemSeed = isBig && !big.capacity;
+    if (mode && systemSeed) adoptStoreSize();
+    seedText(seedHash, ours);
     if (mode && (sparse.pages || isBig) && !systemSeed) {
       native_data_persist_state = 4;
       IOLog("NativeRamBlock: seed %s is not a system disk's empty seed: the macos partition is not opened; Data is volatile\n", ours);

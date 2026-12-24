@@ -123,6 +123,20 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
   return 0;
 }
 
+// The pages of the system disk whose store begins with this block, when that is another size than the boot bundle's empty seed: the
+// store is then what decides (0: not a system store, damaged, an unusable size, or no room for it in partitionBlocks). An empty seed
+// says nothing but a size, and one ESP image serves tablets whose macos partitions differ. The caller still has to find that the
+// header's seed digest is the empty seed's of that size.
+inline uint64_t systemStorePages (const uint8_t block[kBlock], uint64_t partitionBlocks)
+{
+  constexpr uint64_t kMiBPages = 256, kLeast = 64ULL * 1024 * kMiBPages, kMost = 1024ULL * 1024 * kMiBPages;   // 64 GiB .. 1 TiB
+  HeaderInfo info;
+  if (parseHeader (block, &info)) return 0;
+  if ((info.flags & (kSelfContained | kSystem)) != (kSelfContained | kSystem)) return 0;
+  if (info.pages < kLeast || info.pages > kMost || info.pages % kMiBPages) return 0;
+  return windowBlocks (info.pages) <= partitionBlocks ? info.pages : 0;
+}
+
 // Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank or damaged).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
 // Missing: the seed is a system disk's empty seed and the window holds no system store for it; nothing was written.
