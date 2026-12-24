@@ -81,6 +81,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <BaldurUnitSeed.h>
 #include <Sm8750PowerContract.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
@@ -3040,7 +3041,12 @@ BoardMac boardMac(uint8_t *mac)
   IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
   OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0")) : nullptr;
   const auto *bytes = d ? static_cast<const uint8_t *>(d->getBytesNoCopy()) : nullptr;
-  const BoardMac board = boardMacFrom(bytes, d ? d->getLength() : 0, mac);
+  BoardMac board = boardMacFrom(bytes, d ? d->getLength() : 0, mac);
+  if (board != BoardMac::own && chosen) {   // the shared image's placeholder: this tablet's own, once NativeUfs published its seed
+    OSData *seed = OSDynamicCast(OSData, chosen->getProperty(baldurunit::kSeedProperty));
+    if (seed && baldurunit::wifiAddress(static_cast<const uint8_t *>(seed->getBytesNoCopy()), seed->getLength(), mac))
+      board = BoardMac::own;
+  }
   OSSafeReleaseNULL(chosen);
   return board;
 }
@@ -7531,6 +7537,8 @@ class Sm8750Wifi : public IOService {
   int runPass(uint32_t pass, PowerState &power, const Options &opt);
   bool restartWait(uint32_t pass, PowerState &power, const Options &opt);
   static void thread(void *self, wait_result_t);
+  static void publishThread(void *self, wait_result_t);
+  void publishFunction();
 
   static void stopThread(void *self, wait_result_t);
   static void parkThread(void *self, wait_result_t);
@@ -7614,6 +7622,33 @@ bool Sm8750Wifi::start(IOService *provider)
   // local-mac-address), on this driver, Sm8750WifiEthernet's provider: IONetworkInterface takes IOBuiltin from it, and
   // IOPrimaryInterface at unit 0; configd's InterfaceNamer names the interface with the reserved unit at once (it looks for
   // the property among the interface's parents); the address is the tablet's (WifiWmi.h boardMacFrom), the station's too.
+  // The shared image's ADT has a placeholder address, and this tablet's own comes from the seed NativeUfs publishes: the function
+  // is then registered from a thread that waits for it (not here: NativeUfs matches the same provider).
+  uint8_t mac[6];
+  if (boardMac(mac) != BoardMac::own) {
+    thread_t t = nullptr;
+    retain();
+    if (kernel_thread_start(&Sm8750Wifi::publishThread, this, &t) == KERN_SUCCESS) {
+      thread_deallocate(t);
+      return true;
+    }
+    release();
+  }
+  publishFunction();
+  return true;
+}
+
+void Sm8750Wifi::publishThread(void *self, wait_result_t)
+{
+  thread_set_thread_name(current_thread(), "sm8750-wifi-address");
+  auto *me = static_cast<Sm8750Wifi *>(self);
+  baldurunit::waitForSeed();
+  me->publishFunction();
+  me->release();
+}
+
+void Sm8750Wifi::publishFunction()
+{
   uint8_t mac[6];
   const BoardMac board = boardMac(mac);
   const uint32_t unit = 0;
@@ -7626,13 +7661,12 @@ bool Sm8750Wifi::start(IOService *provider)
   OSSafeReleaseNULL(builtIn);
   OSSafeReleaseNULL(unitEn);
   OSSafeReleaseNULL(address);
-  const char *from = board == BoardMac::own           ? "the tablet's own (/chosen/mac-address-wifi0)"
+  const char *from = board == BoardMac::own           ? "the tablet's own (its identity, or derived from the macos partition's GUID)"
                      : board == BoardMac::placeholder ? "the build's placeholder (no tablet's identity)"
                                                       : "the build's placeholder (no usable /chosen/mac-address-wifi0)";
   note("the Wi-Fi function is the built-in en0's provider (unit 0 reserved), its address %s", from);
-  // Registered at once, whatever the level: Sm8750WifiEthernet matches this driver and publishes en0 before any firmware is here.
+  // Registered whatever the level: Sm8750WifiEthernet matches this driver and publishes en0 before any firmware is here.
   registerService();
-  return true;
 }
 
 IOReturn Sm8750Wifi::setProperties(OSObject *properties)

@@ -705,6 +705,22 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "unit-address-seed"
+paths = ["drivers/common/include/", "drivers/soc/ufs/", "drivers/soc/bluetooth/", "drivers/soc/wifi/"]
+run = '''
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/include/tests/unit_seed_host.cpp -o "$OUT/t_seed"
+"$OUT/t_seed"
+'''
+
+[[test]]
+name = "gop-beam-pacer"
+paths = ["drivers/soc/display/NativeGopDisplay/"]
+run = '''
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/display/NativeGopDisplay/tests/beam_pacer_host.cpp -o "$OUT/t_beam"
+"$OUT/t_beam"
+'''
+
+[[test]]
 name = "torch-core"
 paths = ["drivers/soc/torch/", "drivers/common/include/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"

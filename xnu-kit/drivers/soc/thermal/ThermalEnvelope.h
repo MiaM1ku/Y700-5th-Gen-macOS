@@ -311,17 +311,17 @@ inline bool resolveTsensReads(uint32_t r0, uint32_t r1, uint32_t r2, int32_t &ou
     return true;
 }
 
-// Profile 0 = Balanced (80/85/92/98/105 C), Profile 1 = Performance (85/90/95/100/105 C).
-// Returns desired max percentage (0..100) of domain maxKhz for a given cluster junction temp (deci-C);
-// 0 means force OPP 0 floor immediately (>= 105.0 C).
+// Desired max permille of domain maxKhz for a cluster junction temperature (deci-C); 0 forces OPP 0 (>= 105.0 C).
+// The profiles are baldur::sm8850::kJunctionKnees'; an unknown one is Balanced.
+inline unsigned knownProfile(unsigned profile) { return profile < baldur::sm8850::kProfileCount ? profile : 0u; }
 inline uint32_t junctionBudgetPermille(int32_t tempDeciC, unsigned profile)
 {
     if (tempDeciC <= kTsensInvalidDeciC) return 1000u;
-    const int32_t shift = (profile == 1u) ? 50 : 0;   // +5.0 C in Performance profile
-    const int32_t k0 = 800 + shift;   // 80.0 C (bal) / 85.0 C (perf): 100% -> 85%
-    const int32_t k1 = 850 + shift;   // 85.0 C / 90.0 C: 85% -> 62%
-    const int32_t k2 = 920 + shift;   // 92.0 C / 97.0 C: 62% -> 40%
-    const int32_t k3 = 980 + (profile == 1u ? 20 : 0); // 98.0 C / 100.0 C: 40% -> 25%
+    const auto &knee = baldur::sm8850::kJunctionKnees[knownProfile(profile)];
+    const int32_t k0 = knee[0];   // 100% -> 85%
+    const int32_t k1 = knee[1];   // 85% -> 62%
+    const int32_t k2 = knee[2];   // 62% -> 40%
+    const int32_t k3 = knee[3];   // 40% -> 25%
     const int32_t kFloor = baldur::sm8850::kFloorDeciC; // 105.0 C always!
 
     if (tempDeciC < k0) return 1000u;
@@ -400,17 +400,22 @@ struct JunctionCeiling {
 
 // 4-gear hysteresis board skin thermistor ("quiet_therm") tracker matching baldur-skin-thermal.dtsi.
 struct SkinGearTracker {
-    unsigned gear = 0;   // 0 = uncapped, 1..4 = baldur::sm8850::kSkinGears[gear - 1]
+    unsigned gear = 0;   // 0 = uncapped, 1..4 = baldur::sm8850::kSkinGears[profile][gear - 1]
+    unsigned profile = 0;
 
-    unsigned update(int32_t milliC)
+    unsigned update(int32_t milliC, unsigned wantedProfile = 0)
     {
         if (milliC < -40000 || milliC > 125000) return gear;
+        if (knownProfile(wantedProfile) != profile) {   // another table: from its own first gear
+            profile = knownProfile(wantedProfile);
+            gear = 0;
+        }
         while (gear < baldur::sm8850::kSkinGearCount &&
-               milliC >= baldur::sm8850::kSkinGears[gear].enterMilliC) {
+               milliC >= baldur::sm8850::kSkinGears[profile][gear].enterMilliC) {
             ++gear;
         }
         while (gear > 0 &&
-               milliC < baldur::sm8850::kSkinGears[gear - 1].leaveMilliC) {
+               milliC < baldur::sm8850::kSkinGears[profile][gear - 1].leaveMilliC) {
             --gear;
         }
         return gear;
@@ -419,14 +424,14 @@ struct SkinGearTracker {
     uint32_t cpuCapKhz(unsigned domain) const
     {
         if (gear == 0 || gear > baldur::sm8850::kSkinGearCount) return 0u;
-        const auto &g = baldur::sm8850::kSkinGears[gear - 1];
+        const auto &g = baldur::sm8850::kSkinGears[profile][gear - 1];
         return domain ? g.cpu1CapKhz : g.cpu0CapKhz;
     }
 
     uint32_t gpuCapKhz() const
     {
         if (gear == 0 || gear > baldur::sm8850::kSkinGearCount) return 0u;
-        return baldur::sm8850::kSkinGears[gear - 1].gpuCapKhz;
+        return baldur::sm8850::kSkinGears[profile][gear - 1].gpuCapKhz;
     }
 };
 

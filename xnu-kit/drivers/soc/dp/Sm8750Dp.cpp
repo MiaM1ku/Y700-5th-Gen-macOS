@@ -24,6 +24,7 @@
 #include <Sm8750BitI2c.h>
 #include <stdint.h>
 #include <string.h>
+#include "../display/NativeGopDisplay/BeamPacer.h"   // the scan position NativeGopDisplay asks for
 #include "BaldurDpEngine.h"
 
 namespace {
@@ -763,6 +764,37 @@ class Sm8750Dp : public IOService {
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                 void *param1, void *param2, void *param3, void *param4) override
   {
+    // The beam's position on INTF param2, for NativeGopDisplay's copies: once per frame, so no workLock (a link training holds it
+    // for long). MDSS is only read while its GDSC and AHB clock are up; the one write turns INTF_FRAME_COUNT / INTF_LINE_COUNT on.
+    if (baldurMode && functionName && engineAttached && param1 && functionName->isEqualTo(gopbeam::kFnScanLine)) {
+      using namespace sm8750dp::baldur;
+      auto *out = static_cast<gopbeam::ScanLine *>(param1);
+      *out = {};
+      const uintptr_t which = reinterpret_cast<uintptr_t>(param2);
+      if (which != gopbeam::kIntfDp && which != gopbeam::kIntfPanel) return kIOReturnBadArgument;
+      ClockGates g{};
+      g.dispMdssGdsc = hal.rdDispCc(kCcMdssGdsc);
+      g.dispAhb = hal.rdDispCc(kCcAhb);
+      if (!g.canAccessMdss()) return kIOReturnNotReady;
+      const uint32_t intf = which == gopbeam::kIntfPanel ? kIntf1 : kIntf0;
+      if (!(hal.rdMdss(intf + kIntfTimingEn) & 1u)) return kIOReturnNotReady;
+      if (which == gopbeam::kIntfPanel && (hal.rdMdss(intf + kIntfCountEn) & 3u) != 3u) hal.wrMdss(intf + kIntfCountEn, 0x3u);
+      const uint32_t hTotal = hal.rdMdss(intf + kIntfHsyncCtl) >> 16;
+      if (!hTotal) return kIOReturnNotReady;
+      const uint32_t end = hal.rdMdss(intf + kIntfDispVEndF0) + 1u;
+      out->vTotal = hal.rdMdss(intf + kIntfVsyncPeriodF0) / hTotal;
+      out->vStart = hal.rdMdss(intf + kIntfDispVStartF0) / hTotal;
+      out->vActive = end / hTotal > out->vStart ? end / hTotal - out->vStart : 0u;
+      for (unsigned i = 0; i < 4; ++i) {   // the pair from one frame
+        out->frame = hal.rdMdss(intf + kIntfFrameCount);
+        out->line = hal.rdMdss(intf + kIntfLineCount) & 0xffffu;
+        if (hal.rdMdss(intf + kIntfFrameCount) == out->frame) {
+          out->valid = 1;
+          break;
+        }
+      }
+      return out->valid ? kIOReturnSuccess : kIOReturnNotReady;
+    }
     if (baldurMode && functionName && engineAttached && workLock) {
       if (functionName->isEqualTo("BaldurDpGetState") && param1) {
         IOLockLock(workLock);

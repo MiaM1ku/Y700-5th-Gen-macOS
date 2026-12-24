@@ -371,11 +371,11 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- IOReg Sm8750AirLinkController ---"
             /usr/sbin/ioreg -l -r -c Sm8750AirLinkController -d 1 2>&1 | /usr/bin/grep -v '"IOReportLegend" =' | /usr/bin/head -n 50
             echo "--- CPU Topology, Freq Scaling, Thermal & RTC/LPM ---"
-            /usr/sbin/sysctl hw.ncpu hw.activecpu hw.nperflevels hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu kern.baldur_cpu machdep.baldur_rtc machdep.sm8750_cpuidle machdep.sm8750_sleep machdep.baldur_cpuidle_wfi_holds 2>&1 || true
-            /usr/sbin/ioreg -l -r -c Sm8750Thermal -d 1 2>&1 | /usr/bin/grep -E "baldur-|scmi-|cpu[01]-(name|level-count|boot-mhz|current-mhz|opp-index|min-mhz-seen|max-mhz-seen|ceiling-mhz|fc-set|fc-get|level-changes|max-khz)|tsens-|hottest-|quiet-mC|skin-gear|thermal-throttle-state|adc-" | /usr/bin/head -n 80
+            /usr/sbin/sysctl hw.ncpu hw.activecpu hw.nperflevels hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu kern.baldur_cpu machdep.baldur_rtc machdep.sm8750_cpuidle machdep.sm8750_sleep machdep.baldur_cpuidle_wfi_holds machdep.sm8750_wifi_ps machdep.native_gop_display_beam 2>&1 || true
+            /usr/sbin/ioreg -l -r -c Sm8750Thermal -d 1 2>&1 | /usr/bin/grep -E "baldur-|scmi-|cpu[01]-(name|level-count|boot-mhz|current-mhz|opp-index|min-mhz-seen|max-mhz-seen|ceiling-mhz|fc-set|fc-get|level-changes|max-khz)|tsens-|hottest-|quiet-mC|quiet-max-mC|skin-limited-ms|junction-limited-ms|residency-ms|skin-gear|thermal-throttle-state|adc-" | /usr/bin/head -n 80
             echo "--- GPU (AGXAccelerator) & Display Refresh ---"
             /usr/sbin/ioreg -l -r -c AGXAccelerator -d 1 2>&1 | /usr/bin/grep -E "model|MetalPlugin|IOGLBundleName|IOGLESBundleName|BaldurGpu" | /usr/bin/head -n 55
-            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|IOMFBUUID|DisplayPortCount" | /usr/bin/head -n 35
+            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount" | /usr/bin/head -n 35
             echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
             /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
             /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true
@@ -420,7 +420,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
             /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
             echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / GPU / Thermal / RTC / LPM / DP / Video / RAM; Wi-Fi scan spam omitted) ---"
-            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|per-tablet address|beam|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
         }} > "$OUT.tmp" 2>&1
         /bin/mv -f "$OUT.tmp" "$OUT" 2>/dev/null || :
         /bin/cp -f "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :

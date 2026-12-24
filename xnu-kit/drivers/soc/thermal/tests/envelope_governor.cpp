@@ -745,51 +745,74 @@ void testSm8850JunctionAndSkinEnvelope()
         prime.levels[i].key = i;
     }
 
-    // Balanced (profile 0): uncapped < 80 C, drops smoothly 80->105 C, OPP 0 floor >= 105 C.
-    CHECK(junctionBudgetPermille(799, 0) == 1000u);
-    CHECK(junctionBudgetPermille(850, 0) == 850u);
-    CHECK(junctionBudgetPermille(920, 0) == 620u);
-    CHECK(junctionBudgetPermille(980, 0) == 400u);
-    CHECK(junctionBudgetPermille(1050, 0) == 0u);
-    // Performance (profile 1): +5 C knee shift, same 105 C floor.
-    CHECK(junctionBudgetPermille(849, 1) == 1000u);
-    CHECK(junctionBudgetPermille(900, 1) == 850u);
-    CHECK(junctionBudgetPermille(1050, 1) == 0u);
+    // Balanced (0): full speed below 90 C; performance (1): below 95 C; quiet (2): below 80 C. All reach OPP 0 at 105 C.
+    CHECK(junctionBudgetPermille(899, 0) == 1000u);
+    CHECK(junctionBudgetPermille(950, 0) == 850u);
+    CHECK(junctionBudgetPermille(1000, 0) == 620u);
+    CHECK(junctionBudgetPermille(1030, 0) == 400u);
+    CHECK(junctionBudgetPermille(949, 1) == 1000u);
+    CHECK(junctionBudgetPermille(980, 1) == 850u);
+    CHECK(junctionBudgetPermille(799, 2) == 1000u);
+    CHECK(junctionBudgetPermille(850, 2) == 850u);
+    CHECK(junctionBudgetPermille(980, 2) == 400u);
+    CHECK(junctionBudgetPermille(950, 99) == junctionBudgetPermille(950, 0));   // an unknown profile is Balanced
+    for (unsigned profile = 0; profile < baldur::sm8850::kProfileCount; ++profile) {
+        uint32_t last = 1000u;
+        for (int32_t t = 0; t <= 1300; ++t) {   // never rises with temperature, always at the floor from 105 C
+            const uint32_t now = junctionBudgetPermille(t, profile);
+            CHECK(now <= last);
+            CHECK(t < 1050 || now == 0u);
+            last = now;
+        }
+        const auto &gears = baldur::sm8850::kSkinGears[profile];
+        for (unsigned g = 0; g < baldur::sm8850::kSkinGearCount; ++g) {
+            CHECK(gears[g].leaveMilliC < gears[g].enterMilliC && gears[g].enterMilliC <= 58000);
+            CHECK(!g || (gears[g].enterMilliC > gears[g - 1].enterMilliC && gears[g].cpu0CapKhz <= gears[g - 1].cpu0CapKhz &&
+                         gears[g].cpu1CapKhz <= gears[g - 1].cpu1CapKhz && gears[g].gpuCapKhz <= gears[g - 1].gpuCapKhz));
+        }
+    }
 
-    // Anti-sawtooth JunctionCeiling: immediate drop on heat, +1 OPP / 500 ms recovery with 2.0 C hysteresis.
+    // Anti-sawtooth JunctionCeiling: immediate drop on heat, +1 OPP / 200 ms recovery with 2.0 C hysteresis.
     JunctionCeiling jc{};
     jc.reset(prime);
     uint64_t ms = 1000;
     CHECK(jc.update(prime, 750, 0, ms) == 28u);   // 75.0 C -> full 4.608 GHz
     ms += 100;
-    const unsigned at85 = jc.update(prime, 850, 0, ms);
+    const unsigned at85 = jc.update(prime, 850, 2, ms);
     CHECK(at85 < 28u && prime.levels[at85].khz <= 3916800u);  // immediate drop <= 85% of 4608 MHz
     // Cooling only 1.0 C (84.0 C) inside 2.0 C hyst band must NOT climb back.
     ms += 1000;
-    CHECK(jc.update(prime, 840, 0, ms) == at85);
-    // Cool to 70.0 C: climbs at most +1 OPP per 500 ms (no instant jump back to 28).
+    CHECK(jc.update(prime, 840, 2, ms) == at85);
+    // Cool to 70.0 C: climbs at most +1 OPP per 200 ms (no instant jump back to 28).
     const unsigned beforeClimb = jc.level;
     ms += 100;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // first +1 OPP step after >= 500 ms
-    ms += 400;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // < 500 ms since last step -> wait
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // first +1 OPP step after >= 200 ms
+    ms += 150;
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // < 200 ms since last step -> wait
     ms += 100;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 2u);  // >= 500 ms -> second +1 OPP step
+    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 2u);  // >= 200 ms -> second +1 OPP step
     // Spike to 105.0 C -> immediate floor OPP 0.
     ms += 100;
     CHECK(jc.update(prime, 1050, 0, ms) == 0u);
 
-    // SkinGearTracker: 43/45/47/49 C entry, 41/43/45/47 C release.
+    // SkinGearTracker, quiet profile: 43/45/47/49 C entry, 41/43/45/47 C release.
     SkinGearTracker skin{};
-    CHECK(skin.update(42900) == 0u && skin.cpuCapKhz(0) == 0u && skin.gpuCapKhz() == 0u);
-    CHECK(skin.update(43000) == 1u && skin.cpuCapKhz(0) == 1996800u && skin.cpuCapKhz(1) == 2880000u &&
+    CHECK(skin.update(42900, 2) == 0u && skin.cpuCapKhz(0) == 0u && skin.gpuCapKhz() == 0u);
+    CHECK(skin.update(43000, 2) == 1u && skin.cpuCapKhz(0) == 1996800u && skin.cpuCapKhz(1) == 2880000u &&
           skin.gpuCapKhz() == 902000u);
-    CHECK(skin.update(41500) == 1u);   // hysteresis holds gear 1 until < 41 C
-    CHECK(skin.update(40900) == 0u);
-    CHECK(skin.update(49500) == 4u && skin.cpuCapKhz(0) == 384000u && skin.cpuCapKhz(1) == 883200u &&
+    CHECK(skin.update(41500, 2) == 1u);   // hysteresis holds gear 1 until < 41 C
+    CHECK(skin.update(40900, 2) == 0u);
+    CHECK(skin.update(49500, 2) == 4u && skin.cpuCapKhz(0) == 384000u && skin.cpuCapKhz(1) == 883200u &&
           skin.gpuCapKhz() == 222000u);
-    CHECK(skin.update(46900) == 3u);
-    CHECK(skin.update(40000) == 0u);
+    CHECK(skin.update(46900, 2) == 3u);
+    CHECK(skin.update(40000, 2) == 0u);
+
+    // Balanced and performance: a mild first gear, Android's caps later; a profile change starts from its own table.
+    CHECK(skin.update(47000, 2) == 3u);
+    CHECK(skin.update(47000, 0) == 0u);
+    CHECK(skin.update(48000, 0) == 1u && skin.cpuCapKhz(0) == 2899200u && skin.cpuCapKhz(1) == 3763200u);
+    CHECK(skin.update(48000, 1) == 0u);
+    CHECK(skin.update(58000, 1) == 4u && skin.cpuCapKhz(0) == 384000u);
 
     // Verified-TSENS safety guard: !tsensHealthy strictly clamps ceiling <= boot OPP (or 0 if unknown).
     bool skinLim = false;

@@ -62,6 +62,7 @@
 #include "GopShot.h"
 #include "GopShotDiagnostics.h"
 #include "CopyRows.h"
+#include "BeamPacer.h"                         // copies ordered against the scanning beam (native-gop-display-beam)
 #include "DisplayHold.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.baldur_trace_display_on, off by default)
 
@@ -89,10 +90,25 @@ static int nativeGopCopyThreadsSysctl(struct sysctl_oid *oidp, void *, int, stru
     return 0;
 }
 
+// machdep.native_gop_display_beam: 1 writes each row once the panel's beam has passed it, 0 writes at once (tears); live A/B.
+static uint32_t gBeamPacing = 1;
+static struct sysctl_oid gBeamOid;
+
 static void registerNativeGopCopyThreadsSysctl()
 {
     if (gCopyThreadsRegistered)
         return;
+    bzero(&gBeamOid, sizeof gBeamOid);
+    gBeamOid.oid_parent = &sysctl__machdep_children;
+    gBeamOid.oid_number = OID_AUTO;
+    gBeamOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gBeamOid.oid_name = "native_gop_display_beam";
+    gBeamOid.oid_handler = sysctl_handle_int;
+    gBeamOid.oid_arg1 = &gBeamPacing;
+    gBeamOid.oid_fmt = "I";
+    gBeamOid.oid_descr = "NativeGopDisplay: order copies behind the panel's beam (tear-free)";
+    gBeamOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gBeamOid);
     bzero(&gCopyThreadsOid, sizeof gCopyThreadsOid);
     gCopyThreadsOid.oid_parent = &sysctl__machdep_children;
     gCopyThreadsOid.oid_number = OID_AUTO;
@@ -111,6 +127,7 @@ static void unregisterNativeGopCopyThreadsSysctl()
     if (!gCopyThreadsRegistered)
         return;
     sysctl_unregister_oid(&gCopyThreadsOid);
+    sysctl_unregister_oid(&gBeamOid);
     gCopyThreadsRegistered = false;
 }
 
@@ -484,10 +501,27 @@ private:
     };
     struct BandResult {
         FrameStats stats = {};
-        uint64_t readNs = 0, convertNs = 0, writeNs = 0;
+        uint64_t readNs = 0, convertNs = 0, writeNs = 0, beamNs = 0;
         bool sample = false, thumb = false;
         bool aborted = false;
     };
+    // Tear-free copies (BeamPacer.h), all on the copy thread; its band workers only read fPace while a job runs.
+    IOService *fBeam = nullptr;               // Sm8750Dp, retained once found
+    const OSSymbol *fBeamSymbol = nullptr;
+    uint64_t fBeamLookupNext = 0;
+    gopbeam::ScanLine fBeamLast{};
+    uint64_t fBeamLastNs = 0;
+    uint32_t fBeamPerLine = 0;                // ns << 8
+    uint64_t fBeamRowNs = 0;                  // one worker's time for one row, the slowest band of the last copies
+    gopbeam::Pace fPace{};
+    uint64_t fBeamPaced = 0, fBeamUnpaced = 0, fBeamWaitNs = 0;
+    uint64_t fBeamRetryNs = 0;
+    uint32_t fBeamStalls = 0;
+    bool fBeamLogged = false;
+    static uint64_t beamNow();
+    bool sampleBeam(gopbeam::ScanLine *);
+    void planPace(int32_t top, int32_t bottom, unsigned workers);
+    uint64_t waitForBeam(int32_t endRow) const;
     uint64_t fLastLitPerMille, fLastMean, fLastCenter;
     // The boot-time timeline (docs/boot-time.md section 10): the uptime of WindowServer's first frame and of the first frame copied
     // at least half lit (the login window), each logged once with its uptime in ms.
@@ -1165,6 +1199,7 @@ bool NativeGopDisplay::start(IOService *provider)
     if (fCopyThreads < 1 || fCopyThreads > 6)
         fCopyThreads = 6;
     __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
+    PE_parse_boot_argn("native-gop-display-beam", &gBeamPacing, sizeof(gBeamPacing));
     registerNativeGopCopyThreadsSysctl();
     fCopyThreadsSysctl = true;
     fTrace = &gDisplayTrace;
@@ -1437,6 +1472,8 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+    OSSafeReleaseNULL(fBeam);
+    OSSafeReleaseNULL(fBeamSymbol);
     OSSafeReleaseNULL(fDpPollTimer);
     OSSafeReleaseNULL(fDpEvent);
     OSSafeReleaseNULL(fDpService);
@@ -1805,6 +1842,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   fInvalidates, fInvalidates ? fInvalidateNs / fInvalidates / 1000 : 0,
                   fCachedMapRefused ? " (a cacheable mapping was refused: those surfaces read uncached)" : "");
             fInvalidates = fInvalidateNs = 0;
+        }
+        if (fBeamPaced || fBeamUnpaced) {
+            GOPSTATUS("beam: %llu copies ordered behind it, %llu not (no reading), %llu us waited per copy (all workers), %u ns/line\n",
+                  fBeamPaced, fBeamUnpaced, fBeamPaced ? fBeamWaitNs / fBeamPaced / 1000 : 0, fBeamPerLine >> 8);
+            fBeamPaced = fBeamUnpaced = fBeamWaitNs = 0;
         }
         if (fCopyAB) {
             GOPSTATUS("copy A/B: uncached %llu copies, read mean %llu us, copy mean %llu us; cached %llu copies, read mean %llu us, "
@@ -3700,6 +3742,99 @@ struct NativeGopDisplay::BandWork {
     uint32_t *pending;
 };
 
+uint64_t NativeGopDisplay::beamNow()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+bool NativeGopDisplay::sampleBeam(gopbeam::ScanLine *line)
+{
+    if (!fBeam) {
+        const uint64_t now = beamNow();
+        if (now < fBeamLookupNext)
+            return false;
+        fBeamLookupNext = now + 1000000000ull;
+        if (!fBeamSymbol)
+            fBeamSymbol = OSSymbol::withCStringNoCopy(gopbeam::kFnScanLine);
+        OSDictionary *match = IOService::serviceMatching(baldurdp::kDpServiceClass);
+        fBeam = match ? IOService::copyMatchingService(match) : nullptr;
+        OSSafeReleaseNULL(match);
+        if (!fBeam || !fBeamSymbol)
+            return false;
+    }
+    const uintptr_t intf = fExternalDp ? gopbeam::kIntfDp : gopbeam::kIntfPanel;
+    return fBeam->callPlatformFunction(fBeamSymbol, false, line, reinterpret_cast<void *>(intf), nullptr, nullptr) ==
+               kIOReturnSuccess &&
+           gopbeam::usable(*line, uint32_t(fVideo.v_height));
+}
+
+// Before a job's rows are written: where the beam is, how fast it moves (from the last sample; afresh over 200 us at first and
+// whenever the rate changed), and from both when each row may be written. Any doubt leaves fPace off: the copy runs at once.
+void NativeGopDisplay::planPace(int32_t top, int32_t bottom, unsigned workers)
+{
+    fPace = {};
+    if (!__atomic_load_n(&gBeamPacing, __ATOMIC_ACQUIRE) || bottom <= top || !workers)
+        return;
+    gopbeam::ScanLine line;
+    uint64_t now = beamNow();
+    if (now < fBeamRetryNs || !sampleBeam(&line)) {
+        fBeamUnpaced++;
+        return;
+    }
+    now = beamNow();
+    const uint32_t per = fBeamLast.valid ? gopbeam::lineTime(fBeamLast, line, now - fBeamLastNs) : 0;
+    if (per && gopbeam::near(per, fBeamPerLine)) {
+        fBeamPerLine = per;
+    } else if (!fBeamPerLine || per) {
+        const gopbeam::ScanLine first = line;
+        const uint64_t firstNs = now;
+        IODelay(200);
+        if (!sampleBeam(&line)) {
+            fBeamUnpaced++;
+            return;
+        }
+        now = beamNow();
+        fBeamPerLine = gopbeam::lineTime(first, line, now - firstNs);
+        if (!fBeamPerLine && ++fBeamStalls >= 8) {   // a counter that does not run: look again in 10 s, not at every copy
+            fBeamStalls = 0;
+            fBeamRetryNs = now + 10000000000ull;
+        }
+    }
+    fBeamLast = line;
+    fBeamLastNs = now;
+    const uint64_t rows = (uint64_t(bottom - top) + workers - 1) / workers;
+    const uint64_t copyNs = rows * (fBeamRowNs ? fBeamRowNs : 5000) + 150000;   // and the workers' start
+    fPace = gopbeam::plan(line, uint32_t(fVideo.v_height), fBeamPerLine, copyNs, top, now);
+    fBeamPerLine ? fBeamPaced++ : fBeamUnpaced++;
+    if (!fBeamLogged) {
+        fBeamLogged = true;
+        GOPLOG("beam%s: line %u of %u (active %u from %u), %u ns/line, %s (native-gop-display-beam)\n",
+               fExternalDp ? " (external DP)" : "", line.line, line.vTotal, line.vActive, line.vStart, fBeamPerLine >> 8,
+               fBeamPerLine ? "copies follow it" : "its counter stands still: copies are not ordered");
+        setProperty("NativeGopBeam", fBeamPerLine ? "paced" : "counter-stopped");
+    }
+}
+
+// Until the beam has passed the rows up to endRow; what was waited.
+uint64_t NativeGopDisplay::waitForBeam(int32_t endRow) const
+{
+    const uint64_t ns = fPace.waitNs(endRow, beamNow());
+    if (!ns || ns > 50000000ull)
+        return 0;
+    if (ns < 40000) {
+        IODelay(unsigned(ns / 1000) + 1);
+        return ns;
+    }
+    uint64_t interval = 0;
+    nanoseconds_to_absolutetime(ns, &interval);
+    int never = 0;
+    assert_wait_deadline(&never, THREAD_UNINT, mach_absolute_time() + interval);
+    thread_block(THREAD_CONTINUE_NULL);
+    return ns;
+}
+
 // Compose one row band. Each worker has private scratch buffers and writes only
 // its own destination rows; the source mappings, conversion tables and cursor
 // description are immutable for the duration of the job.
@@ -3740,6 +3875,11 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
     uint64_t mark = mach_absolute_time();
     for (int32_t y = r.y; y < r.bottom(); y++) {
         if (r.empty()) break;
+        if (fPace.on && uint32_t(y - r.y) % gopbeam::kChunkRows == 0) {
+            const int64_t end = int64_t(y) + gopbeam::kChunkRows;
+            result->beamNs += waitForBeam(int32_t(end < r.bottom() ? end : r.bottom()));
+            mark = mach_absolute_time();
+        }
         if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
             result->aborted = true;
             break;
@@ -3908,6 +4048,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             ++bandCount;
         }
     }
+    if (bandCount) {
+        int32_t top = works[0].rect.y, bottom = int32_t(works[0].rect.bottom());
+        for (unsigned i = 1; i < bandCount; i++) {
+            if (works[i].rect.y < top) top = works[i].rect.y;
+            if (works[i].rect.bottom() > bottom) bottom = int32_t(works[i].rect.bottom());
+        }
+        planPace(top, bottom, workerCount);
+    }
     IOLock *bandLock = bandCount > 1 ? IOLockAlloc() : nullptr;
     uint32_t pending = 0;
     for (unsigned i = 1; i < bandCount; i++) {
@@ -3941,8 +4089,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         IOLockUnlock(bandLock);
         IOLockFree(bandLock);
     }
+    uint64_t slowestRowNs = 0;
     for (unsigned i = 0; i < bandCount; i++) {
         const BandResult &result = results[i];
+        const uint64_t rowNs = works[i].rect.h > 0 ? (result.readNs + result.convertNs + result.writeNs) / uint64_t(works[i].rect.h) : 0;
+        if (full && rowNs > slowestRowNs)
+            slowestRowNs = rowNs;
+        fBeamWaitNs += result.beamNs;
         readNs += result.readNs;
         convertNs += result.convertNs;
         writeNs += result.writeNs;
@@ -3956,6 +4109,8 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             stats.centre = result.stats.centre;
         aborted |= result.aborted;
     }
+    if (full && slowestRowNs && !aborted)   // up at once, down slowly: the plan needs an estimate the copy does not exceed
+        fBeamRowNs = slowestRowNs > fBeamRowNs ? slowestRowNs : (fBeamRowNs * 15 + slowestRowNs) / 16;
     if (sample && !aborted) {
         // The workers have now written every row.  Read the completed panel rows so the
         // statistic describes exactly what the framebuffer contains, independent of the

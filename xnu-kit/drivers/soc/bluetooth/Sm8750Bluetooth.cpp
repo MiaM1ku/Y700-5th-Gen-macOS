@@ -27,6 +27,7 @@
 // The kernel has no <new>: XNU's own forward declaration (libkern/c++/safe_allocation.h).
 void *operator new(size_t, void *) noexcept;
 #endif
+#include <BaldurUnitSeed.h>
 #include <Sm8750PowerContract.h>
 #define SM8750_WCN_RAILS_KERNEL
 #include <Sm8750WcnRails.h>
@@ -853,7 +854,13 @@ bool readAddress()
   const bool copied = d && d->getLength() == 6;
   if (copied) memcpy(gAddress, d->getBytesNoCopy(), 6);
   if (e) e->release();
-  if (copied && addressValid(gAddress)) return true;
+  if (copied && addressValid(gAddress) && !baldurunit::isPlaceholder(gAddress, baldurunit::kBtPlaceholder)) return true;
+  // The shared image's placeholder: this tablet's own address from the seed NativeUfs publishes (BaldurUnitSeed.h).
+  e = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  d = e ? OSDynamicCast(OSData, e->getProperty(baldurunit::kSeedProperty)) : nullptr;
+  const bool own = d && baldurunit::btAddress(static_cast<const uint8_t *>(d->getBytesNoCopy()), d->getLength(), gAddress);
+  if (e) e->release();
+  if (own || (copied && addressValid(gAddress))) return true;
   e = IORegistryEntry::fromPath("/chosen", gIODTPlane);
   d = e ? OSDynamicCast(OSData, e->getProperty("unique-chip-id")) : nullptr;
   const bool ok = d && deriveAddress(static_cast<const uint8_t *>(d->getBytesNoCopy()), d->getLength(), gAddress);
@@ -988,6 +995,7 @@ class Sm8750Bluetooth : public IOService {
   void survey();
   void levels();
   bool publishRadio();
+  bool openEndpoint();
   void transportResult();
   void pump();
   void tracePush(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -1057,19 +1065,6 @@ bool Sm8750Bluetooth::start(IOService *provider)
     }
     fShim = ::new (shimMem) BaldurBtHciShim();
     fShim->resetController();
-    if (!publishRadio()) {
-      stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
-      return true;
-    }
-    const qbt_transport_ops ops = {this, transportWake, transportPower};
-    const int error = qbt_transport_init(&ops);
-    if (error) {
-      note("bt-path1: transport initialization failed (%d)", error);
-      return true;
-    }
-    fTransport = true;
-    publishResource("Sm8750BluetoothStack", this);
-    note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
   }
   fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
   thread_t t = nullptr;
@@ -1095,10 +1090,32 @@ void Sm8750Bluetooth::stop(IOService *provider)
   IOService::stop(provider);
 }
 
+// The bluetooth service and its H4 endpoint, on the bring-up thread: the address comes from the seed NativeUfs publishes, and
+// NativeUfs matches the same provider as this driver, so a start() that waited for it could hold NativeUfs's own start back.
+bool Sm8750Bluetooth::openEndpoint()
+{
+  baldurunit::waitForSeed();
+  if (!publishRadio()) {
+    stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
+    return false;
+  }
+  const qbt_transport_ops ops = {this, transportWake, transportPower};
+  const int error = qbt_transport_init(&ops);
+  if (error) {
+    note("bt-path1: transport initialization failed (%d)", error);
+    return false;
+  }
+  fTransport = true;
+  publishResource("Sm8750BluetoothStack", this);
+  note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
+  return true;
+}
+
 void Sm8750Bluetooth::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "sm8750-bt");
-  static_cast<Sm8750Bluetooth *>(self)->run();
+  auto *me = static_cast<Sm8750Bluetooth *>(self);
+  if (me->openEndpoint()) me->run();
 }
 
 // The service's name is the actual IOServiceNameMatching contract in 26C5035r.

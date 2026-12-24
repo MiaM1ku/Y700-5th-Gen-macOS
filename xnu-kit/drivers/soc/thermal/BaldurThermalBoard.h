@@ -51,27 +51,33 @@ constexpr TsensCtrl tsens[kTsensCount] = {
 constexpr unsigned kDdrCtrl = 5;
 constexpr unsigned kDdrSensor = 11;
 
-// Thermal safety envelope for 8.8" baldur chassis (in deci-C = 0.1 C):
-//   - Balanced (default, baldur-cpufreq=1): uncapped < 80 C (full 4.61 GHz Prime / 3.63 GHz Perf),
-//     smooth proportional ramp 80 -> 85 -> 92 -> 98 -> 105 C + passive step-wise at 85 C / 95 C.
-//   - Performance (baldur-cpufreq=2): soft knee +5 C (85 -> 90 -> 95 -> 100 -> 105 C), same hard safety floors.
+// Thermal safety envelope for 8.8" baldur chassis (in deci-C = 0.1 C). The junction ceiling is a proportional ramp with four
+// knees; every profile falls to OPP 0 at 105 C. The silicon's own passive trip is 95 C in tb323fu-linux and 118 C in the live DT.
+//   - Balanced (0, default, baldur-cpufreq=1): full speed below 90 C, then 90 -> 95 -> 100 -> 103 -> 105 C.
+//   - Performance (1, baldur-cpufreq=2): full speed below 95 C, then 95 -> 98 -> 101 -> 103 -> 105 C.
+//   - Quiet (2, kern.baldur_cpu.thermal_profile=2): 80 -> 85 -> 92 -> 98 -> 105 C and Android's own skin table (v0.2.5's default).
 //   - Critical halt: >= 118.0 C for 3 consecutive 100 ms polls (300 ms) OR >= 122.0 C immediately
 //     (stock live-fdt.dtb reset-mon-cfg is 125.0 C).
+constexpr unsigned kProfileCount = 3;
+constexpr int32_t kJunctionKnees[kProfileCount][4] = {
+  {900, 950, 1000, 1030},
+  {950, 980, 1010, 1030},
+  {800, 850, 920, 980},
+};
 constexpr int32_t kHotDeciC = 1150;            // 115.0 C non-CPU/SoC hot trip -> Serious
 constexpr int32_t kFloorDeciC = 1050;          // 105.0 C stock thermal-hal-config -> drop to OPP 0
 constexpr int32_t kCriticalDebounceDeciC = 1180; // 118.0 C x 3 polls (300 ms) -> emergency halt
 constexpr unsigned kCriticalDebounceTicks = 3;
 constexpr int32_t kCriticalImmediateDeciC = 1220; // 122.0 C -> immediate emergency halt
 constexpr uint64_t kTsensStaleMs = 1000;       // require fresh valid CPU TSENS within 1 s to unlock boost
-constexpr unsigned kRecoveryStepMs = 500;      // smooth +1 OPP / 500 ms ceiling recovery (anti-sawtooth)
+constexpr unsigned kRecoveryStepMs = 200;      // smooth +1 OPP / 200 ms ceiling recovery (anti-sawtooth)
 constexpr int32_t kRecoveryHystDeciC = 20;     // 2.0 C hysteresis before raising junction ceiling
 
-// Board skin ("quiet_therm", PMH0101 AMUX3_GPIO 0x14c) 4-gear throttle table from
-// tb323fu-linux baldur-skin-thermal.dtsi (Android /vendor/etc/thermal-engine_cpu_0.conf):
-//   quiet_therm:  43 C / 45 C / 47 C / 49 C (clear 2 C lower)
-//   cluster 0:    1996.8 / 998.4 / 384.0 / 384.0 MHz
-//   cluster 1:    2880.0 / 1747.2 / 1017.6 / 883.2 MHz
-//   GPU:          902 / 646 / 500 / 222 MHz
+// Board temperature ("quiet_therm", PMH0101 AMUX3_GPIO 0x14c) throttle gears, each cleared 2 C lower. Quiet is Android's default
+// user case 0 (/vendor/etc/thermal-engine_cpu_0.conf, from tb323fu-linux baldur-skin-thermal.dtsi): it holds the CPU at
+// 2.0 / 2.9 GHz from 43 C and at 1.0 / 1.75 GHz from 45 C, which a sustained desktop load reaches within minutes. tb323fu-linux's
+// performance profile runs the same table 8 C higher on this tablet, below a fixed 58 C ceiling; the other two profiles stay inside
+// that range, with a milder first gear before Android's caps.
 struct SkinGear {
   int32_t enterMilliC;
   int32_t leaveMilliC;
@@ -80,11 +86,19 @@ struct SkinGear {
   uint32_t gpuCapKhz;
 };
 constexpr unsigned kSkinGearCount = 4;
-constexpr SkinGear kSkinGears[kSkinGearCount] = {
-  {43000, 41000, 1996800u, 2880000u, 902000u},
-  {45000, 43000,  998400u, 1747200u, 646000u},
-  {47000, 45000,  384000u, 1017600u, 500000u},
-  {49000, 47000,  384000u,  883200u, 222000u},
+constexpr SkinGear kSkinGears[kProfileCount][kSkinGearCount] = {
+  {{48000, 46000, 2899200u, 3763200u, 1200000u},
+   {51000, 49000, 1996800u, 2880000u,  902000u},
+   {54000, 52000,  998400u, 1747200u,  646000u},
+   {57000, 55000,  384000u,  883200u,  222000u}},
+  {{52000, 50000, 2899200u, 3763200u, 1200000u},
+   {55000, 53000, 1996800u, 2880000u,  902000u},
+   {57000, 55000,  998400u, 1747200u,  646000u},
+   {58000, 56000,  384000u,  883200u,  222000u}},
+  {{43000, 41000, 1996800u, 2880000u,  902000u},
+   {45000, 43000,  998400u, 1747200u,  646000u},
+   {47000, 45000,  384000u, 1017600u,  500000u},
+   {49000, 47000,  384000u,  883200u,  222000u}},
 };
 }  // namespace sm8850
 }

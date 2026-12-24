@@ -59,7 +59,7 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
 CPU_CTL(fixed1_khz, &fixed1, "Domain 1 fixed kHz; 0 firmware maximum");
 CPU_CTL(cap0_khz, &cap0, "Domain 0 ceiling; 0 firmware maximum");
 CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
-CPU_CTL(thermal_profile, &thermalProfile, "0 balanced (80/85 C), 1 performance (85/90 C)");
+CPU_CTL(thermal_profile, &thermalProfile, "0 balanced (90 C / board 48 C), 1 performance (95 C / 52 C), 2 quiet (80 C / Android's 43 C)");
 struct sysctl_oid *controls[] = {&sysctl__kern_baldur_cpu, &sysctl__kern_baldur_cpu_mode,
     &sysctl__kern_baldur_cpu_fixed0_khz, &sysctl__kern_baldur_cpu_fixed1_khz,
     &sysctl__kern_baldur_cpu_cap0_khz, &sysctl__kern_baldur_cpu_cap1_khz,
@@ -149,7 +149,7 @@ int config SYSCTL_HANDLER_ARGS {
     if (error || !req->newptr) return error;
     if (value < 0 || (arg1 == &cpuMode && value > 2) ||
         (arg1 == &allClusters && value > 1) ||
-        (arg1 == &thermalProfile && value > 1)) return EINVAL;
+        (arg1 == &thermalProfile && value >= int(baldur::sm8850::kProfileCount))) return EINVAL;
     if (arg1 == &cpuMode && value == 2 &&
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&gPolledDemandReady, __ATOMIC_ACQUIRE))
@@ -223,6 +223,9 @@ class Sm8750Thermal : public IOService {
     envelope::Zones zones{};
     envelope::JunctionCeiling junctionCeil[2]{};
     envelope::SkinGearTracker skinGears{};
+    unsigned maxSkinGear = 0;
+    int32_t maxQuietMilliC = INT32_MIN;
+    uint64_t lastLimitMs = 0, skinLimitedMs = 0, junctionLimitedMs = 0;
     envelope::CriticalTracker critTracker{};
     uint64_t lastValidCpuTsensMs = 0;
     unsigned lastValidTsens = 0, lastValidCpuTsens = 0;
@@ -792,12 +795,17 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         return;
     }
 
+    const unsigned prof = envelope::knownProfile(unsigned(__atomic_load_n(&thermalProfile, __ATOMIC_RELAXED)));
     if (doXo) {
         adc::Reading reading;
         auto err = adc.convert(adc::sm8850::kQuiet, reading);
         if (err == adc::Err::none) {
             lastQuietMilliC = reading.milliC;
-            skinGears.update(reading.milliC);
+            skinGears.update(reading.milliC, prof);
+            if (skinGears.gear > maxSkinGear) maxSkinGear = skinGears.gear;
+            if (reading.milliC > maxQuietMilliC) maxQuietMilliC = reading.milliC;
+            setProperty("skin-gear-max", maxSkinGear, 32);
+            if (maxQuietMilliC > 0) setProperty("quiet-max-mC", uint64_t(uint32_t(maxQuietMilliC)), 32);
             setProperty("quiet-mC", uint64_t(uint32_t(reading.milliC)), 32);
             setProperty("skin-gear", skinGears.gear, 32);
         } else {
@@ -819,7 +827,6 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         readConnectors();
     }
 
-    const unsigned prof = unsigned(__atomic_load_n(&thermalProfile, __ATOMIC_RELAXED) == 1 ? 1 : 0);
     const uint64_t now = mach_absolute_time();
     uint32_t speedPct = 100u;
     bool anyJunctionLimited = false, anySkinLimited = false, anyFloorLimited = false;
@@ -873,6 +880,16 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         throttleLabel = anySkinLimited ? "skin-gear" : "junction-throttle";
     }
 
+    // How long each limit held the CPU ceiling below the top OPP: what separates a throttled benchmark from a governor that never
+    // asked for speed.
+    if (lastLimitMs && nowMs > lastLimitMs) {
+        if (anySkinLimited) skinLimitedMs += nowMs - lastLimitMs;
+        else if (anyJunctionLimited) junctionLimitedMs += nowMs - lastLimitMs;
+    }
+    lastLimitMs = nowMs;
+    setProperty("skin-limited-ms", skinLimitedMs, 64);
+    setProperty("junction-limited-ms", junctionLimitedMs, 64);
+
     setProperty("tsens-valid-sensors", totalValid, 32);
     setProperty("tsens-valid-cpu-sensors", cpuValid, 32);
     if (socPeak > envelope::kTsensInvalidDeciC) setProperty("hottest-soc-deci-c", uint64_t(uint32_t(socPeak)), 32);
@@ -882,7 +899,7 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
     if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
     if (ddrTemp > envelope::kTsensInvalidDeciC) setProperty("ddr-temp-deci-c", uint64_t(uint32_t(ddrTemp)), 32);
     setProperty("cpu-mode", uint32_t(curMode), 32);
-    setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof ? "performance" : "balanced"));
+    setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof == 1u ? "performance" : prof == 2u ? "quiet" : "balanced"));
     setProperty("cpu-thermal-guard", !tsensHealthy ? "no-valid-tsens" : (curMode == 0 ? "read-only" : "ok"));
     setProperty("thermal-throttle-state", throttleLabel);
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
@@ -899,7 +916,7 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
              "sm8850 mode=%d(%s) prof=%s guard=%s tsens=%u/%u(cpu=%u) die=%d.%dC(%s,c0=%d.%d,c1=%d.%d,gpu=%d.%d,ddr=%d.%d) "
              "quiet=%d.%dC(g%u) d0=%uMHz[%u..%u,cap=%u,idx=%d/%u] d1=%uMHz[%u..%u,cap=%u,idx=%d/%u] chg=%llu/%llu",
              curMode, fastSwitchReady ? "fc" : (polledDemandReady ? "poll" : "ro"),
-             prof ? "perf" : "bal", tsensHealthy ? "ok" : "no-tsens",
+             prof == 1u ? "perf" : prof == 2u ? "quiet" : "bal", tsensHealthy ? "ok" : "no-tsens",
              totalValid, baldur::sm8850::kTsensTotalSensors, cpuValid,
              dSoc / 10, (dSoc < 0 ? -dSoc : dSoc) % 10, hotName,
              dC0 / 10, (dC0 < 0 ? -dC0 : dC0) % 10,

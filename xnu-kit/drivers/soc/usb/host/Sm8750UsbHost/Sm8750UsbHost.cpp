@@ -1199,6 +1199,8 @@ struct NubIrq {
   volatile uint64_t secRegs;
   IOMemoryMap *rtMap;
   volatile uint8_t *rtVa;
+  volatile uint8_t *portVa;   // the first root port's PORTSC
+  uint32_t portCount;
   thread_call_t secPollCall;
   uint64_t seenEntries, busyUntil, holdAbs;
   volatile bool secPollActive;
@@ -1220,7 +1222,23 @@ void ensureRtMap()
     volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(q.rtMap->getVirtualAddress());
     const uint32_t rts = rd32(uintptr_t(base) + 0x18u) & ~0x1fu;
     if (rts != 0u && rts + 0x80u <= kXhciBytes) q.rtVa = base + rts;
+    const uint32_t ports = rd32(uintptr_t(base) + 0x4u) >> 24;                      // HCSPARAMS1 MaxPorts
+    const uint32_t first = (rd32(uintptr_t(base)) & 0xffu) + 0x400u;                // CAPLENGTH + the port register sets
+    if (ports && ports <= 8u && first + ports * 0x10u <= kXhciBytes) {
+      q.portVa = base + first;
+      q.portCount = ports;
+    }
   }
+}
+
+// A device on any root port (PORTSC CCS). Unknown counts as one: the poll then stays as fast as it was.
+bool rootPortConnected()
+{
+  const NubIrq &q = gNubIrq;
+  if (!q.portVa) return true;
+  for (uint32_t i = 0; i < q.portCount; ++i)
+    if (rd32(uintptr_t(q.portVa) + i * 0x10u) & 1u) return true;
+  return false;
 }
 
 void nubDeliverSecondary()
@@ -1278,7 +1296,9 @@ void nubSecPoll(thread_call_param_t, thread_call_param_t)
   ml_set_interrupts_enabled(was);
   const uint64_t now = mach_absolute_time();
   if (busy) q.busyUntil = now + q.holdAbs;
-  armSecPollMs((now < q.busyUntil) ? 4u : 20u);
+  // With nothing plugged in there is no transfer to complete, only 50 wakeups a second that keep a CPU warm. A plug raises
+  // interrupt 0, which makes the next poll busy.
+  armSecPollMs((now < q.busyUntil) ? 4u : rootPortConnected() ? 20u : 100u);
 }
 
 void startSecPoll()

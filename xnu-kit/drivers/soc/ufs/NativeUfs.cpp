@@ -36,6 +36,8 @@
 #include <kern/debug.h>
 #include <stdarg.h>
 #include <LogLine.h>
+#include <BaldurUnitSeed.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Baldur.h"
 #include "BaldurSlotSwitch.h"
@@ -1983,6 +1985,19 @@ bool NativeUfs::start (IOService *provider)
   return started;
 }
 
+// /chosen baldur-unit-seed, before rootDecide publishes NativeUfsRoot: what the radios derive this tablet's addresses from.
+static void publishUnitSeed (const StoreLayout &layout)
+{
+  uint8_t seed[baldurunit::kSeedBytes];
+  bool ok = baldurunit::seedFromGuid (layout.macosGuid, seed);
+  if (ok) {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath ("/chosen", gIODTPlane);
+    ok = chosen && chosen->setProperty (baldurunit::kSeedProperty, seed, sizeof (seed));
+    OSSafeReleaseNULL (chosen);
+  }
+  IOLog ("NativeUfs: per-tablet address seed %s\n", ok ? "published" : "unavailable (the radios keep the image's placeholders)");
+}
+
 // Bring the controller up and find the macos partition, which holds the system disk's store (NativeRamBlock opens it and serves the
 // disk). Soft-fails (logs; the store never opens).
 bool NativeUfs::startRoot (IOService *provider)
@@ -2002,6 +2017,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOLog ("NativeUfs: system disk partition: %s\n", why);
     return false;
   }
+  publishUnitSeed (layout);
   native_ufs_root_step = 3;
   gAllowedData = layout.macos;
   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };

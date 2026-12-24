@@ -1,5 +1,14 @@
 # 更新日志 (Changelog)
 
+## [Unreleased]
+
+### 待实机验证
+- **每台设备独立的 Wi-Fi / 蓝牙地址 (`BaldurUnitSeed.h`)**：此前所有设备共用镜像内置的 `02:50:49:41:4e:01/02`，同一局域网内会冲突。现由 `macos` 分区的随机 GUID 派生本地管理地址，重刷 ESP 与系统盘后保持不变，重新分区后才会改变。升级后路由器会把平板识别为新设备，蓝牙外设可能需要重新配对。
+- **放宽 CPU 温控 (`Sm8750Thermal`)**：原默认表照搬安卓日常档，主板温度 43 °C 即限制到 2.0 / 2.9 GHz、45 °C 限制到 1.0 / 1.75 GHz，持续负载会很快降频。新默认档为结温 90 °C、主板 48 °C 起逐级降频；`kern.baldur_cpu.thermal_profile` 可切换 `1`（性能，95 °C / 52 °C）与 `2`（安静，即原默认表）。105 °C 降到最低频与 118 / 122 °C 关机保护不变，降频后的恢复速度由 500 ms 每档提高到 200 ms 每档。
+- **画面撕裂修复 (`NativeGopDisplay` + `Sm8750Dp`)**：画面直接写入面板正在扫描的帧缓冲，更新与扫描交错时会撕裂。现读取 INTF 行计数，只写入扫描线已经过的行。`machdep.native_gop_display_beam=0` 可临时关闭对比。
+- **待机功耗**：默认开启 Wi-Fi 省电（`sm8750-wifi-ps=1`，可用 `machdep.sm8750_wifi_ps` 切换）；未接 USB 设备时次级中断轮询由 20 ms 放宽到 100 ms。`pack-baldur-esp.py --gpu-ifpc` 可打包开启 GPU 帧间断电的测试镜像。
+- **诊断**：新增 `skin-limited-ms` / `junction-limited-ms` / `quiet-max-mC`，用于区分温控降频与调速器未升频。
+
 ## [v0.2.5] - 2026-12-24
 
 ### 已实机验证的新增功能与修复
@@ -48,7 +57,7 @@
 - **OpenGL-over-Metal (`BaldurMetalGL.bundle`)**：修复 MTLB v2.7 容器偏移、`NS_RETURNS_RETAINED` 所有权与 `NativeAdrenoMetal` 运行期 SPI 桩函数，持续验证 CorelDRAW 等 OpenGL 3D 应用。
 - **USB-C DP / HDMI 外接显示 (`Sm8750Dp` + `NativeGopDisplay`)**：已打通 FSA4480 SBU、DP0 AUX 与 256B EDID 读取；本版修复 DPU 13.0 `INTF_MUX`（`0x000f0002`）、`INTF_CONFIG2` 与 MDSS SMMU 32 MiB 边界探测/自愈，继续验证外接完整输出。
 - **隐私与安全性授权 (`KeyStoreStandIn` ACM SecureToken)**：启用 `baldur` 账户 SecureToken 并在内核接入 `AppleCredentialManager` 密码校验，继续实机验证「仍要打开」授权流程。
-- **S2idle 深度休眠**：默认保持关闭（维持短按电源键物理息屏），继续完善休眠唤醒体验。
+- **S2idle 休眠**：默认开启（`baldur-s2idle=1 baldur-buttons-sleep=1`），短按电源键休眠/唤醒。
 
 ## v0.2.3 (2026-12-23)
 

@@ -8,6 +8,7 @@ struct StoreLayout {
   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+  uint8_t macosGuid[16];                  // UniquePartitionGUID, as stored (BaldurUnitSeed.h)
 };
 
 // UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
@@ -126,6 +127,7 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
       return false;
     }
     layout->macos = { entryFirst, entryLast };
+    memcpy (layout->macosGuid, entry + 16, sizeof (layout->macosGuid));
   }
   if (!layout->macos.first) {
     *why = "no macos partition";
