@@ -2,7 +2,7 @@
 
 ## 1. 当前实机验证的引导链设计（A/B 双槽单次启动方案）
 
-在 **拯救者 Y700 5代（`TB-323FU`，代号 `baldur`）** 上，项目当前采用 **锁 BL（LTBox `efisp`）+ A/B 双槽单次安全回退** 架构：
+在 **拯救者 Y700 5代（`TB-323FU`，代号 `baldur`）** 上，项目当前采用 **锁 BL（免解 `efisp`）+ A/B 双槽单次安全回退** 架构：
 
 - **槽位 A（`boot_a`）**：完整保留原厂 Android（ZUI / ColorOS + KernelSU Root），日常升级 macOS 时完全不修改 `boot_a`。
 - **槽位 B（`boot_b`）**：存放基于本机原厂 `boot` 备份重打包的 96 MiB SM8850 UEFI 镜像（`boot-baldur-uefi-v4.img`，内置 `baldurPkg` + `UniXNU.efi`）。
@@ -22,7 +22,7 @@
 
 ## 2. 内置 UFS（LUN 0）分区规划
 
-> **注意**：紫罗兰工具箱与 LTBox 不支持直接编辑 GPT 分区表，也不要手动计算或输入 LBA 偏移量。请直接在已 Root 的 Android 系统中运行本仓库的 [tools/baldur-partition.sh](../tools/baldur-partition.sh)（底层调用 Android 自带 `/system/bin/sgdisk` 长参数），脚本会自动识别当前底包并保持 `userdata` 之前的所有原厂保护分区（原厂 ZUI 为 15 个，ColorOS 17 为 13 个，含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动，仅缩小 `userdata` 并在其后方新建三个 macOS 分区。
+> **注意**：不要手动计算或输入 LBA 偏移量。请直接在已 Root 的 Android 系统中运行本仓库的 [tools/baldur-partition.sh](../tools/baldur-partition.sh)（底层调用 Android 自带 `/system/bin/sgdisk` 长参数），脚本会自动识别当前底包并保持 `userdata` 之前的所有原厂保护分区（原厂 ZUI 为 15 个，ColorOS 17 为 13 个，含 `oemowninfo`、`persist`、`super`、`vbmeta_system_*` 等）一字节不动，仅缩小 `userdata` 并在其后方新建三个 macOS 分区。
 
 首次缩小 `userdata` 需要在 Recovery 格式化一次 `userdata`（清空一次 Android 用户数据）；完成后，后续更新 `macos_esp` 均 100% 无损。
 
@@ -40,4 +40,4 @@
 ## 3. 安全回退保障
 
 1. **自动单次切槽回退**：通过 `IBootControl` 切槽 B 并运行 `baldur-set-tries1 /dev/block/sde` 后，只要设备重启（无论从 macOS 菜单栏点击「重启到安卓」、在 `UniXNU` 菜单选择 `Restart to Android`，还是长按电源键强制重启），高通 ABL 都会因 `boot_b` 的 `tries=1` 耗尽而自动切回槽位 A（Android）。
-2. **完整 9008 兜底恢复**：在极端异常情况下，随时可以通过 **紫罗兰工具箱** 或 **LTBox** 进入 9008 模式恢复事先备份的原厂 `boot_a` 与 GPT 分区表。
+2. **分区表备份**：`baldur-partition.sh` 写入前会自动备份原始 GPT（`sda-gpt-backup.bin`），请拉回电脑保存；还原单系统见 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md)。

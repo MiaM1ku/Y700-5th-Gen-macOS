@@ -4,36 +4,33 @@
 
 - **槽位 A（`boot_a`）**：保留原厂 Android（ZUI / ColorOS + KernelSU Root），日常不改动。
 - **槽位 B（`boot_b`）**：存放 SM8850 UEFI（`baldurPkg` + `UniXNU.efi`），仅用于引导 macOS 27.3。
-- **单次启动保护（`baldur-set-tries1`）**：从 Android 切入 macOS 时，工具仅给槽位 B 设置 `tries=1, successful=0`。无论在 macOS 中正常重启、长按电源键强制重启还是发生异常，下一次开机都会**自动回退至槽位 A（Android）**，无需进入 9008。
+- **单次启动保护（`baldur-set-tries1`）**：从 Android 切入 macOS 时，工具仅给槽位 B 设置 `tries=1, successful=0`。无论在 macOS 中正常重启、长按电源键强制重启还是发生异常，下一次开机都会**自动回退至槽位 A（Android）**。
 
 > **Windows 用户一键 AI 辅助装机**：如果你在 Windows 电脑上已准备好 Release 预编译包与 Root 权限，可以直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 中的完整提示词交给 AI 助手，按安全门控逐步完成装机或日常更新。
 
 ---
 
-## 安全红线（操作前必读）
+## 操作前必读
 
-> **注意（防变砖与防掉 Key）**：以下四条规则为硬性红线，操作前必须全部满足。
-
-1. **必须先完成 9008 全量备份**：进入 9008 模式后，使用 **紫罗兰工具箱（Violet Toolbox）** 或 [LTBox](https://github.com/miner7222/LTBox) 备份除 `userdata` 外的所有原厂分区，重点保存不可再生的 `persist`、`devinfo`、`oemowninfo`、`modemst1`、`modemst2`、`uefivarstore`、`fsg` 以及 `boot_a`。
-2. **严禁修改受保护的 AVB / 系统分区**：锁 BL 状态下，禁止对 `recovery`、`dtbo`、`vbmeta`、`vbmeta_system`、`vendor_boot`、`super` 执行任何写入或擦除操作。
-3. **严禁手动刷写不明 `efisp`**：只允许使用 LTBox 自动识别机型与区域并写入 `gbl_root_baldur`（原理与风险见 [docs/EFISP-LOCKED-BL.md](EFISP-LOCKED-BL.md)）。
-4. **第一时间禁用系统 OTA**：获得 Root 后立即关闭 Android 系统更新，防止官方 OTA 覆盖 `efisp` 或提升防回滚索引。
+1. **确认已使用免解 BL 的 `efisp` 且 Android 已 Root**（原理与风险见 [docs/EFISP-LOCKED-BL.md](EFISP-LOCKED-BL.md)）。
+2. **不要改动 Android 的系统与校验分区**：锁 BL 状态下写入 `recovery`、`dtbo`、`vbmeta`、`vbmeta_system`、`vendor_boot`、`super` 会导致无法开机。本指南的步骤都不涉及这些分区。
+3. **禁用系统 OTA**：防止官方更新覆盖 `efisp` 或提升防回滚索引。
+4. **备份个人 Android 数据**：首次分区后需要格式化一次 `userdata`。
 
 ---
 
 ## 一、首次装机流程（0 → 1）
 
-### 步骤 1：完成 9008 备份、获取锁 BL Root 并禁用 OTA
+### 步骤 1：确认免解 `efisp` 与 Root，并禁用 OTA
 
-1. 将平板进入 9008 模式，使用 **紫罗兰工具箱** 或 **LTBox** 完整备份除 `userdata` 外的原厂分区，并将备份妥善保存在电脑或外置硬盘。
-2. 按 LTBox 流程自动写入区域匹配的 `gbl_root_baldur` 到 `efisp`，安装 KernelSU。
-3. 开机连接 USB，在电脑端执行 `adb shell "su -c id"`，确认输出包含 `uid=0(root)`。
-4. 在 Android 系统中立即禁用官方 OTA 更新服务。
+1. 确认平板已使用免解 BL 的 `efisp`，且 Android 已获取 Root。
+2. 开机连接 USB，在电脑端执行 `adb shell "su -c id"`，确认输出包含 `uid=0(root)`。
+3. 在 Android 系统中禁用官方 OTA 更新服务。
 
 ### 步骤 2：在已 Root 的 Android 中自动划分 macOS 分区（`baldur-partition.sh`）
 
-> **说明**：紫罗兰工具箱与 LTBox 仅用于步骤 1 的 9008 全量备份与写入 `efisp`，**不具备直接修改/拆分 GPT 分区表的功能**。分区请直接在已 Root 的 Android 系统中运行本仓库提供的 [tools/baldur-partition.sh](../tools/baldur-partition.sh) 完成：
-> - 底层调用 Android 系统自带的 `/system/bin/sgdisk`（长参数模式），**全程无需进 9008、无需手动计算 LBA、无需手填 GPT Type GUID**；
+> **说明**：分区请直接在已 Root 的 Android 系统中运行本仓库提供的 [tools/baldur-partition.sh](../tools/baldur-partition.sh) 完成：
+> - 底层调用 Android 系统自带的 `/system/bin/sgdisk`（长参数模式），**无需手动计算 LBA、无需手填 GPT Type GUID**；
 > - 自动识别本机是 **原厂 ZUI（`userdata` 前 15 个保护分区）** 还是 **ColorOS 17（13 个保护分区）**，以及 **256 GB / 512 GB** 容量，严格保持 `userdata` 之前的所有原厂保护分区一字节不动；
 > - **首次缩小 `userdata` 前请先备份平板中的 Android 个人文件**（因为 Android 的 `userdata` 采用 FBE 硬件加密 F2FS，调整大小后必须在 Recovery 中格式化一次 `userdata`；此后日常升级或重刷 macOS 均 100% 无损，不再影响 Android 数据）。
 
@@ -88,17 +85,13 @@ adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nv
 
 ### 步骤 3：按本机内存版本下载镜像，备份 `boot_a`，写入 `boot_b`（UEFI）与 `macos` 系统盘
 
-> **重要（12GB / 16GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包并核对 `SHA256SUMS.txt`：
+> **重要（12GB / 16GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包：
 > - **12GB RAM（12+256）**：`boot-baldur-uefi-v4-12gb.zip`（解压得 `boot-baldur-uefi-v4-12gb.img`）+ `baldur-macos-esp-12gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 > - **16GB RAM（16+512）**：`boot-baldur-uefi-v4-16gb.zip`（解压得 `boot-baldur-uefi-v4-16gb.img`）+ `baldur-macos-esp-16gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 >
 > 严禁覆盖 `boot_a`，写入 `boot_b` 前必须先备份本机当前 `boot_a`。
 
-1. 解压对应内存版本的 UEFI 压缩包，在 Windows PowerShell 中校验 SHA-256（CMD 可改用 `certutil -hashfile <文件名> SHA256`；12GB 机型请将下方 `16gb` 替换为 `12gb`）：
-
-```powershell
-Get-FileHash -Algorithm SHA256 boot-baldur-uefi-v4-16gb.img, baldur-macos-disk.img.gz, baldur-macos-esp-16gb.img.gz, baldur-set-tries1
-```
+1. 解压对应内存版本的 UEFI 压缩包，得到 `boot-baldur-uefi-v4-{12gb|16gb}.img`。
 
 2. 在 Android Root 下将本机现役 `boot_a` 备份到电脑保存：
 
@@ -108,11 +101,14 @@ adb pull /data/local/tmp/boot_a_backup.img boot_a_backup.img
 adb shell "su -c 'rm -f /data/local/tmp/boot_a_backup.img'"
 ```
 
-3. 将对应内存版本的 SM8850 UEFI 镜像写入 **`boot_b`**（16GB 用 `boot-baldur-uefi-v4-16gb.img`，12GB 用 `boot-baldur-uefi-v4-12gb.img`）：
+3. 用本机的 `boot_a_backup.img` 重打包 UEFI 镜像，再写入 **`boot_b`**。不要直接刷入预编译镜像：防回滚值与本机不匹配时会黑屏。把 `boot_a_backup.img`、`boot-baldur-uefi-v4-16gb.img` 与 `boot-repack-kernel.py` 放在同一目录执行（需 Python 3）：
 
 ```bat
-:: 16GB 机型示例（12GB 机型请将文件名替换为 boot-baldur-uefi-v4-12gb.img）
-adb push boot-baldur-uefi-v4-16gb.img /data/local/tmp/boot-baldur-uefi.img
+:: 16GB 机型示例（12GB 机型请将文件名中的 16gb 全部替换为 12gb）
+python -c "import struct; b=open('boot-baldur-uefi-v4-16gb.img','rb').read(); n=struct.unpack_from('<I',b,8)[0]; open('baldur-uefi-kernel.img','wb').write(b[4096:4096+n]); print('OK', n)"
+python boot-repack-kernel.py --self-test boot_a_backup.img
+python boot-repack-kernel.py boot_a_backup.img baldur-uefi-kernel.img boot-baldur-uefi-v4-16gb-custom.img
+adb push boot-baldur-uefi-v4-16gb-custom.img /data/local/tmp/boot-baldur-uefi.img
 adb shell "su -c 'dd if=/data/local/tmp/boot-baldur-uefi.img of=/dev/block/by-name/boot_b bs=4M && sync && rm -f /data/local/tmp/boot-baldur-uefi.img'"
 ```
 
@@ -142,7 +138,7 @@ adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1'"
 
 ## 二、日常更新 `macos_esp` 与一键切入 macOS
 
-前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），先校验 SHA-256，确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），然后在 Windows CMD 中执行：
+前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），然后在 Windows CMD 中执行：
 
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
