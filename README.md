@@ -52,18 +52,18 @@
 
 > **下载刷机包（必看）**：本仓库不包含任何苹果 macOS 系统镜像或闭源固件。请前往 **[QQ 交流群【Y700 5代 MacOS】](#交流群)** 群文件下载完整刷机包，下载后**务必按本机内存版本严格对应刷入，严禁 12GB / 16GB 混刷**：
 >
-> | 机型内存版本 | `boot_b`（SM8850 UEFI，解压后刷入） | `macos_esp`（1 GiB 启动引导盘） | `macos`（系统主盘，通用） |
+> | 机型内存版本 | `boot_b`（SM8850 UEFI，**须用本机 `boot_a_backup.img` 重打包后刷入**） | `macos_esp`（1 GiB 启动引导盘） | `macos`（系统主盘，通用） |
 > | --- | --- | --- | --- |
 > | **12GB RAM（12+256）** | `boot-baldur-uefi-v4-12gb.zip`（内含 `boot-baldur-uefi-v4-12gb.img`） | `baldur-macos-esp-12gb.img.gz` | `baldur-macos-disk.img.gz` |
 > | **16GB RAM（16+512）** | `boot-baldur-uefi-v4-16gb.zip`（内含 `boot-baldur-uefi-v4-16gb.img`） | `baldur-macos-esp-16gb.img.gz` | `baldur-macos-disk.img.gz` |
 >
 > **注意**：12GB 机型切勿刷入 16GB 版 `boot_b` 或 ESP（16GB UEFI 会访问超出 12GB 物理内存的地址导致无法开机）；16GB 机型请同步刷入最新 16GB 版 `boot_b` 与 16GB 版 ESP，刷前核对 `SHA256SUMS.txt`。
 
-> **重要：刷入预编译 `boot_b` 后黑屏 / `macos_nvram` 无日志（防回滚值 `rollback_index` 不匹配）**
+> **必做：所有用户请务必使用本机原厂 `boot_a_backup.img` 重打包 `boot_b`（避免防回滚值 `rollback_index` 不匹配导致黑屏）**
 >
-> 在锁 BL + `efisp` 状态下，高通 ABL 虽然放行 `boot_b` 内核哈希校验，但仍严格校验尾部的原厂签名 `vbmeta` 块与**防回滚索引（`rollback_index`）**。若本机系统版本较新（例如 Android 17 / ZUXOS `2.5.10.055`，`rollback_index=1772668800`），高于预编译 `boot-baldur-uefi-v4-*.img`（`1749081600`），ABL 会直接拒载 `boot_b` 导致黑屏并自动回退 Android。
+> 在锁 BL + `efisp` 状态下，高通 ABL 虽然放行 `boot_b` 内核哈希校验，但仍严格校验尾部的原厂签名 `vbmeta` 块与**防回滚索引（`rollback_index`）**。若直接刷入预编译 `boot-baldur-uefi-v4-*.img`，系统版本较新（例如 Android 17 / ZUXOS `2.5.10.055`，`rollback_index=1772668800` > 预编译 `1749081600`）或区版不同会直接黑屏拒载。
 >
-> **解决办法（Windows CMD / PowerShell，仅需 Python 3，无需 WSL/Docker）**：将本机备份的未修补原厂 `boot_a_backup.img`（96 MiB，未打过 Magisk/KSU 补丁）、解压后的 `boot-baldur-uefi-v4-{12gb|16gb}.img` 以及 [`boot-repack-kernel.py`](https://github.com/joonhoekim/tb323fu-linux/blob/main/tools/boot-repack-kernel.py) 放在同一目录执行：
+> **操作步骤（Windows CMD / PowerShell，仅需 Python 3，无需 WSL/Docker）**：将本机备份的未修补原厂 `boot_a_backup.img`（96 MiB，未打过 Magisk/KSU 补丁）、解压后的 `boot-baldur-uefi-v4-{12gb|16gb}.img` 以及 [`boot-repack-kernel.py`](https://github.com/joonhoekim/tb323fu-linux/blob/main/tools/boot-repack-kernel.py)（群文件内亦已附带）放在同一目录执行：
 >
 > ```bat
 > :: 16GB 机型（12GB 机型请将文件名中的 16gb 全部替换为 12gb）
@@ -72,7 +72,7 @@
 > python boot-repack-kernel.py boot_a_backup.img baldur-uefi-kernel.img boot-baldur-uefi-v4-16gb-custom.img
 > ```
 >
-> 校验输出 `self-test: repacked image is byte-for-byte the stock image` 后，将生成的 `boot-baldur-uefi-v4-{12gb|16gb}-custom.img` 刷入 **`boot_b`**（保留 `boot_a` 不动）。
+> 校验输出 `self-test: repacked image is byte-for-byte the stock image` 后，将生成的 **`boot-baldur-uefi-v4-{12gb|16gb}-custom.img`** 刷入 **`boot_b`**（保留 `boot_a` 不动）。
 
 > **安全红线**：本机型在锁 BL 状态下使用 [LTBox](https://github.com/miner7222/LTBox) 管理的 `efisp` 引导。**严禁修改 `recovery`、`dtbo`、`vbmeta`、`vendor_boot`、`super`**，也不要手动刷写非本机型的 `efisp`。详见 [docs/EFISP-LOCKED-BL.md](docs/EFISP-LOCKED-BL.md) 与 [docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)。
 
@@ -80,11 +80,11 @@
 
 详见完整步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)；仅使用 Windows 电脑的用户可直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](docs/AI_WINDOWS_INSTALL_PROMPT.md) 中的提示词交给 AI 助手按安全门控分步执行。核心步骤：
 
-1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz`、`baldur-set-tries1` 与 `baldur-partition.sh`。
+1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz`、`baldur-set-tries1`、`baldur-partition.sh` 与 `boot-repack-kernel.py`。
 2. **9008 全量备份**：使用 **紫罗兰工具箱（Violet Toolbox）** 或 **LTBox** 备份除 `userdata` 外的全部原厂分区（重点保存 `persist`、`devinfo`、`oemowninfo`、`modemst1/2`、`uefivarstore`、`fsg`、`boot_a`）。
 3. **获取锁 BL Root**：通过 LTBox 写入区域匹配的 `gbl_root_baldur` 到 `efisp` 并安装 KernelSU，立即禁用系统 OTA，并备份个人 Android 数据。
 4. **在已 Root 的 Android 下自动划分 UFS LUN0 分区**：推送并运行本仓库 [tools/baldur-partition.sh](tools/baldur-partition.sh)（自动调用 Android 系统自带 `sgdisk`，**无需进 9008、无需手算 LBA**，自动兼容原厂 ZUI 15 保护分区与 ColorOS 17 13 保护分区及 256G/512G 机型），不动 `userdata` 之前的任何原厂分区，从 `userdata` 尾部切出 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）、`macos`（默认 **129 GiB**，容纳 128 GiB APFS 系统盘与 4 MiB `SHNGDATA` 头），随后进 Recovery 格式化一次 `userdata`。
-5. **按本机内存版本写入镜像**：将对应版本的 UEFI（12GB 用 `boot-baldur-uefi-v4-12gb.img`，16GB 用 `boot-baldur-uefi-v4-16gb.img`）写入 `boot_b`，将 `baldur-macos-disk.img.gz` 写入 `macos`，再刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
+5. **按本机内存版本修补并写入镜像**：**先按上方「必做」步骤用本机原厂 `boot_a_backup.img` + `boot-repack-kernel.py` 生成 `boot-baldur-uefi-v4-{12gb|16gb}-custom.img`** 并写入 `boot_b`，再将 `baldur-macos-disk.img.gz` 写入 `macos`（请确认已使用含 `SHNGDATA` 头的最新系统盘镜像），最后刷入对应版本的 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-16gb.img.gz`。
 
 ### 2. 日常无损更新 `macos_esp` 并单次启动 macOS（Windows CMD）
 
