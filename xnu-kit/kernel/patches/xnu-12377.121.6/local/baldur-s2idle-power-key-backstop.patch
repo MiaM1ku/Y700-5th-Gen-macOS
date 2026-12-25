@@ -1,0 +1,60 @@
+From fdd71aafaf74019008d26afa0029bd03313f3aaa Mon Sep 17 00:00:00 2001
+From: baldur-port <baldur@y700-5th-macos>
+Date: Fri, 25 Dec 2026 15:27:13 +0800
+Subject: [PATCH] baldur: poll the power key as the backstop of its wake
+ interrupt
+
+The installed system no longer passes sm8750-sleep-max, so nothing but the power key ends a suspend. Its PDC interrupt stays the
+wake; the loop also reads the key every 500 ms while the CPUs are in retention, so holding it wakes a tablet whose interrupt was
+lost.
+---
+ osfmk/arm64/sm8750_pm.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 903a996..4b6c85f 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -2168,13 +2168,13 @@ sm8750_wake_baseline(struct sm8750_pm_wake *b)
+ 	}
+ }
+ 
+-/* One look at the armed sources, interrupts masked (only those not armed in PDC are polled): a SM8750_WAKE_* reason, or 0. */
++/* One look at the armed sources, interrupts masked (only those not armed in PDC are polled, and the power key always, as the
++ * backstop of its interrupt): a SM8750_WAKE_* reason, or 0. */
+ static int
+ sm8750_wake_poll(struct sm8750_pm_wake *b)
+ {
+ 	uint8_t pon = 0, misc = 0;
+-	bool poll_pon = ((b->src & SM8750_SRC_POWER) != 0u && !sm8750_pdc_pon_armed) ||
+-	    (b->src & SM8750_SRC_VOLUME_DOWN) != 0u;
++	bool poll_pon = (b->src & (SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN)) != 0u;
+ 	bool pon_ok = poll_pon && sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) == 0;
+ 	bool usb_ok = (b->src & SM8750_SRC_USB) && sm8750_spmi_read(sm8750_typec_apid, 0x0b, &misc, 1) == 0;
+ 	return sm8750_pm_wake_check(b, pon_ok, pon,
+@@ -2615,6 +2615,9 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 	/* machine_routines.c: Gunyah WDT bark 30 s / bite 32 s -> 10 s idle feed cadence. */
+ 	uint64_t wdt_abs = 0;
+ 	nanoseconds_to_absolutetime(10u * NSEC_PER_SEC, &wdt_abs);
++	const uint64_t key_ticks = frq / 2;     /* the power key's backstop: every 500 ms */
++	uint64_t key_abs = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / 2, &key_abs);
+ 	const bool need_fast_poll = (b->src & (SM8750_SRC_KEYBOARD | SM8750_SRC_USB | SM8750_SRC_VOLUME_DOWN)) != 0u ||
+ 	    ((b->src & SM8750_SRC_POWER) != 0u && !sm8750_pdc_pon_armed) ||
+ 	    ((b->src & SM8750_SRC_LID) != 0u && !sm8750_pdc_hall_armed);
+@@ -2645,6 +2648,12 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+ 		uint64_t step_abs = need_fast_poll ? poll_abs : wdt_abs;
++		if (!need_fast_poll && level <= 1 && (b->src & SM8750_SRC_POWER) != 0u && step_ticks > key_ticks) {
++			/* Nothing else ends an unlimited suspend (no sm8750-sleep-max), so a held power key does even when its PDC
++			 * interrupt does not arrive. Only while the timer reaches the suspended CPUs (retention). */
++			step_ticks = key_ticks;
++			step_abs = key_abs;
++		}
+ 		if (limit != 0 && now - start + step_ticks > limit) {
+ 			step_ticks = limit - (now - start);
+ 			uint64_t rem_ns = (step_ticks * NSEC_PER_SEC) / frq;
+-- 
+2.39.5
+

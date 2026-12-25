@@ -21,6 +21,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hidsystem/ev_keymap.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <notify.h>
@@ -1297,49 +1298,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 }
 
 // -----------------------------------------------------------------------------
-// Liquid Glass Volume OSD & OPPO-Style Capsule Rotation HUD
+// OPPO-Style Capsule Rotation HUD
 // -----------------------------------------------------------------------------
-@interface BaldurVolOsdView : NSView
-@property (nonatomic, assign) int levelPct;
-@property (nonatomic, copy) NSString *subtitle;
-@end
-
-@implementation BaldurVolOsdView
-- (BOOL)isFlipped { return YES; }
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    NSRect b = self.bounds;
-    baldurDrawGlassCard(b, 22.0, 0.72, 0.24);
-
-    NSString *sym = (_levelPct <= 0) ? @"speaker.slash.fill" : (_levelPct < 40 ? @"speaker.wave.1.fill" : @"speaker.wave.3.fill");
-    NSImage *icon = baldurSymbolImage(sym, 19.0, NSFontWeightMedium, [NSColor whiteColor]);
-    if (icon) {
-        NSSize isz = icon.size;
-        [icon drawInRect:NSMakeRect(16.0, round((b.size.height - isz.height) * 0.5), isz.width, isz.height)
-                fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
-    }
-
-    CGFloat barX = 48.0, barW = b.size.width - 64.0, barY = 18.0, barH = 8.0;
-    NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(barX, barY, barW, barH) xRadius:4.0 yRadius:4.0];
-    [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
-    [track fill];
-
-    CGFloat fillW = barW * MAX(0.0, MIN(1.0, (CGFloat)_levelPct / 100.0));
-    if (fillW > 1.0) {
-        NSBezierPath *fill = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(barX, barY, fillW, barH) xRadius:4.0 yRadius:4.0];
-        [baldurAccentBlue() setFill];
-        [fill fill];
-    }
-
-    NSString *sub = _subtitle ?: [NSString stringWithFormat:@"音量 %d%%", _levelPct];
-    NSDictionary *sa = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.84],
-    };
-    [sub drawAtPoint:NSMakePoint(barX, barY + barH + 6.0) withAttributes:sa];
-}
-@end
-
 // OPPO Pad Mini Liquid Glass Rotation HUD Capsule (330x62, 40x40 white circle + blue symbol)
 @interface BaldurRotHudView : NSView
 @property (nonatomic, copy) NSString *symbolName;
@@ -1386,10 +1346,13 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 @end
 
 // -----------------------------------------------------------------------------
-// App Controller (Liquid Glass Control Center + OSK + Lock Screen + HUD + Vol)
+// App Controller (Liquid Glass Control Center + OSK + Lock Screen + HUD)
 // -----------------------------------------------------------------------------
 @interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
 @end
+
+// With the screen off by the power key, the tablet sleeps after this long.
+static const NSTimeInterval kScreenOffSleepSec = 300.0;
 
 @implementation BaldurOskApp {
     BaldurHidKbd *_hid;
@@ -1408,11 +1371,6 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 
     dispatch_queue_t _axQueue;
     volatile int32_t _axBusy;
-
-    NSPanel *_volPanel;
-    NSVisualEffectView *_volGlass;
-    BaldurVolOsdView *_volView;
-    NSTimer *_volHideTimer;
 
     NSPanel *_rotHudPanel;
     NSVisualEffectView *_rotHudGlass;
@@ -1454,10 +1412,10 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 
     uint32_t _lastPowerShort;
     BOOL _pwrInitDone;
-    uint32_t _lastVolUp;
-    uint32_t _lastVolDn;
-    BOOL _volInitDone;
-    int _volPct;
+    BOOL _screenOff;                    // baldur-screen-off as last followed
+    NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
+    NSString *_lastSleepBlocker;
+    id<NSObject> _screenOffActivity;
     io_service_t _buttonsSvc;
     BOOL _kernelVolSwapActive;
     CFMachPortRef _volSwapTap;
@@ -1728,12 +1686,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 - (void)wakeDisplayIfAsleep {
     if (_displayAsleep || CGDisplayIsAsleep(baldurBuiltinDisplay())) {
         oskLog("baldur-osk: short power press while display asleep -> caffeinate -u -t 1");
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSTask *t = [[NSTask alloc] init];
-            t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/caffeinate"];
-            t.arguments = @[ @"-u", @"-t", @"1" ];
-            [t launchAndReturnError:nil];
-        });
+        [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ]];
     }
 }
 
@@ -2027,16 +1980,19 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     if (locked) {
         [_controlCenter hide];
         [_unlockSetup close];
-        // Elevate OSK above native ScreenLock shield & force visible even if an external USB
+        // Fresh panels above the native lock screen, and force visible even if an external USB
         // keyboard was attached before sleep (never strand user at an un-typeable password screen!)
+        [self buildPanels];
         _kbdPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
         _pillPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
         _autoShown = NO;
+        _visible = YES;
+        [self positionPanels];
         [self showKeyboard];
     } else {
-        NSWindowLevel base = baldurOskBaseWindowLevel();
-        _kbdPanel.level = base;
-        _pillPanel.level = base;
+        [self buildPanels];
+        _visible = NO;
+        [self positionPanels];
         [_extKbdMonitor scheduleRescan];
         [self applyExternalKeyboardPolicy:NO];
     }
@@ -2072,7 +2028,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
                            symbol:@"keyboard"];
         }
     } else {
-        if (!_visible && !_lockScreen.locked) {
+        if (!_visible && ![self touchLockOwnsScreen]) {
             _pillGlass.state = NSVisualEffectStateActive;
             [_pillPanel orderFrontRegardless];
         }
@@ -2172,9 +2128,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 }
 
 - (void)pollTextFocus {
-    if (getuid() == 0 || _displayAsleep || _lockScreen.locked) {
-        return;
-    }
+    if (getuid() == 0 || _displayAsleep) return;
 
     // Fallback detection in case distnoted delayed com.apple.screenIsLocked / unlocked
     BOOL sysLocked = baldurIsSystemScreenLocked();
@@ -2185,6 +2139,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         if (!_visible) [self showKeyboard];
         return;
     }
+    if (_lockScreen.locked) return;
 
     if (!_autoPopupEnabled || [self shouldSuppressAutoOskForExternalKeyboard]) {
         return;
@@ -2255,51 +2210,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 }
 
 // -----------------------------------------------------------------------------
-// Hardware Volume OSD & Power Button Polling
+// Power Button (volume keys and their indicator are left to macOS)
 // -----------------------------------------------------------------------------
-- (void)showVolumeOsd:(int)delta {
-    _volPct = MAX(0, MIN(100, _volPct + delta * 6));
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-        t.arguments = @[ @"-e", [NSString stringWithFormat:@"set volume output volume %d", self->_volPct] ];
-        [t launchAndReturnError:nil];
-    });
-    if (!_volPanel) {
-        NSVisualEffectView *vg = nil;
-        _volPanel = baldurMakeGlassPanel(NSMakeRect(0, 0, 248, 56), 22.0, NO, &vg);
-        _volGlass = vg;
-        _volPanel.level = NSPopUpMenuWindowLevel + 2;
-        _volView = [[BaldurVolOsdView alloc] initWithFrame:vg.bounds];
-        _volView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [vg addSubview:_volView];
-    }
-    _volView.levelPct = _volPct;
-    BOOL swapped = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
-    _volView.subtitle = [NSString stringWithFormat:@"音量 %d%%  (%s%s)",
-                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · 动态对齐" : ""];
-    [_volView setNeedsDisplay:YES];
-
-    NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
-    NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = 248.0, h = 56.0;
-    [_volPanel setFrame:NSMakeRect(round(vf.origin.x + (vf.size.width - w) * 0.5),
-                                   round(NSMaxY(vf) - h - 42.0), w, h)
-                display:YES];
-    _volGlass.state = NSVisualEffectStateActive;
-    [_volPanel orderFrontRegardless];
-
-    [_volHideTimer invalidate];
-    __weak typeof(self) weakSelf = self;
-    _volHideTimer = [NSTimer scheduledTimerWithTimeInterval:1.6 repeats:NO block:^(NSTimer *t) {
-        (void)t;
-        BaldurOskApp *s = weakSelf;
-        if (!s || !s->_volPanel) return;
-        s->_volGlass.state = NSVisualEffectStateInactive;
-        [s->_volPanel orderOut:nil];
-    }];
-}
-
+// BaldurButtons turns the panel and the touch off and on at the press itself (baldur-screen-off). macOS follows here: WindowServer's
+// display sleeps with the panel, so nothing is drawn and the touch lock screen is up before the next press, and after
+// kScreenOffSleepSec the whole tablet sleeps unless something asked it to stay awake (music, a download, a share).
 - (void)pollHardwareButtons {
     if (!_buttonsSvc) {
         _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
@@ -2307,58 +2222,110 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [self syncDynamicVolumeKeys];
     }
     CFTypeRef prop = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-power-short"), kCFAllocatorDefault, 0);
+    uint32_t presses = _lastPowerShort;
     if (prop) {
-        uint32_t val = 0;
         if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
-            CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &val);
+            CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &presses);
         }
         CFRelease(prop);
-        if (!_pwrInitDone) {
-            _lastPowerShort = val;
-            _pwrInitDone = YES;
-        } else if (val > _lastPowerShort) {
-            _lastPowerShort = val;
-            [self wakeDisplayIfAsleep];
+    }
+    CFTypeRef offRef = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-screen-off"), kCFAllocatorDefault, 0);
+    BOOL off = NO;
+    if (offRef) {
+        off = CFGetTypeID(offRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)offRef);
+        CFRelease(offRef);
+    }
+    // Quick presses between two polls leave the state as it was: the count still says that WindowServer may have to follow again.
+    BOOL pressed = _pwrInitDone && presses != _lastPowerShort;
+    _lastPowerShort = presses;
+    _pwrInitDone = YES;
+    if (off && (!_screenOff || pressed)) {
+        _screenOff = YES;
+        [self screenTurnedOff];
+    } else if (!off && _screenOff) {
+        _screenOff = NO;
+        [self screenTurnedOn];
+    } else if (!off && pressed) {
+        [self wakeDisplayIfAsleep];
+    }
+    if (_screenOff && _sleepCheckAt && [NSDate timeIntervalSinceReferenceDate] >= _sleepCheckAt) [self sleepIfIdle];
+}
+
+- (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+    // One queue, in order: the last press wins.
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ queue = dispatch_queue_create("org.baldur.osk.display", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:path];
+        t.arguments = arguments;
+        if ([t launchAndReturnError:nil]) [t waitUntilExit];
+    });
+}
+
+- (void)screenTurnedOff {
+    oskLog("baldur-osk: screen off by the power key");
+    if (!_screenOffActivity) {   // the timers of this background process must not be throttled while nothing is on screen
+        _screenOffActivity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                                            reason:@"follow the power key"];
+    }
+    if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
+    BOOL lock = _unlockStore.enabled && _unlockStore.lockOnWake && _unlockStore.hasConfiguredUnlock && !_lockScreen.locked;
+    if (lock) [self ccTriggerLockNow];
+    // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (s && s->_screenOff) [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
+    });
+}
+
+- (void)screenTurnedOn {
+    oskLog("baldur-osk: screen on");
+    _sleepCheckAt = 0;
+    if (_screenOffActivity) {
+        [[NSProcessInfo processInfo] endActivity:_screenOffActivity];
+        _screenOffActivity = nil;
+    }
+    // Always, not only when the display reads asleep: it may still be on its way there.
+    [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ]];
+}
+
+// The name of a process that asked the system to stay awake, nil when there is none. powerd's own assertion for a lit display does
+// not count: the screen is off.
+- (NSString *)systemSleepBlocker {
+    CFDictionaryRef byProcess = NULL;
+    if (IOPMCopyAssertionsByProcess(&byProcess) != kIOReturnSuccess || !byProcess) return nil;
+    NSDictionary<NSNumber *, NSArray<NSDictionary *> *> *all = CFBridgingRelease(byProcess);
+    NSSet *types = [NSSet setWithObjects:@"PreventUserIdleSystemSleep", @"PreventSystemSleep", @"NoIdleSleepAssertion", nil];
+    for (NSNumber *pid in all) {
+        for (NSDictionary *a in all[pid]) {
+            NSString *type = a[@"AssertType"];
+            NSString *name = a[@"Process Name"] ?: @"?";
+            if (!type || ![types containsObject:type] || [name isEqualToString:@"powerd"]) continue;
+            NSNumber *level = a[@"AssertLevel"];
+            if (level && level.intValue == 0) continue;
+            return [NSString stringWithFormat:@"%@(%@) %@", name, pid, a[@"AssertName"] ?: type];
         }
     }
-    CFTypeRef liveProp = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-buttons-live"), kCFAllocatorDefault, 0);
-    if (liveProp) {
-        if (CFGetTypeID(liveProp) == CFStringGetTypeID()) {
-            char buf[256];
-            if (CFStringGetCString((CFStringRef)liveProp, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                unsigned vu = 0, vd = 0;
-                const char *pu = strstr(buf, "vol+=");
-                const char *pd = strstr(buf, "vol-=");
-                if (pu && pd && sscanf(pu, "vol+=%u", &vu) == 1 && sscanf(pd, "vol-=%u", &vd) == 1) {
-                    if (!_volInitDone) {
-                        _lastVolUp = vu;
-                        _lastVolDn = vd;
-                        _volInitDone = YES;
-                    } else {
-                        if (vu > _lastVolUp) {
-                            int raw = (int)(vu - _lastVolUp);
-                            _lastVolUp = vu;
-                            int eff = _kernelVolSwapActive
-                                ? raw
-                                : baldur_apply_volume_delta(raw, _lastRotDeg, _dynamicVolumeKeys ? true : false);
-                            oskLog("baldur-osk: hardware vol+ raw=+%d eff=%+d", raw, eff);
-                            [self showVolumeOsd:eff];
-                        }
-                        if (vd > _lastVolDn) {
-                            int raw = -(int)(vd - _lastVolDn);
-                            _lastVolDn = vd;
-                            int eff = _kernelVolSwapActive
-                                ? raw
-                                : baldur_apply_volume_delta(raw, _lastRotDeg, _dynamicVolumeKeys ? true : false);
-                            oskLog("baldur-osk: hardware vol- raw=%d eff=%+d", raw, eff);
-                            [self showVolumeOsd:eff];
-                        }
-                    }
-                }
-            }
-        }
-        CFRelease(liveProp);
+    return nil;
+}
+
+- (void)sleepIfIdle {
+    NSString *blocker = [self systemSleepBlocker];
+    if (blocker) {
+        if (![blocker isEqualToString:_lastSleepBlocker]) oskLog("baldur-osk: staying awake with the screen off: %s", blocker.UTF8String);
+        _lastSleepBlocker = blocker;
+        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+        return;
     }
+    _lastSleepBlocker = nil;
+    _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;   // again if this one is refused
+    io_connect_t pm = IOPMFindPowerManagement(MACH_PORT_NULL);
+    IOReturn rc = pm ? IOPMSleepSystem(pm) : kIOReturnNotFound;
+    if (pm) IOServiceClose(pm);
+    oskLog("baldur-osk: screen off for a while -> system sleep (%#x)", rc);
 }
 
 - (void)savePrefs {
@@ -2390,7 +2357,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     CGFloat pw = 46.0, ph = 46.0;
     [_pillPanel setFrame:NSMakeRect(NSMaxX(vf) - pw - 16.0, vf.origin.y + 22.0, pw, ph) display:YES];
 
-    if (_lockScreen.locked) {
+    if ([self touchLockOwnsScreen]) {
         _kbdGlass.state = NSVisualEffectStateInactive;
         [_kbdPanel orderOut:nil];
         _pillGlass.state = NSVisualEffectStateInactive;
@@ -2413,6 +2380,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [_pillPanel orderFrontRegardless];
     }
 
+    [self raisePanelsAboveLockScreen];
     if (_trackpadOverlay.visible) [_trackpadOverlay reposition];
 }
 
@@ -2424,11 +2392,19 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 }
 
 - (void)showKeyboard {
-    if (_lockScreen.locked) return;
+    if ([self touchLockOwnsScreen]) return;
     _visible = YES;
     _pillGlass.state = NSVisualEffectStateInactive;
     [_pillPanel orderOut:nil];
     _kbdGlass.state = NSVisualEffectStateActive;
+    if (_systemScreenLocked || getuid() == 0) {
+        // No fade here: an animation started while the display is off may never finish and leave the keyboard transparent.
+        _kbdPanel.alphaValue = 1.0;
+        [_kbdPanel orderFrontRegardless];
+        [self raisePanelsAboveLockScreen];
+        [self refreshControlCenter];
+        return;
+    }
     _kbdPanel.alphaValue = 0.0;
     [_kbdPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -2442,13 +2418,14 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     _visible = NO;
     _kbdGlass.state = NSVisualEffectStateInactive;
     [_kbdPanel orderOut:nil];
-    if (!_lockScreen.locked && ![self shouldSuppressAutoOskForExternalKeyboard]) {
+    if (![self touchLockOwnsScreen] && ![self shouldSuppressAutoOskForExternalKeyboard]) {
         _pillGlass.state = NSVisualEffectStateActive;
         [_pillPanel orderFrontRegardless];
     } else {
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
     }
+    [self raisePanelsAboveLockScreen];
     [self refreshControlCenter];
 }
 
@@ -2456,6 +2433,56 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     _autoShown = NO;
     if (_lastTextFocusSig) _userDismissedThisFocus = YES;
     [self hideKeyboard];
+}
+
+// The keyboard and its pill. The native lock screen gets a pair of its own (handleSystemScreenLockChanged): a window moved into the
+// space above the lock screen has no documented way back into the desktop's.
+- (void)buildPanels {
+    [_kbdPanel orderOut:nil];
+    [_pillPanel orderOut:nil];
+    __weak typeof(self) weakSelf = self;
+    NSVisualEffectView *glass = nil;
+    _kbdPanel = baldurMakeGlassPanel(NSMakeRect(40, 80, _floatW, _floatH), 18.0, NO, &glass);
+    _kbdGlass = glass;
+    _kbdView = [[BaldurGlassKeyView alloc] initWithFrame:glass.bounds];
+    _kbdView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _kbdView.hid = _hid;
+    _kbdView.onHideRequested = ^{ [weakSelf userDismissKeyboard]; };
+    _kbdView.onToggleDockMode = ^{ [weakSelf toggleDockMode:nil]; };
+    _kbdView.onUserResized = ^(NSSize sz) {
+        BaldurOskApp *s = weakSelf;
+        if (!s || s->_docked) return;
+        s->_floatW = sz.width;
+        s->_floatH = sz.height;
+        [s savePrefs];
+    };
+    [glass addSubview:_kbdView];
+
+    NSVisualEffectView *pillGlass = nil;
+    _pillPanel = baldurMakeGlassPanel(NSMakeRect(560, 22, 46, 46), 23.0, NO, &pillGlass);
+    _pillGlass = pillGlass;
+    BaldurGlassPillView *pill = [[BaldurGlassPillView alloc] initWithFrame:pillGlass.bounds];
+    pill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    pill.onTap = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_autoShown = NO;
+        [s showKeyboard];
+    };
+    [pillGlass addSubview:pill];
+}
+
+// Lock screen: into the space above it once the windows exist in the window server. Without SkyLight's space the raised level is all
+// there is (enough on the login window, not on the lock screen).
+- (void)raisePanelsAboveLockScreen {
+    if (getuid() == 0 || !_systemScreenLocked) return;
+    BOOL ok = baldurShowAboveLockScreen(@[ _kbdPanel, _pillPanel ]);
+    if (!ok) oskLog("baldur-osk: no space above the lock screen (SkyLight)");
+}
+
+// The touch lock screen covers the desktop and brings its own keys; the native lock screen covers both and needs this keyboard.
+- (BOOL)touchLockOwnsScreen {
+    return _lockScreen.locked && !_systemScreenLocked;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -2515,46 +2542,17 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     _hid = [[BaldurHidKbd alloc] init];
     oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
 
-    NSVisualEffectView *glass = nil;
-    _kbdPanel = baldurMakeGlassPanel(NSMakeRect(40, 80, _floatW, _floatH), 18.0, NO, &glass);
-    _kbdGlass = glass;
-    _kbdView = [[BaldurGlassKeyView alloc] initWithFrame:glass.bounds];
-    _kbdView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _kbdView.hid = _hid;
+    [self buildPanels];
     _hid.onConnectionChanged = ^(BOOL connected) {
         (void)connected;
         BaldurOskApp *s = weakSelf;
         if (s && s->_kbdView) [s->_kbdView setNeedsDisplay:YES];
     };
-    _kbdView.onHideRequested = ^{ [weakSelf userDismissKeyboard]; };
-    _kbdView.onToggleDockMode = ^{ [weakSelf toggleDockMode:nil]; };
-    _kbdView.onUserResized = ^(NSSize sz) {
-        BaldurOskApp *s = weakSelf;
-        if (!s || s->_docked) return;
-        s->_floatW = sz.width;
-        s->_floatH = sz.height;
-        [s savePrefs];
-    };
-    [glass addSubview:_kbdView];
-
-    NSVisualEffectView *pillGlass = nil;
-    _pillPanel = baldurMakeGlassPanel(NSMakeRect(560, 22, 46, 46), 23.0, NO, &pillGlass);
-    _pillGlass = pillGlass;
-    BaldurGlassPillView *pill = [[BaldurGlassPillView alloc] initWithFrame:pillGlass.bounds];
-    pill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    pill.onTap = ^{
-        BaldurOskApp *s = weakSelf;
-        if (!s) return;
-        s->_autoShown = NO;
-        [s showKeyboard];
-    };
-    [pillGlass addSubview:pill];
 
     [_hid start];
 
     // Fast, minimal LoginWindow (uid=0) path: show touch QWERTY OSK above LoginWindow immediately!
     if (getuid() == 0) {
-        _volPct = 50;
         _visible = YES;
         [self positionPanels];
         [self showKeyboard];
@@ -2687,7 +2685,6 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         }
     }];
 
-    _volPct = 50;
     _visible = NO;
     [self positionPanels];
     [self hideKeyboard];
@@ -2723,6 +2720,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
             [s2->_extKbdMonitor scheduleRescan];
             if (baldurIsSystemScreenLocked()) {
                 [s2 handleSystemScreenLockChanged:YES source:"post_wake_locked"];
+                [s2 showKeyboard];
             }
         });
     };

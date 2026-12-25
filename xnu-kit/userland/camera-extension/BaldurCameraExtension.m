@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System-wide CoreMediaIO camera extension for OnePlus Pad 2 Pro (baldur).
+// System-wide CoreMediaIO camera extension for the Lenovo Legion Tab Y700 5th Gen (baldur).
 // Bridges Sm8750CameraUserClient ABI 2 live RAW10 frames directly into
 // IOSurface-backed BT.709 420v / BGRA CMSampleBuffers for macOS apps.
 
@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "BaldurCameraIsp.h"
+#include "CameraOrientation.h"
 #include "Sm8750CameraABI.h"
 
 static os_log_t gLog;
@@ -28,7 +29,7 @@ enum {
   kBaldurFormatCount = 4,
 };
 
-// SC820CS live mode streams at fixed 30 fps (drivers/soc/camera/SmartSens.h, CameraTables.h).
+// Both sensors stream at a fixed 30 fps (drivers/soc/camera/CameraHw.h).
 enum {
   kBaldurFps = 30,
   kBaldurPoolBuffers = 24,
@@ -428,6 +429,7 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
     os_log(gLog, "ABI 2 live stream started sensor=%u ring=%llu bytes", _sensor, (unsigned long long)ringLen);
 
     BaldurIspAwbState awb = {0};
+    int rotate180 = baldurCameraRotate180(0);
     baldurIspDenoiseReset(&denoiseBuf);
     uint64_t sessionSent = 0;
     uint64_t prevSeq = 0;
@@ -465,6 +467,11 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
           if (haveSeq && f.sequence > prevSeq + 1u) hadDrop = YES;
           prevSeq = f.sequence;
           haveSeq = YES;
+          if (f.sequence % kBaldurFps == 0) {
+            const int turned = baldurCameraRotate180(rotate180);
+            if (turned != rotate180) baldurIspDenoiseReset(&denoiseBuf);
+            rotate180 = turned;
+          }
           const size_t need = (size_t)f.width * f.height;
           if (need > linCap) {
             uint16_t *nextBuf = (uint16_t *)realloc(linBuf, need * sizeof(uint16_t));
@@ -505,7 +512,7 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
               const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
               const float sensorGain = (float)f.gain / (float)(f.gainUnit ? f.gainUnit : 1024u);
               int ispRc = baldurIspRenderEx(rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
-                                           1 /* rotate180 */, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
+                                           rotate180, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
                                            spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
               CVPixelBufferUnlockBaseAddress(pb, 0);
 
@@ -688,7 +695,7 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
 {
   (void)outError;
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"OnePlus Pad 2 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Legion Tab Y700 5th Gen";
   if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
     p.transportType = @((uint32_t)kBaldurTransportBuiltIn);
   if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
@@ -709,6 +716,7 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
 @interface BaldurCameraProviderSource : NSObject <CMIOExtensionProviderSource>
 @property(nonatomic, strong) CMIOExtensionProvider *provider;
 @property(nonatomic, strong) BaldurCameraDeviceSource *frontDevice;
+@property(nonatomic, strong) BaldurCameraDeviceSource *rearDevice;
 - (instancetype)initWithClientQueue:(dispatch_queue_t)clientQueue;
 @end
 
@@ -726,11 +734,21 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
                                                                deviceID:frontDevId
                                                                streamID:frontStrId
                                                                  sensor:kSm8750CameraFront];
-  if (!_frontDevice) return nil;
+  NSUUID *rearDevId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9001-000000000002"];
+  NSUUID *rearStrId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9002-000000000002"];
+  _rearDevice = [[BaldurCameraDeviceSource alloc] initWithLocalizedName:@"Back Camera"
+                                                              deviceID:rearDevId
+                                                              streamID:rearStrId
+                                                                sensor:kSm8750CameraRear];
+  if (!_frontDevice || !_rearDevice) return nil;
 
   NSError *err = nil;
   if (![_provider addDevice:_frontDevice.device error:&err]) {
     os_log_error(gLog, "addDevice(front) failed: %{public}@", err);
+    return nil;
+  }
+  if (![_provider addDevice:_rearDevice.device error:&err]) {
+    os_log_error(gLog, "addDevice(rear) failed: %{public}@", err);
     return nil;
   }
   return self;
@@ -762,7 +780,7 @@ static void baldurAttachColorSpace(CVPixelBufferRef pb, int is420v)
   (void)outError;
   CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
   if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Baldur Camera";
-  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"OnePlus Pad 2 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"Lenovo";
   return p;
 }
 

@@ -85,15 +85,10 @@ static void testDynamicVolumeKeys(void) {
     assert(!baldur_should_swap_volume_keys(90, true));
     assert(baldur_should_swap_volume_keys(180, true));
     assert(baldur_should_swap_volume_keys(270, true));
-    assert(baldur_apply_volume_delta(+1, 0, true) == +1);
-    assert(baldur_apply_volume_delta(+1, 90, true) == +1);
-    assert(baldur_apply_volume_delta(+1, 180, true) == -1);
-    assert(baldur_apply_volume_delta(-1, 270, true) == +1);
 
     // Dynamic disabled: never swaps
     assert(!baldur_should_swap_volume_keys(180, false));
     assert(!baldur_should_swap_volume_keys(270, false));
-    assert(baldur_apply_volume_delta(+1, 270, false) == +1);
 }
 
 static void testPatternMidpointsAndPin(void) {

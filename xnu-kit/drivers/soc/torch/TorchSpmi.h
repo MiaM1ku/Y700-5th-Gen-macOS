@@ -1,28 +1,23 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The flash module's SPMI port: reads over EE 0's observer channel of its APID (package/Sm8750Power/SpmiObserver.h, included, not
-// copied), writes over its owner channel (TorchCore.h spmiWriteByte), as the Bus TorchCore.h's Controller takes. The kext and the
-// host test use this same adapter, so the test exercises the arbiter protocol the kext speaks.
+// The flash module's SPMI port: Sm8850Spmi.h's peripheral as the Bus TorchCore.h's Controller takes. The kext and the host test use
+// this same adapter, so the test exercises the arbiter protocol the kext speaks.
 #ifndef SM8750_TORCH_SPMI_H
 #define SM8750_TORCH_SPMI_H
-#include "SpmiObserver.h"
+#include <Sm8850Spmi.h>
 #include "TorchCore.h"
 
 namespace sm8750torch {
 
 struct SpmiPort {
-  const sm8750power::Io *io = nullptr;   // core, cnfg, observer windows (reads; the observer's command is its only store)
-  int apid = -1;                        // the flash module's APID
-  const ChnlIo *chnl = nullptr;         // its owner channel; null at level 1 (no write path exists then)
+  sm8850spmi::Peripheral pmic;
   unsigned reads = 0, writes = 0, readFailures = 0, writeFailures = 0;
-  uint32_t lastWriteStatus = 0;
 };
 
 inline bool portRead(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes)
 {
   SpmiPort &p = *static_cast<SpmiPort *>(ctx);
   ++p.reads;
-  const bool ok = p.io && sm8750power::spmiRead(*p.io, p.apid, reg, value, bytes) == sm8750power::ReadResult::ok;
+  const bool ok = p.pmic.read(reg, value, bytes);
   if (!ok) ++p.readFailures;
   return ok;
 }
@@ -30,9 +25,8 @@ inline bool portRead(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes)
 inline bool portWrite(void *ctx, uint8_t reg, uint8_t value)
 {
   SpmiPort &p = *static_cast<SpmiPort *>(ctx);
-  if (!p.chnl) return false;
   ++p.writes;
-  const bool ok = spmiWriteByte(*p.chnl, reg, value, &p.lastWriteStatus) == WriteResult::ok;
+  const bool ok = p.pmic.write(reg, value);
   if (!ok) ++p.writeFailures;
   return ok;
 }
@@ -42,7 +36,7 @@ inline Bus portBus(SpmiPort &p)
   Bus b;
   b.ctx = &p;
   b.read = portRead;
-  b.write = p.chnl ? portWrite : nullptr;
+  b.write = p.pmic.writable() ? portWrite : nullptr;
   return b;
 }
 

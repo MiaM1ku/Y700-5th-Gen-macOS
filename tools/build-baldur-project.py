@@ -677,6 +677,20 @@ def main() -> None:
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))
         project_mounts.append("Library/Firmware/BaldurAudio")
 
+    camera = FW / "camera/install"
+    extension = "usr/local/libexec/BaldurCameraExtension.systemextension"
+    if (camera / extension).is_dir():
+        for tool in ("baldur-torch", "baldur-camera"):
+            base_files.append((camera / "usr/local/bin" / tool, f"opt/baldur/bin/{tool}", 0o755))
+        for src in sorted(p for p in (camera / extension).rglob("*") if p.is_file()):
+            rel = src.relative_to(camera / "usr/local/libexec")
+            base_files.append((src, f"opt/baldur/libexec/{rel}", 0o755 if rel.parent.name == "MacOS" else 0o644))
+        plist = SEED_DIR / "org.baldur.camera.extension.plist"
+        plist.write_text((camera / "Library/LaunchDaemons" / plist.name).read_text(encoding="utf-8")
+                         .replace("/usr/local/libexec/", "/opt/baldur/libexec/"), encoding="utf-8")
+        os.chmod(plist, 0o644)
+        base_files.append((plist, f"System/Library/LaunchDaemons/{plist.name}", 0o644))
+
     all_files = base_files + seed_files
     mounts_toml = ", ".join(f'"{m}"' for m in project_mounts)
     lines = [

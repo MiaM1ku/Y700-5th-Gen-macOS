@@ -1,20 +1,29 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 [中文](README.md)
 
-# SmartSens camera components
+# TB-323FU (SM8850) cameras
 
-`SmartSens.h` provides power sequencing, chip identification, full-size and binned register sequences, exposure/gain and shutdown for SC1300CS and SC820CS. The hardware adapter supplies device-tree parameters through `BoardSensor` and implements bus, reset, MCLK and rail votes through `Ops`. The caller must serialize the entire session across both sensors, not just individual register accesses.
+`Sm8750Camera` offers the rear S5KJNS and the front GC08A8 as a live RAW10 stream behind a UserClient (ABI 2). `baldur-camera=1` enables it; without it the driver declines in `probe()` and maps no register.
 
-`phyRear`, `phyFront` and `phyPll` are shared PHY supplies; the module never forwards their disable votes to hardware. Sensor supplies are enabled DOVDD → DVDD → AVDD and withdrawn in reverse. `Ops::vote` must withdraw only this driver's vote.
+| File | Contents |
+| --- | --- |
+| `CameraHw.h` | SM8850 registers, clocks and sensor constants, each section with its Linux source |
+| `CameraPower.h` | One session: votes, clocks, TITAN_TOP, CCI, rails, reset, MCLK, chip ID, and power-down in reverse |
+| `CameraStream.h` | CSIPHY → CSID-lite 0 → TFE-lite 0 → two frame buffers, auto exposure, stop and quarantine |
+| `CameraBin.h` | 2×2 same-colour binning before a frame reaches the client |
+| `SensorTables.h`, `CameraTables.h` | Register sequences generated from the Linux drivers (GPL-2.0-only) |
+| `CameraSmmu*.h` | An SMMU window over the frame buffers alone |
 
-`CameraPreview.h` reuses the software ISP to demosaic RAW10 according to its Bayer phase, subtract the caller's black level, then rotate the image 180 degrees and emit BGRA. Sensor configuration retains the native readout (BGGR, no mirror or flip). The output ABI must report BGGR and black level 64, avoiding a second rotation.
+Board values come from `[camera]` in `boards/baldur/board.toml`; `board-header.py` generates the header.
 
-`Sm8750Camera.cpp` integrates these components with CAMSS, CCI/software I²C, SPMI, SMMU and the UserClient. `board-header.py` generates board parameters from the supplied TOML. See [integration instructions](INTEGRATION.en.md) for the complete build and system-volume wiring.
+- The multimedia NoC's vote (MM1) comes before TITAN_TOP powers up and goes after it is off; otherwise the next vote does not complete until TITAN_TOP collapses.
+- Rails marked `shared`, and the PHY rails, also feed the panel, UFS and USB: the driver never votes them off, and never gives a PHY rail a voltage.
+- PMIC pads are written through `Sm8850Spmi.h`'s gate: the APID belongs to EE 0, and the write channel answers a read of `TYPE/SUBTYPE` as the observer channel does.
+- When the write master leaves its window or a frame's guard, the stream is blocked at the SMMU; buffers, clocks and rails stay until a reboot and further starts are refused.
+- Both cameras share one receive path, so only one runs at a time. The rear lens motor is not driven.
 
-`camera_host.cpp` covers L1–L4, full readout, failure shutdown, shared-rail retention, SMMU write locking and UserClient frame leases. `camera_sensor_host.cpp` separately validates sensor tables, gain encoding, Bayer phase and rotation.
+The host test runs whole sessions against a hardware model with its dependencies:
 
 ```sh
-make -j4 test OUT=/path/to/output PACKAGE=/path/to/pinned/package BOARD=/path/to/board.toml
+make test OUT=/path/to/output
 ```
-
-`CameraIsp.h` and `Sm8750CameraABI.h` originate from UniXNU under BSD-2-Clause-Patent; see `LICENSE` for the copyright notice. SmartSens register data and control encoding retain GPL-2.0-only and the Linux sources' original attribution; these files must not be relabeled BSD.

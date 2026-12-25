@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "TorchCore.h"
+#include "TorchSpmi.h"
 #include <assert.h>
 #include <stdio.h>
 using namespace sm8750torch;
@@ -17,14 +17,61 @@ struct Fake {
     }
     Bus bus() { return {this,read,write}; }
 };
+// The arbiter: bus 0 holds the flash module twice (APID 7 another EE's, APID 1500 ours); every channel runs the real command words.
+struct Arbiter {
+    Fake module; uint32_t ver=0x80000000; uint32_t owner=0; int channelApid=1500; unsigned chnlWrites=0, stray=0;
+    uint32_t data[2]={}, wdata=0;
+    static uint32_t rd(void *p, uint64_t pa) {
+        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi;
+        if (pa==kCore) return a.ver;
+        if (pa==kCore+4 || pa==kCore+8) return 2048;
+        if (pa>=kMap && pa<kMap+0x8000) { const unsigned i=unsigned(pa-kMap)/4; return i==7 || i==1500 ? kPpid : i<1600 ? 0x100u+(i&0x7f) : 0; }
+        if (pa>=kBus0Owner && pa<kBus0Owner+0x8000) return (pa-kBus0Owner)/4==1500 ? a.owner : 3;
+        const uint32_t off=uint32_t(pa&0x1f);
+        return off==0x08 ? 1u : off==0x18 ? a.data[0] : off==0x1c ? a.data[1] : 0;
+    }
+    static void wr(void *p, uint64_t pa, uint32_t v) {
+        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi;
+        const bool chnl=pa>=kChnls; const uint64_t base=chnl ? kChnls+0x200ull*1500 : kObsv+0x20ull*1500;
+        if (pa<base || pa>=base+0x20) { ++a.stray; return; }
+        const uint32_t off=uint32_t(pa-base); if (off==0x10) a.wdata=v; if (off) return;
+        const unsigned op=v>>27, reg=(v>>4)&0xff, n=(v&7)+1; uint8_t b[8]={};
+        if (op==0) { assert(chnl && n==1); ++a.chnlWrites; Fake::write(&a.module,uint8_t(reg),uint8_t(a.wdata)); return; }
+        assert(op==1);
+        for (unsigned i=0;i<n;++i) b[i]=a.module.reg[(reg+i)&0xff];
+        if (chnl && a.channelApid!=1500) b[0]^=0x10;   // the channel reaches some other peripheral
+        memcpy(a.data,b,8);
+    }
+    static void delay(void *, unsigned) {}
+    sm8850spmi::Io io() { return {this,rd,wr,delay}; }
+    Arbiter() { module.reg[kRegType]=kTypeFlash; module.reg[kRegSubtype]=kSubtype4ch; }
+};
+void arbiter() {
+    Arbiter a; SpmiPort port;
+    assert(!port.pmic.open(a.io(),kPpid) && port.pmic.apid==1500 && port.pmic.owner==0);
+    assert(port.pmic.type==kTypeFlash && port.pmic.subtype==kSubtype4ch);
+    assert(!portBus(port).write && !port.pmic.write(kRegModuleEn,0x80) && !a.chnlWrites);   // nothing before the gate
+    assert(!port.pmic.allowWrites() && !a.chnlWrites);
+    const Survey s=survey(portBus(port)); assert(!writeRefusal(s,port.pmic.apid,port.pmic.owner));
+    Torch t(portBus(port)); assert(t.request(1,200,0).lit && a.module.reg[kRegChanEn]==0x09 && a.module.reg[kRegItarget0]==19);
+    assert(t.request(2,0,0).steps.ok && !a.module.reg[kRegChanEn] && !a.stray && a.chnlWrites==a.module.writes);
+    Arbiter foreign; foreign.owner=2; SpmiPort f;
+    assert(!f.pmic.open(foreign.io(),kPpid) && f.pmic.allowWrites() && !f.pmic.writable());
+    Arbiter aliased; aliased.channelApid=9; SpmiPort g;
+    assert(!g.pmic.open(aliased.io(),kPpid) && g.pmic.allowWrites() && !g.pmic.write(kRegModuleEn,0x80) && !aliased.chnlWrites);
+    Arbiter old; old.ver=0x70000000; SpmiPort h; assert(h.pmic.open(old.io(),kPpid));
+    SpmiPort none; assert(none.pmic.open(a.io(),0xabc) && none.pmic.apid<0);
+}
 int main() {
-    static_assert(kDefaultLevel==0 && kOnMa==1000 && kHardMaxMa==1000);
-    static_assert(kSm8750ChannelMask==0x0f && kPair0Mask==0x09 && kPair1Mask==0x06);
+    arbiter();
+    static_assert(kDefaultLevel==0 && kOnMa==500 && kHardMaxMa==500);
+    static_assert(kLampChannelMask==0x09 && kLampChannels==2);
     Fake f; Controller c(f.bus());
-    for (unsigned ma=20;ma<=1000;ma+=20) {
-        auto r=c.on(itargetForMa(ma),clampForMa(1000));
-        assert(r.ok && r.writes==r.readbacks && f.reg[kRegChanEn]==0x0f);
-        for(unsigned ch=0;ch<4;++ch) assert(f.reg[kRegItarget0+ch]==ma/20-1);
+    for (unsigned ma=10;ma<=500;ma+=10) {
+        auto r=c.on(itargetForMa(ma),clampForMa(500));
+        assert(r.ok && r.writes==r.readbacks && f.reg[kRegChanEn]==0x09);
+        assert(f.reg[kRegItarget0]==ma/10-1 && f.reg[kRegItarget0+3]==ma/10-1);
+        assert(!f.reg[kRegItarget0+1] && !f.reg[kRegItarget0+2]);   // the pair without an LED is never driven
         assert(maForItarget(itargetForMa(ma))==ma);
     }
     f.corrupt=true; assert(!c.on(19,49).ok); f.corrupt=false;
@@ -37,18 +84,18 @@ int main() {
     assert(!guarded.request(1,400,1).lit);
     Fake shorted; shorted.reg[kRegStatus1]=1; Torch fault(shorted.bus());
     assert(!fault.request(1,400,1).lit && !shorted.reg[kRegChanEn]);
-    // baldur under Linux, both LEDs lit: the second pair's channels read open, the real-time fault bit set. It stays on.
+    // Open channels are not a trip.
     Fake open; open.reg[kRegStatus1]=0x28; open.reg[kRegIntRtSts]=0x49; Torch half(open.bus());
-    assert(half.request(1,kOnMa,0).lit && half.poll(1000).lit && open.reg[kRegChanEn]==0x0f);
+    assert(half.request(1,kOnMa,0).lit && half.poll(1000).lit && open.reg[kRegChanEn]==0x09);
     // No duration: lit until turned off, at the rated current when none is asked for.
     Fake idle; Torch steady(idle.bus());
     assert(steady.request(1,kOnMa,0).lit && steady.poll(1000000).lit && steady.ma()==kOnMa);
-    // Warm at the lowest thresholds: OTST2 allows 500 mA in all, OTST1 1000 mA; the thresholds go back as found.
+    // Warm at the lowest thresholds: the thresholds go back as found.
     Fake warm; warm.reg[kRegThermThrsh1]=5; warm.reg[kRegThermThrsh2]=4; warm.hotAtLowest=kSts2Otst2; Torch derated(warm.bus());
     auto lit=derated.request(1,kOnMa,0);
     assert(lit.lit && lit.ma==500 && lit.ceilingMa==500 && warm.reg[kRegThermThrsh1]==5 && warm.reg[kRegThermThrsh2]==4);
     assert(warm.thrsh1Lowered==0);
     Fake v01; v01.hotAtLowest=kSts2Otst1; Torch older(v01.bus()); Survey s01; s01.revision=kRevisionV0p1; older.checkBootState(0,s01);
-    assert(older.request(1,kOnMa,0).ma==1000 && v01.thrsh1Lowered==kOtst1MinV0p1);
-    puts("four-channel torch: PASS");
+    assert(older.request(1,kOnMa,0).ma==kOnMa && v01.thrsh1Lowered==kOtst1MinV0p1);
+    puts("torch: PASS");
 }

@@ -574,30 +574,37 @@ spmi-config = 0x0c42d000
 spmi-observer = 0x0c440000
 spmi-channels = 0x0c500000
 
-# Hardware reference: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2, sm8750-baldur.dts.
+# TB-323FU: live-fdt.dtb qcom,cam-sensor0/1 and tb323fu-linux baldur-camera.dtsi. The PPIDs are SPMI bus 0 peripherals:
+# PMH0110_I (SID 8) GPIO 11/12 the resets, PMK8850 (SID 0) GPIO 1/8 the divided XO out. The rails are in power-up order:
+# [cmd-db name, millivolts, shared]; a shared rail (L11B also feeds the panel) is never voted off.
 [camera]
-rear_address = 0x36
-rear_sda = 115
-rear_scl = 116
-rear_mclk = 1
-rear_mclk_gpio = 90
-rear_reset_ppid = 0x88c
-rear_phy = 4
-rear_link_hz = 600000000
-front_address = 0x10
-front_sda = 4
-front_scl = 5
-front_mclk = 4
-front_mclk_gpio = 93
-front_reset_gpio = 7
-front_phy = 5
-front_link_hz = 368000000
-mclk_hz = 24000000
-lanes = 4
-# cmd-db name, SPMI SID, LDO number, minimum millivolts
-rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
-         ["ldob4", 1, 4, 1800], ["ldob11", 1, 11, 1200], ["ldob16", 1, 16, 2800],
-         ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
+mclk = "C11A_E0"
+
+[camera.rear]
+cci = 0
+master = 0
+address = 0x56
+sda = 109
+scl = 110
+phy = 3
+link_hz = 672000000
+reset_ppid = 0x892
+mclk_ppid = 0x0b8
+rails = [["ldob10", 1800, false], ["ldob11", 1072, true], ["ldob7", 2848, false], ["ldob6", 2800, false]]
+phy_rails = ["ldoi3", "ldod1"]
+
+[camera.front]
+cci = 2
+master = 1
+address = 0x31
+sda = 115
+scl = 116
+phy = 2
+link_hz = 336000000
+reset_ppid = 0x893
+mclk_ppid = 0x0bf
+rails = [["ldob16", 2904, false], ["ldob18", 1304, false], ["ldob10", 1800, false]]
+phy_rails = ["ldod3", "ldod1"]
 
 [gpu]
 # GPU memory model (sm8750-gpu-mem): "paged" maps each buffer with one record and builds the
@@ -762,6 +769,23 @@ boot_bytes = 0x6000000
 # Stock Baldur ABL /chosen/bootargs tokens for off-mode charging and recovery.
 charger_bootargs = ["oplusboot.mode=charger", "androidboot.mode=charger"]
 recovery_bootargs = ["oplusboot.mode=recovery", "androidboot.mode=recovery"]
+
+[microsd]
+# TB-323FU live-fdt.dtb sdhci@8804000 (qcom,sdhci-msm-v5): hc_irq SPI 207, iommus 0x540, sdc2_on pads at 6 mA, cd-gpios 55 active
+# high, vdd pmh0101 LDO9 and vdd-io pmh0101 LDO8 with their qcom,vdd*-voltage-level; the pads' register is pinctrl-kaanapali.c's.
+base = 0x08804000
+spi = 207
+stream = 0x540
+gcc = 0x00100000
+smmu = 0x15000000
+pads = 0xdd000
+pad_ma = 6
+detect_gpio = 55
+vdd = "ldob9"
+vdd_mv = 2960
+vdd_io = "ldob8"
+vdd_io_high_mv = 2960
+vdd_io_low_mv = 1800
 
 [boot.menu]
 # Linux pmk8550.dtsi: nvmem-reboot-mode cell pmk8550_sdam_2 (SID 0, 0x7100) reboot-reason@48,

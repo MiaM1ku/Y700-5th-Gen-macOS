@@ -452,16 +452,17 @@ def bluetooth_version():
 
 def extra_version(name):
     # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
-    # camera reads [camera] only (drivers/soc/camera/board-header.py).
+    # camera reads [camera] only (drivers/soc/camera/board-header.py), sdhc [microsd] only.
     state = hashlib.sha256(audio_tools()['compiler_inputs'](name))
     files = []
     if name == 'camera':
         cam_cfg = tomllib.loads((REPO / 'boards/baldur/board.toml').read_text())['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
-        files += [REPO / 'drivers/soc/power/Sm8750Power/SpmiObserver.h',
-                  REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
-    else:
-        pass
+        files += [REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
+    elif name == 'sdhc':
+        slot = tomllib.loads((REPO / 'boards/baldur/board.toml').read_text())['microsd']
+        state.update(json.dumps(slot, sort_keys=True).encode())
+        files += sorted((REPO / 'drivers/common/block-io').glob('*.h')) + sorted((REPO / 'drivers/common/tlmm').glob('*.h'))
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl'))
     for path in files:
@@ -489,6 +490,7 @@ def driver_versions():
         'torch': extra_version('torch'),
         'dp': extra_version('dp'),
         'camera': extra_version('camera'),
+        'sdhc': extra_version('sdhc'),
     }
 
 
@@ -524,6 +526,7 @@ def _driver_artifacts(output, group, persistent=False):
         'torch': ['Sm8750Torch'],
         'dp': ['Sm8750Dp'],
         'camera': ['Sm8750Camera'],
+        'sdhc': ['Sm8750Sdhc'],
     }[group]
     items = []
     for n in modules:
@@ -559,7 +562,7 @@ def _driver_cache_category(group, persistent=False):
 
 
 DRIVER_GROUPS = ('storage', 'gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                 'video', 'sensors', 'bluetooth', 'wifi', 'audio', 'power', 'keyboard', 'torch', 'dp', 'camera')
+                 'video', 'sensors', 'bluetooth', 'wifi', 'audio', 'power', 'keyboard', 'torch', 'dp', 'camera', 'sdhc')
 
 
 def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
@@ -589,7 +592,7 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         if group == 'storage':
             drivers_py_groups.append('storage-rw' if persistent else 'storage-ro')
         elif group in ('gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera'):
+                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera', 'sdhc'):
             drivers_py_groups.append(group)
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
@@ -1309,7 +1312,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' sm8750-sleep-hall-gpio={sleep_cfg["hall_gpio"]} sm8750-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' sm8750-gpu-suspend=1 sm8750-gpu-cohtest=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1'
                  f' bt_pcie_srs=2 bt-transport-override=3')
-        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 baldur-port-events=1 sm8750-torch=2'
+        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 baldur-port-events=1 baldur-torch=2'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
         # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
         # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.

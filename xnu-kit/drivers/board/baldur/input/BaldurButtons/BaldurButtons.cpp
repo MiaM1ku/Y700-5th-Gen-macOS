@@ -7,7 +7,9 @@
 // baldur-buttons=1 publishes the device and polls; 2 also logs every key edge and report.
 // The power key with Sm8750Policy (PowerKey.h): while a Sm8750Policy service is there, a press still down after 1.5 s is a long press
 // (the HID Power usage down then, up at the release); released before, Sm8750Policy is asked and either takes it or macOS gets the
-// HID Power usage down and up at once. System sleep parks the poll thread between two samples and reads the keys afresh on wake.
+// HID Power usage down and up at once. On baldur (no Sm8750Policy) a short press switches the screen off or on (ScreenKey.h) and
+// macOS keeps running; baldur-osk puts the tablet to sleep once the screen has been off for a while (baldur-screen-off).
+// baldur-buttons-sleep=1 makes the short press a system sleep instead. System sleep parks the poll thread between two samples and reads the keys afresh on wake.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -30,6 +32,8 @@
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
+#include "ScreenKey.h"
+#include <Sm8750DisplayFollow.h>
 #include <Sm8750PowerContract.h>
 
 using namespace baldurbuttons;
@@ -179,7 +183,8 @@ class BaldurButtons : public IOService {
   uint64_t fBaldurPwrSince = 0;
   uint32_t fBaldurPwrShortCount = 0;
   bool fBaldurPwrLongSent = false;
-  bool fBaldurScreenOff = false;
+  ScreenKey fScreen;
+  sm8750display::Follow fDisplay;   // WindowServer's display power
   bool fVolumeSwap = false;
   IOService *fBaldurBacklight = nullptr;
   IOService *fBaldurTouch = nullptr;
@@ -199,6 +204,7 @@ class BaldurButtons : public IOService {
   IOService *policy();
   void askPolicy(uint32_t heldMs, uint8_t report);
   bool park();
+  void screen(ScreenStep step);
   void describe(uint64_t seconds);
   static void pollThread(void *self, wait_result_t);
   static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
@@ -224,7 +230,7 @@ bool BaldurButtons::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   note("start: baldur-buttons=%u: power, vol-, vol+ over SPMI, polled every %u ms (%u ms while idle), debounce %u ms, read only%s",
        gArgs.level, kPollMs, kIdlePollMs, kDebounceMs,
-       gArgs.sleepTrigger ? "; short-press Power requests system sleep (baldur-buttons-sleep=1)" : "");
+       gArgs.sleepTrigger ? "; short-press Power requests system sleep (baldur-buttons-sleep=1)" : "; short-press Power switches the screen");
   setProperty("baldur-buttons", gArgs.level, 32);
   setProperty("baldur-buttons-sleep", gArgs.sleepTrigger);
   setProperty("baldur-volume-swap", false);
@@ -241,6 +247,8 @@ bool BaldurButtons::start(IOService *provider)
     return true;
   }
   thread_deallocate(thread);
+  if (gArgs.baldur && !gArgs.sleepTrigger && !fDisplay.start(nullptr, nullptr))
+    note("baldur: WindowServer's display power is not followed; the power key only knows its own screen state");
   fRunning = true;
   registerService();
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
@@ -456,15 +464,7 @@ void BaldurButtons::pollThread(void *self, wait_result_t)
       input->fPower.reset();
       input->fBaldurPwrSince = 0;
       input->fBaldurPwrLongSent = false;
-      if (input->fBaldurScreenOff) {
-        input->fBaldurScreenOff = false;
-        input->setProperty("baldur-screen-off", false);
-        if (input->fBaldurTouch) {
-          (void)input->fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
-                                                          reinterpret_cast<void *>(uintptr_t(0)),
-                                                          nullptr, nullptr, nullptr);
-        }
-      }
+      if (input->fScreen.wake()) input->screen(ScreenStep::turnOn);
       plan = PollPlan(kIdlePollMs);
       note("wake %u: polling again; the keys are read afresh (a key down now is reported only after it has been up once)",
            input->fSleeps);
@@ -554,10 +554,12 @@ void BaldurButtons::poll()
   const uint64_t at = nowMs();
   if (gArgs.baldur) {
     constexpr uint64_t kBaldurLongMs = 1200;
+    if (!gArgs.sleepTrigger) screen(fScreen.display(fDisplay.state(), at));
     if (power) {
       if (!fBaldurPwrSince) {
         fBaldurPwrSince = at ? at : 1;
         fBaldurPwrLongSent = false;
+        if (!gArgs.sleepTrigger) screen(fScreen.press());
       } else if (!fBaldurPwrLongSent && (at >= fBaldurPwrSince) && (at - fBaldurPwrSince >= kBaldurLongMs)) {
         fBaldurPwrLongSent = true;
         note("baldur: power key long-press (>= %llu ms) -> forwarding HID Power to macOS", (unsigned long long)kBaldurLongMs);
@@ -567,9 +569,10 @@ void BaldurButtons::poll()
       const bool wasLong = fBaldurPwrLongSent;
       fBaldurPwrSince = 0;
       fBaldurPwrLongSent = false;
-      if (!wasLong && held < kBaldurLongMs) {
+      if (wasLong || held >= kBaldurLongMs) {
+        (void)fScreen.release(true, at);
+      } else {
         ++fBaldurPwrShortCount;
-        setProperty("baldur-power-short", uint64_t(fBaldurPwrShortCount), 32);
         if (gArgs.sleepTrigger) {
           if (policy()) {
             askPolicy(uint32_t(held), uint8_t(down & ~kKeyPower));
@@ -582,34 +585,9 @@ void BaldurButtons::poll()
                  fBaldurPwrShortCount, (unsigned long long)held);
           }
         } else {
-          fBaldurScreenOff = !fBaldurScreenOff;
-          setProperty("baldur-screen-off", fBaldurScreenOff);
-          if (!fBaldurBacklight) {
-            if (OSDictionary *m = IOService::serviceMatching("BaldurBacklight")) {
-              fBaldurBacklight = IOService::copyMatchingService(m);
-              m->release();
-            }
-          }
-          if (!fBaldurTouch) {
-            if (OSDictionary *m = IOService::serviceMatching("BaldurTouchHID")) {
-              fBaldurTouch = IOService::copyMatchingService(m);
-              m->release();
-            }
-          }
-          IOReturn blRc = kIOReturnNotFound, tcRc = kIOReturnNotFound;
-          if (fBaldurBacklight) {
-            blRc = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false,
-                                                          reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 0 : 1)),
-                                                          nullptr, nullptr, reinterpret_cast<void *>(uintptr_t(1)));
-          }
-          if (fBaldurTouch) {
-            tcRc = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
-                                                      reinterpret_cast<void *>(uintptr_t(fBaldurScreenOff ? 1 : 0)),
-                                                      nullptr, nullptr, nullptr);
-          }
-          note("baldur: power key short-press #%u (%llu ms) -> screen %s (bl=%#x touch=%#x)",
-               fBaldurPwrShortCount, (unsigned long long)held, fBaldurScreenOff ? "OFF" : "ON", blRc, tcRc);
+          screen(fScreen.release(false, at));
         }
+        setProperty("baldur-power-short", uint64_t(fBaldurPwrShortCount), 32);
       }
     }
     const uint8_t baldurReport = uint8_t((down & ~kKeyPower) | (fBaldurPwrLongSent ? kKeyPower : 0));
@@ -625,6 +603,31 @@ void BaldurButtons::poll()
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
   if (report != fSent) send(report);   // also retries a report that failed
+}
+
+// The panel's lamps and the touch reports, at once and without WindowServer (poll thread).
+void BaldurButtons::screen(ScreenStep step)
+{
+  if (step == ScreenStep::none) return;
+  const bool on = step == ScreenStep::turnOn;
+  const auto find = [](IOService *&service, const char *name) {
+    if (service) return;
+    if (OSDictionary *match = IOService::serviceMatching(name)) {
+      service = IOService::copyMatchingService(match);
+      match->release();
+    }
+  };
+  find(fBaldurBacklight, "BaldurBacklight");
+  find(fBaldurTouch, "BaldurTouchHID");
+  IOReturn light = kIOReturnNotFound, touch = kIOReturnNotFound;
+  if (fBaldurBacklight)
+    light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)), nullptr,
+                                                   nullptr, reinterpret_cast<void *>(uintptr_t(1)));
+  if (fBaldurTouch)
+    touch = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false, reinterpret_cast<void *>(uintptr_t(!on)), nullptr, nullptr,
+                                               nullptr);
+  setProperty("baldur-screen-off", !on);
+  note("baldur: screen %s (display power %d, backlight %#x, touch %#x)", on ? "on" : "off", fDisplay.state(), light, touch);
 }
 
 // Sm8750Policy's service by class (no link dependency): looked up at a power key press until found, then kept (a kext of the

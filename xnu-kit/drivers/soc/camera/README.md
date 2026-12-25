@@ -1,20 +1,29 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 [English](README.en.md)
 
-# SmartSens 相机组件
+# TB-323FU（SM8850）摄像头
 
-`SmartSens.h` 提供 SC1300CS 与 SC820CS 的上电、芯片 ID、全尺寸与 binning 寄存器序列、曝光/增益和下电。硬件适配层通过 `BoardSensor` 提供设备树参数，通过 `Ops` 实现总线、复位、MCLK 和电源投票。调用者须串行化两颗传感器的整个会话，不能只锁单次寄存器操作。
+`Sm8750Camera` 把后摄 S5KJNS 与前摄 GC08A8 作为 RAW10 实时流提供给 UserClient（ABI 2）。`baldur-camera=1` 启用；缺省时驱动在 `probe()` 退出，不映射任何寄存器。
 
-`phyRear`、`phyFront`、`phyPll` 是共享 PHY 电源；模块拒绝向硬件下发它们的关断投票。传感器电源按 DOVDD → DVDD → AVDD 开启、逆序撤回。`Ops::vote` 必须只撤回本驱动的投票。
+| 文件 | 内容 |
+| --- | --- |
+| `CameraHw.h` | SM8850 寄存器、时钟与传感器常量，各节注明 Linux 来源 |
+| `CameraPower.h` | 一次会话的投票、时钟、TITAN_TOP、CCI、供电、复位、MCLK、芯片 ID 与逆序断电 |
+| `CameraStream.h` | CSIPHY → CSID-lite 0 → TFE-lite 0 → 双缓冲，自动曝光，停止与隔离 |
+| `CameraBin.h` | 交付客户端前的 2×2 同色合并 |
+| `SensorTables.h`、`CameraTables.h` | 由 Linux 驱动生成的寄存器序列（GPL-2.0-only） |
+| `CameraSmmu*.h` | 只映射帧缓冲的 SMMU 窗口 |
 
-`CameraPreview.h` 复用软件 ISP，按 RAW10 的 Bayer 相位去马赛克、扣除调用者提供的黑电平，再将图像旋转 180° 并输出 BGRA。传感器配置保留原生读出（BGGR，不镜像不翻转），输出 ABI 应报告 BGGR 和黑电平 64，避免重复翻转。
+板级参数来自 `boards/baldur/board.toml` 的 `[camera]`，由 `board-header.py` 生成头文件。
 
-`Sm8750Camera.cpp` 将这些组件接入 CAMSS、CCI/软件 I²C、SPMI、SMMU 和 UserClient。板级参数由 `board-header.py` 从传入的 TOML 生成。完整构建和系统卷接线见 [集成说明](INTEGRATION.md)。
+- MM1（多媒体 NoC）投票必须早于 TITAN_TOP 上电、晚于其断电，否则后续投票会一直等到 TITAN_TOP 断电才完成。
+- `shared = true` 的供电轨与 PHY 供电轨和屏幕、UFS、USB 共用，驱动从不投关闭票；PHY 供电轨也不改电压。
+- PMIC 引脚写入经 `Sm8850Spmi.h` 的门控：APID 属于 EE 0，且写通道只读返回的 `TYPE/SUBTYPE` 与观察通道一致。
+- 写主控越出窗口或帧保护区时，流在 SMMU 处被阻断，缓冲、时钟与供电保持到重启，期间拒绝再次启动。
+- 两个摄像头共用一条接收链，同时只能启动一个。后摄对焦马达未驱动。
 
-`camera_host.cpp` 覆盖 L1–L4、全尺寸、故障下电、共享轨保持、SMMU 写锁和 UserClient 帧租约；`camera_sensor_host.cpp` 单独验证传感器表、增益编码、Bayer 相位和旋转。
+主机测试以带依赖关系的硬件模型运行整个会话：
 
 ```sh
-make -j4 test OUT=/path/to/output PACKAGE=/path/to/pinned/package BOARD=/path/to/board.toml
+make test OUT=/path/to/output
 ```
-
-`CameraIsp.h` 和 `Sm8750CameraABI.h` 源自 UniXNU，许可证为 BSD-2-Clause-Patent，版权声明见 `LICENSE`。SmartSens 寄存器数据与控制编码按 Linux 来源保留 GPL-2.0-only 及原作者声明；不能把这些文件重新标成 BSD。

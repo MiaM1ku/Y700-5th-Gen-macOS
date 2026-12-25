@@ -167,8 +167,10 @@ def main() -> None:
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
-                " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 sm8750-sleep-max=15 baldur-buttons-sleep=1 sm8750-wifi-sleepoff=0"
+                " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3 agx-glbundle=1"
+                " baldur-torch=2 baldur-camera=1"
+                " baldur-sdhc=1"
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
                 + (" gpu-ifpc=1" if args.gpu_ifpc else "")

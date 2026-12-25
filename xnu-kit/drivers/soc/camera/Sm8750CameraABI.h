@@ -12,7 +12,8 @@ enum { kSm8750CameraRGGB = 0, kSm8750CameraGRBG = 1, kSm8750CameraGBRG = 2, kSm8
 // starts at most once. Wait sleeps until it leases a ready slot or times out;
 // Release must return that slot's sequence. Memory 1 exposes only the payloads.
 #define kSm8750CameraLiveVersion 2u
-#define kSm8750CameraSlotBytes (16u * 1024u * 1024u)
+// A slot holds one 2 x 2 binned frame: at most 2040 x 1536 RAW10.
+#define kSm8750CameraSlotBytes (4u * 1024u * 1024u)
 enum { kSm8750CameraSlots = 3 };
 enum {
   kSm8750CameraLiveStart = 2,

@@ -70,7 +70,8 @@ constexpr int32_t kCriticalDebounceDeciC = 1180; // 118.0 C x 3 polls (300 ms) -
 constexpr unsigned kCriticalDebounceTicks = 3;
 constexpr int32_t kCriticalImmediateDeciC = 1220; // 122.0 C -> immediate emergency halt
 constexpr uint64_t kTsensStaleMs = 1000;       // require fresh valid CPU TSENS within 1 s to unlock boost
-constexpr unsigned kRecoveryStepMs = 200;      // smooth +1 OPP / 200 ms ceiling recovery (anti-sawtooth)
+constexpr unsigned kRecoveryStepMs = 200;      // ceiling recovery: +1 OPP, +2 from 10 C and +4 from 20 C below the first knee
+constexpr unsigned kDropSteps = 2;             // OPPs one 100 ms sample takes away below the third knee
 constexpr int32_t kRecoveryHystDeciC = 20;     // 2.0 C hysteresis before raising junction ceiling
 
 // Board temperature ("quiet_therm", PMH0101 AMUX3_GPIO 0x14c) throttle gears, each cleared 2 C lower. Quiet is Android's default

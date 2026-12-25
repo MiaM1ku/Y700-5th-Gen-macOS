@@ -31,7 +31,7 @@ Source only; build outputs must not be distributed
   PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h),
   drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
-  and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
+  and qmp-sm8750-dp.tbl, drivers/soc/camera/SensorTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
   drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h,
@@ -712,18 +712,17 @@ Native peripheral and display integration:
   drivers/phy/qualcomm/phy-qcom-qmp-combo.c, phy-qcom-qmp-dp-phy.h,
   phy-qcom-qmp-dp-phy-v6.h, phy-qcom-qmp-qserdes-com-v6.h,
   phy-qcom-qmp-qserdes-txrx-v6.h and phy-qcom-qmp-qserdes-txrx-v8.h, and the
-  DisplayPort nodes of sm8750-erhai.dts and sm8750.dtsi);
-  drivers/soc/camera/SmartSens.h and SmartSensTables.h,
-  adapted sc1300cs.c/sc820cs.c register sequences with the original
-  MediaTek gain encoding attribution retained in the source files. The gain
-  encoding reference is oppo-source/android_kernel_oppo_mt6835
-  9c93b939b3198a82775bbe3fb74f6e647b533825 (GPL-2.0).
+  DisplayPort nodes of sm8750-erhai.dts and sm8750.dtsi).
 
-- CameraTables.h CSIPHY lane data: yzddmr6/linux-sm8750 (formerly
-  linux-sm8750-piano),
-  7f8d6bedde479a01f4a05d6d0581b43c7fd20a01, GPL-2.0-only,
-  drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c;
-  copyright 2011-2015 The Linux Foundation and 2016-2018 Linaro Ltd.
+- https://github.com/joonhoekim/tb323fu-linux (TB323FU Linux kernel patches), GPL-2.0-only:
+  drivers/soc/camera/SensorTables.h, the register sequences of
+  kernel/patches/0045 (drivers/media/i2c/s5kjns.c and gc08a8.c; copyright
+  Qualcomm Technologies, Inc., MediaTek Inc. and Joonhoe Kim);
+  drivers/soc/camera/CameraTables.h, the CSIPHY lane data of
+  kernel/patches/0013 (Linux
+  drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c; copyright 2011-2015
+  The Linux Foundation and 2016-2026 Linaro Ltd.).
+
 - The Bluetooth kernel source base (promoted into direct in-tree C/C++
   sources under drivers/soc/bluetooth/, with Sm8750Bluetooth.cpp and
   ErhaiBtUartIrq.h) is UniXNU-xiaomipad8pro

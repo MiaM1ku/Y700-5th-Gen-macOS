@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// The Camera Control Interface's master 1 (CCI0 on piano; the rear sensor's bus): reset, timing, and register reads and writes of
+// One master of a Camera Control Interface: reset, timing, and register reads and writes of
 // a 16-bit-addressed device through the controller's command queues, polled (no interrupt is attached: the IRQ status word is
 // read and cleared). Portable over two callbacks (tests/camera_host.cpp runs it against a CCI model with a sensor behind it).
 //
 // The protocol, from the specification (CameraHw.h "CCI"; Linux's i2c-qcom-cci.c read as facts, nothing copied):
-//   init    the IRQ mask (master 1's done/report/error bits, the reset and halt acknowledgements), the reset of the whole
-//           controller (RESET_CMD, RST_DONE within 100 ms), then master 1's five timing words
+//   init    the IRQ mask (the master's done/report/error bits, the reset and halt acknowledgements), the reset of the whole
+//           controller (RESET_CMD, RST_DONE within 100 ms), then the master's five timing words
 //   write   queue 0: SET_PARAM (7-bit address << 4), WRITE (count << 4) followed by the bytes packed four to a word after the
 //           command byte, REPORT with its IRQ bit; EXEC_WORD_CNT := CUR_WORD_CNT; QUEUE_START bit (2 m + q); Q0_REPORT
 //   read    first a write of the register address (queue 0), then queue 1: SET_PARAM, READ (count << 4); QUEUE_START; RD_DONE;
 //           READ_BUF_LEVEL words (count / 4 + 1) from READ_DATA: the first byte is the address, then the data
-//   errors  any of master 1's error bits (NACK on either queue among them): HALT_REQ for master 1, its HALT_ACK, then master 1's
-//           reset (RESET_CMD m1 mask) and RST_DONE; the transfer fails. A queue that does not finish in 100 ms: the same.
+//   errors  any of the master's error bits (NACK on either queue among them): HALT_REQ for the master, its HALT_ACK, then the master's
+//           reset (RESET_CMD) and RST_DONE; the transfer fails. A queue that does not finish in 100 ms: the same.
 #pragma once
 #include <stdint.h>
 #include "CameraHw.h"
@@ -38,14 +38,14 @@ inline const char *cciName(CciResult r)
 
 struct CciIo {
   void *ctx = nullptr;
-  uint32_t (*rd)(void *ctx, uint32_t off) = nullptr;                          // CCI0 + off
+  uint32_t (*rd)(void *ctx, uint32_t off) = nullptr;                          // the controller + off
   void (*wr)(void *ctx, uint32_t off, uint32_t value, const char *what) = nullptr;
   void (*udelay)(void *ctx, unsigned us) = nullptr;
 };
 
 class CciMaster {
  public:
-  explicit CciMaster(const CciIo &io) : io_(io) {}
+  CciMaster(const CciIo &io, unsigned master) : io_(io), m_(master) {}
   uint32_t version = 0, lastStatus = 0;
   unsigned transfers = 0, failures = 0, resets = 0;
   bool ready = false;
@@ -53,18 +53,18 @@ class CciMaster {
   CciResult init(const CciTiming &t)
   {
     version = io_.rd(io_.ctx, kCciHwVersion);
-    const unsigned m = kCciMaster;
+    const unsigned m = m_;
     io_.wr(io_.ctx, kCciIrqMask, cciRdDone(m) | cciQReport(m, 0) | cciQReport(m, 1) | kCciRstDone | cciHaltAck(m) | cciErrors(m),
-           "CCI IRQ mask: master 1 done/report/error, reset and halt acknowledgements");
+           "CCI IRQ mask: done/report/error, reset and halt acknowledgements");
     clearIrq(0xffffffffu);
     io_.wr(io_.ctx, kCciResetCmd, kCciResetAll, "CCI RESET_CMD: the whole controller");
     if (!waitBits(kCciRstDone)) return CciResult::resetTimeout;
     clearIrq(lastStatus);
-    io_.wr(io_.ctx, cciSclCtl(m), uint32_t(t.thigh) << 16 | t.tlow, "CCI M1 SCL_CTL: thigh, tlow");
-    io_.wr(io_.ctx, cciSdaCtl0(m), uint32_t(t.tsuSto) << 16 | t.tsuSta, "CCI M1 SDA_CTL_0: tsu_sto, tsu_sta");
-    io_.wr(io_.ctx, cciSdaCtl1(m), uint32_t(t.thdDat) << 16 | t.thdSta, "CCI M1 SDA_CTL_1: thd_dat, thd_sta");
-    io_.wr(io_.ctx, cciSdaCtl2(m), t.tbuf, "CCI M1 SDA_CTL_2: tbuf");
-    io_.wr(io_.ctx, cciMiscCtl(m), uint32_t(t.stretch) << 8 | uint32_t(t.trdhld) << 4 | t.tsp, "CCI M1 MISC_CTL: stretch, trdhld, tsp");
+    io_.wr(io_.ctx, cciSclCtl(m), uint32_t(t.thigh) << 16 | t.tlow, "CCI SCL_CTL: thigh, tlow");
+    io_.wr(io_.ctx, cciSdaCtl0(m), uint32_t(t.tsuSto) << 16 | t.tsuSta, "CCI SDA_CTL_0: tsu_sto, tsu_sta");
+    io_.wr(io_.ctx, cciSdaCtl1(m), uint32_t(t.thdDat) << 16 | t.thdSta, "CCI SDA_CTL_1: thd_dat, thd_sta");
+    io_.wr(io_.ctx, cciSdaCtl2(m), t.tbuf, "CCI SDA_CTL_2: tbuf");
+    io_.wr(io_.ctx, cciMiscCtl(m), uint32_t(t.stretch) << 8 | uint32_t(t.trdhld) << 4 | t.tsp, "CCI MISC_CTL: stretch, trdhld, tsp");
     ready = true;
     return CciResult::ok;
   }
@@ -75,15 +75,15 @@ class CciMaster {
     if (!ready) return CciResult::notReady;
     if (!count || count > kCciMaxWrite) return CciResult::tooLong;
     ++transfers;
-    const unsigned m = kCciMaster, q = 0;
+    const unsigned m = m_, q = 0;
     if (io_.rd(io_.ctx, cciCurCount(m, q))) return fail(CciResult::queueBusy);
-    load(q, kCciSetParam | uint32_t(address & 0x7f) << 4, "CCI M1 Q0: SET_PARAM address");
+    load(q, kCciSetParam | uint32_t(address & 0x7f) << 4, "CCI Q0: SET_PARAM address");
     uint8_t packed[12] = {uint8_t(kCciWrite | count << 4)};
     for (unsigned i = 0; i < count; ++i) packed[1 + i] = bytes[i];
     for (unsigned i = 0; i < count + 1; i += 4)
       load(q, uint32_t(packed[i]) | uint32_t(packed[i + 1]) << 8 | uint32_t(packed[i + 2]) << 16 | uint32_t(packed[i + 3]) << 24,
-           "CCI M1 Q0: WRITE command and data");
-    load(q, kCciReport | kCciReportIrq, "CCI M1 Q0: REPORT");
+           "CCI Q0: WRITE command and data");
+    load(q, kCciReport | kCciReportIrq, "CCI Q0: REPORT");
     return run(q, cciQReport(m, q));
   }
 
@@ -95,10 +95,10 @@ class CciMaster {
     CciResult r = write(address, a, regBytes);
     if (r != CciResult::ok) return r;
     ++transfers;
-    const unsigned m = kCciMaster, q = 1;
+    const unsigned m = m_, q = 1;
     if (io_.rd(io_.ctx, cciCurCount(m, q))) return fail(CciResult::queueBusy);
-    load(q, kCciSetParam | uint32_t(address & 0x7f) << 4, "CCI M1 Q1: SET_PARAM address");
-    load(q, kCciRead | count << 4, "CCI M1 Q1: READ count");
+    load(q, kCciSetParam | uint32_t(address & 0x7f) << 4, "CCI Q1: SET_PARAM address");
+    load(q, kCciRead | count << 4, "CCI Q1: READ count");
     r = run(q, cciRdDone(m));
     if (r != CciResult::ok) return r;
     const unsigned words = io_.rd(io_.ctx, cciReadLevel(m)), want = count / 4 + 1;
@@ -121,7 +121,7 @@ class CciMaster {
     return CciResult::ok;
   }
 
-  // Leaves the controller quiet: master 1 halted (if it was running) and reset, the IRQ mask restored to `mask`.
+  // Leaves the controller quiet: the IRQ mask restored to `mask`.
   void quiesce(uint32_t mask)
   {
     io_.wr(io_.ctx, kCciIrqMask, mask, "CCI IRQ mask: as found");
@@ -130,26 +130,26 @@ class CciMaster {
   }
 
  private:
-  void load(unsigned q, uint32_t word, const char *what) { io_.wr(io_.ctx, cciLoad(kCciMaster, q), word, what); }
+  void load(unsigned q, uint32_t word, const char *what) { io_.wr(io_.ctx, cciLoad(m_, q), word, what); }
   void clearIrq(uint32_t bits)
   {
     io_.wr(io_.ctx, kCciIrqClear, bits, "CCI IRQ clear");
     io_.wr(io_.ctx, kCciIrqGlobalClear, 1, "CCI IRQ global clear");
   }
-  // Polls the IRQ status for any of `bits` (or master 1's errors), 10 us a try, 100 ms at most. lastStatus gets the word.
+  // Polls the IRQ status for any of `bits` (or the master's errors), 10 us a try, 100 ms at most. lastStatus gets the word.
   bool waitBits(uint32_t bits)
   {
     for (unsigned waited = 0;; waited += 10) {
       lastStatus = io_.rd(io_.ctx, kCciIrqStatus);
-      if (lastStatus & (bits | cciErrors(kCciMaster))) return (lastStatus & bits) && !(lastStatus & cciErrors(kCciMaster));
+      if (lastStatus & (bits | cciErrors(m_))) return (lastStatus & bits) && !(lastStatus & cciErrors(m_));
       if (waited >= kCciTimeoutMs * 1000) return false;
       io_.udelay(io_.ctx, 10);
     }
   }
   CciResult run(unsigned q, uint32_t doneBit)
   {
-    const unsigned m = kCciMaster;
-    io_.wr(io_.ctx, cciExecCount(m, q), io_.rd(io_.ctx, cciCurCount(m, q)), "CCI M1: EXEC_WORD_CNT := CUR_WORD_CNT");
+    const unsigned m = m_;
+    io_.wr(io_.ctx, cciExecCount(m, q), io_.rd(io_.ctx, cciCurCount(m, q)), "CCI: EXEC_WORD_CNT := CUR_WORD_CNT");
     io_.wr(io_.ctx, kCciQueueStart, 1u << (2 * m + q), "CCI QUEUE_START");
     const bool done = waitBits(doneBit);
     const uint32_t status = lastStatus;
@@ -162,15 +162,15 @@ class CciMaster {
     lastStatus = status;
     return fail(why);
   }
-  // Master 1 halted, then reset (as Linux's interrupt handler and timeout path do).
+  // The master halted, then reset (as Linux's interrupt handler and timeout path do).
   void recover()
   {
     ++resets;
-    const unsigned m = kCciMaster;
-    io_.wr(io_.ctx, kCciHaltReq, 1u << m, "CCI HALT_REQ: master 1");
+    const unsigned m = m_;
+    io_.wr(io_.ctx, kCciHaltReq, 1u << m, "CCI HALT_REQ: the master");
     waitBits(cciHaltAck(m));
     clearIrq(lastStatus);
-    io_.wr(io_.ctx, kCciResetCmd, kCciResetM1, "CCI RESET_CMD: master 1");
+    io_.wr(io_.ctx, kCciResetCmd, cciResetMaster(m_), "CCI RESET_CMD: the master");
     waitBits(kCciRstDone);
     clearIrq(lastStatus);
   }
@@ -181,6 +181,7 @@ class CciMaster {
   }
 
   CciIo io_;
+  unsigned m_;
 };
 
 }  // namespace sm8750camera

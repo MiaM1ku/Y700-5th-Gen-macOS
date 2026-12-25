@@ -772,28 +772,39 @@ void testSm8850JunctionAndSkinEnvelope()
         }
     }
 
-    // Anti-sawtooth JunctionCeiling: immediate drop on heat, +1 OPP / 200 ms recovery with 2.0 C hysteresis.
+    // Anti-sawtooth JunctionCeiling: at most kDropSteps OPPs a sample below the third knee, at once from there up.
     JunctionCeiling jc{};
     jc.reset(prime);
     uint64_t ms = 1000;
     CHECK(jc.update(prime, 750, 0, ms) == 28u);   // 75.0 C -> full 4.608 GHz
     ms += 100;
-    const unsigned at85 = jc.update(prime, 850, 2, ms);
-    CHECK(at85 < 28u && prime.levels[at85].khz <= 3916800u);  // immediate drop <= 85% of 4608 MHz
-    // Cooling only 1.0 C (84.0 C) inside 2.0 C hyst band must NOT climb back.
+    CHECK(jc.update(prime, 940, 0, ms) == 26u);   // one hot sample: two OPPs
+    for (int i = 0; i < 20; ++i) jc.update(prime, 940, 0, ms += 100);
+    const unsigned at94 = jc.level;               // held there: settles on the budget (88% at 94.0 C)
+    CHECK(at94 < 26u && prime.levels[at94].khz <= 4608000u * 88u / 100u && prime.levels[at94 + 1].khz > 4608000u * 88u / 100u);
     ms += 1000;
-    CHECK(jc.update(prime, 840, 2, ms) == at85);
-    // Cool to 70.0 C: climbs at most +1 OPP per 200 ms (no instant jump back to 28).
-    const unsigned beforeClimb = jc.level;
-    ms += 100;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // first +1 OPP step after >= 200 ms
-    ms += 150;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 1u);  // < 200 ms since last step -> wait
-    ms += 100;
-    CHECK(jc.update(prime, 700, 0, ms) == beforeClimb + 2u);  // >= 200 ms -> second +1 OPP step
-    // Spike to 105.0 C -> immediate floor OPP 0.
-    ms += 100;
-    CHECK(jc.update(prime, 1050, 0, ms) == 0u);
+    CHECK(jc.update(prime, 930, 0, ms) == at94);  // 1.0 C cooler: inside the 2.0 C hysteresis
+    // Near the knee +1 OPP per 200 ms, from 10 C below it +2, from 20 C +4.
+    CHECK(jc.update(prime, 850, 0, ms += 200) == at94 + 1u);
+    CHECK(jc.update(prime, 850, 0, ms += 150) == at94 + 1u);
+    CHECK(jc.update(prime, 800, 0, ms += 100) == at94 + 3u);
+    CHECK(jc.update(prime, 400, 0, ms += 200) == (at94 + 7u > 28u ? 28u : at94 + 7u));
+    // From the third knee the budget at once; at 105.0 C OPP 0, whatever the level was.
+    jc.reset(prime);
+    CHECK(prime.levels[jc.update(prime, 1000, 0, ms += 100)].khz <= 4608000u * 62u / 100u);
+    jc.reset(prime);
+    CHECK(jc.update(prime, 1050, 0, ms += 100) == 0u);
+    // The device log's case (v0.2.4: 2438 MHz at 56 C): one 99.9 C sample, then a cool die. Full speed again within 200 ms.
+    jc.reset(prime);
+    jc.update(prime, 999, 0, ms += 100);
+    unsigned back = 0;
+    while (jc.level < 28u && back < 10000u) { jc.update(prime, 560, 0, ms += 100); back += 100; }
+    CHECK(back <= 200u);
+    // Worst case, from OPP 0 on a cool die: 28 OPPs in seven steps of 200 ms.
+    jc.update(prime, 1050, 0, ms += 100);
+    back = 0;
+    while (jc.level < 28u && back < 10000u) { jc.update(prime, 560, 0, ms += 100); back += 100; }
+    CHECK(back <= 1400u);
 
     // SkinGearTracker, quiet profile: 43/45/47/49 C entry, 41/43/45/47 C release.
     SkinGearTracker skin{};

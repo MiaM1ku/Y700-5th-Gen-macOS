@@ -33,7 +33,7 @@
 | `macos_nvram` | Raw（固定自定义 GUID） | `7E0056A9-C6BC-4A77-BDBA-D5535F1C827B` | **8 MiB**（兼容 4–8 MiB） | **8 MiB**（兼容 4–8 MiB） | macOS NVRAM 与诊断日志回传分区 |
 | `macos` | Apple APFS | `7C3457EF-0000-11AA-AA11-00306543ECAC` | **129 GiB**（≥ 129 GiB） | **129 GiB**（≥ 129 GiB） | macOS 27.3 主容器（128 GiB APFS + 4 MiB `SHNGDATA` 头） |
 
-> **说明（为什么不把 macOS 安装在 microSD 卡上）**：`TB-323FU` 内置 UFS 4.1 带宽远高于 microSD，且 XNU 侧已具备原生 `NativeUfs` 驱动；目前 macOS 侧尚无现成 SDHCI 驱动，microSD 更适合作为 Android 侧备份盘或 exFAT 大容量存储。
+> **说明（为什么不把 macOS 安装在 microSD 卡上）**：`TB-323FU` 内置 UFS 4.1 带宽远高于 microSD，且 XNU 侧已具备原生 `NativeUfs` 驱动；macOS 侧的 microSD 驱动目前只读且待实机验证，microSD 更适合作为 Android 侧备份盘或 exFAT 大容量存储。
 
 ---
 

@@ -379,7 +379,7 @@ def touch_driver():
 
 
 def extra_driver(name):
-    if name in ('torch', 'dp'):
+    if name in ('torch', 'dp', 'sdhc'):
         run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
         return
     root = Path('/build/camera')
@@ -388,7 +388,7 @@ def extra_driver(name):
     run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/baldur/board.toml', root / 'BaldurCameraBoard.h')
     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
-        DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
+        DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
     spec = json.loads((OUTPUT / 'Sm8750Camera/Sm8750Camera.json').read_text())
     spec.pop('SPDX-License-Identifier', None)
     (OUTPUT / 'Sm8750Camera.json').write_text(json.dumps(spec, indent=2) + '\n')
@@ -444,7 +444,7 @@ def run_group(name):
         sensors_driver()
     elif name == 'bluetooth':
         bluetooth_driver()
-    elif name in ('torch', 'dp', 'camera'):
+    elif name in ('torch', 'dp', 'camera', 'sdhc'):
         extra_driver(name)
     else:
         raise ValueError(f'Unknown driver group: {name}')

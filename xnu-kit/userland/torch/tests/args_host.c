@@ -30,12 +30,12 @@ int main(void)
          args.ma == 401 && args.seconds == 1801);
   char oversized[] = "184467440737095516160";
   assert(parse_arguments(4, (char *[]){"baldur-torch", "on", oversized, oversized}, &args) &&
-         args.ma == 1000 && args.seconds == 4294967295LL);
+         args.ma == 500 && args.seconds == 4294967295LL);
   char digits[4097];
   memset(digits, '9', sizeof digits - 1);
   digits[sizeof digits - 1] = '\0';
   assert(parse_arguments(4, (char *[]){"baldur-torch", "on", digits, digits}, &args) &&
-         args.ma == 1000 && args.seconds == 4294967295LL);
+         args.ma == 500 && args.seconds == 4294967295LL);
   digits[sizeof digits - 2] = 'x';
   assert(!parse_arguments(3, (char *[]){"baldur-torch", "on", digits}, &args));
   assert(!parse_arguments(4, (char *[]){"baldur-torch", "on", "50", digits}, &args));

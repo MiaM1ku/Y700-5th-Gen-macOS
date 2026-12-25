@@ -161,6 +161,9 @@ out = trustcache.trust_bundle(hashes, orig, namespace="org.baldur.trustcache")
 print(f"TrustCache updated: {len(hashes)} Mach-Os ({len(out)} bytes)")
 PY
 
+# 1b. 编译 baldur-torch / baldur-camera / 摄像头扩展，并把它们加入上一步生成的 TrustCache
+python3 tools/build-baldur-camera.py
+
 # 2. 构建 Project APFS 叠加镜像 (scratch-project.img)
 PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
 

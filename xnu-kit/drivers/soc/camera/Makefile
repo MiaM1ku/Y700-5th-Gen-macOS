@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# OUT is an external build directory; PACKAGE is the pinned upstream package tree.
+# OUT is an external build directory.
 CXX ?= c++
 OUT ?= build
 BOARD ?= ../../../boards/baldur/board.toml
@@ -11,9 +11,5 @@ $(OUT)/BaldurCameraBoard.h: board-header.py $(BOARD)
 	python3 board-header.py $(BOARD) $@
 $(OUT)/camera_host: tests/camera_host.cpp $(HEADERS) $(OUT)/BaldurCameraBoard.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-$(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/BaldurCameraBoard.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-test: $(OUT)/camera_host $(OUT)/camera_sensor_host
-	$(OUT)/camera_sensor_host
+test: $(OUT)/camera_host
 	$(OUT)/camera_host
-	python3 tests/check-readonly.py

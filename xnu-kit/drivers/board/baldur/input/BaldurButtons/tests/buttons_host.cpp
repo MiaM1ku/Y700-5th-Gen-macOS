@@ -8,6 +8,7 @@
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
+#include "ScreenKey.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -427,6 +428,43 @@ static void testBaldurSleepGate()
   CHECK(!baldurSleepTriggerEnabled(true, 2));
 }
 
+static void testScreenKey()
+{
+  using S = ScreenStep;
+  ScreenKey k;
+  uint64_t ms = 1000;
+  // One press off, one press on, WindowServer following each a little later.
+  CHECK(k.display(1, ms) == S::none);
+  CHECK(k.press() == S::none && !k.off());                       // lit: nothing at the press
+  CHECK(k.release(false, ms) == S::turnOff && k.off());          // off at the release
+  CHECK(k.display(0, ms += 300) == S::none && k.off());
+  CHECK(k.press() == S::turnOn && !k.off());                     // on when the key goes down
+  CHECK(k.release(false, ms += 100) == S::none && !k.off());     // and its release does not turn it off again
+  CHECK(k.display(1, ms += 300) == S::none);
+  // A long press is macOS's: the screen stays lit; from dark it lights first.
+  CHECK(k.press() == S::none && k.release(true, ms) == S::none && !k.off());
+  // A mouse wakes WindowServer's display: the switch follows, and the next press turns the screen off.
+  CHECK(k.press() == S::none && k.release(false, ms += 5000) == S::turnOff);
+  CHECK(k.display(0, ms += 300) == S::none);
+  CHECK(k.display(1, ms += 60000) == S::turnOn && !k.off());
+  CHECK(k.press() == S::none && k.release(false, ms += 5000) == S::turnOff);
+  // WindowServer never followed (no baldur-osk, the login window): the switch works alone.
+  CHECK(k.press() == S::turnOn && k.release(false, ms += 100) == S::none && !k.off());
+  // The display went dark on its own: one press lights it.
+  CHECK(k.display(0, ms += 60000) == S::none);
+  CHECK(k.press() == S::turnOn && k.release(false, ms += 100) == S::none);
+  // On and off again before WindowServer followed: the press is an off, and WindowServer's late power-on does not undo it.
+  CHECK(k.press() == S::none && k.release(false, ms += 200) == S::turnOff);
+  CHECK(k.display(1, ms += 300) == S::turnOff && k.off());
+  CHECK(k.display(0, ms += 300) == S::none && k.off());
+  // A system sleep ends the off.
+  CHECK(k.wake() && !k.off() && !k.wake());
+  CHECK(k.press() == S::none && k.release(false, ms) == S::turnOff);
+  // Unknown display power (no NativeGopDisplay yet) is not dark.
+  ScreenKey u;
+  CHECK(u.display(-1, 0) == S::none && u.press() == S::none && u.release(false, 0) == S::turnOff);
+}
+
 int main()
 {
   testSpmi();
@@ -436,6 +474,7 @@ int main()
   testAdaptivePolling();
   testPowerKey();
   testBaldurSleepGate();
+  testScreenKey();
   testDescriptor();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);

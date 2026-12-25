@@ -338,8 +338,10 @@ inline uint32_t junctionBudgetPermille(int32_t tempDeciC, unsigned profile)
     return lerp(tempDeciC, k3, kFloor, 400u, 250u);
 }
 
-// Per-domain anti-sawtooth junction ceiling: drops immediately on rising temperature,
-// climbs back at most +1 OPP per kRecoveryStepMs when temp is >= 2.0 C below entry knee.
+// Per-domain anti-sawtooth junction ceiling. The input is the hottest of ten sensors, which a burst drives past the first knee
+// within one sample while the die as a whole is cool, so a sample below the third knee takes at most kDropSteps OPPs (the next one
+// follows 100 ms later); from the third knee up the ceiling drops to the budget at once, and from 105 C to OPP 0. It climbs back
+// from >= 2.0 C below the knee, every kRecoveryStepMs, by more OPPs the further the die has cooled.
 struct JunctionCeiling {
     unsigned level = 0;
     bool initialized = false;
@@ -375,7 +377,9 @@ struct JunctionCeiling {
         }
 
         if (wantDown < level) {
-            level = wantDown;       // Immediate drop on heat
+            const bool severe = tempDeciC >= baldur::sm8850::kJunctionKnees[knownProfile(profile)][2];
+            const unsigned most = baldur::sm8850::kDropSteps;
+            level = severe || level - wantDown <= most ? wantDown : level - most;
             lastRiseMs = nowMs;
             return level;
         }
@@ -391,7 +395,9 @@ struct JunctionCeiling {
         }
 
         if (wantUp > level && nowMs >= lastRiseMs + baldur::sm8850::kRecoveryStepMs) {
-            ++level;
+            const int32_t headroom = baldur::sm8850::kJunctionKnees[knownProfile(profile)][0] - tempDeciC;
+            const unsigned steps = headroom >= 200 ? 4u : headroom >= 100 ? 2u : 1u;
+            level = wantUp - level < steps ? wantUp : level + steps;
             lastRiseMs = nowMs;
         }
         return level;

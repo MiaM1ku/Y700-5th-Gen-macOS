@@ -118,5 +118,13 @@ int main(){
     CHECK(!applySmmuIdentity(p,0x40,table,m.rd(),m.wr(),never,tx,[](uint32_t,uint32_t,uint32_t,uint32_t){}));
     CHECK(m.r[p.cb()+kCbFsr]==0x400&&m.r[p.cb()+8]==1);
   }
+  { // The owner scan follows the planned stream: another group that takes SDHC2's SID after the plan refuses every write,
+    // and USB's own live route is no conflict for it.
+    Model m;m.r[0x80c]=0x80000040;m.r[0xc0c]=4;m.r[0x1010]=kCbarStage1;m.r[0x1810]=1;
+    auto p=planSmmuIdentity(0x540,0x100000,m.rd());CHECK(!p.error&&!p.reuse);
+    Model n=m;IdentityTxn ok;CHECK(!applySmmuIdentity(p,0x540,table,n.rd(),n.wr(),never,ok,audit)&&n.r[0x80c]==0x80000040);
+    m.r[0x810]=0x80000540;m.r[0xc10]=5;IdentityTxn tx;
+    CHECK(applySmmuIdentity(p,0x540,table,m.rd(),m.wr(),never,tx,audit)&&m.writes.empty());
+  }
   std::printf("smmu_identity_host: %s\n",failures?"FAILED":"all passed (readback, unwind, ownership, bounded loan)");return failures?1:0;
 }

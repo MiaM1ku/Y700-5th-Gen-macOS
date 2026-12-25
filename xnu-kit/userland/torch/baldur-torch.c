@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // baldur-torch: the rear torch from the tablet's macOS. Talks to the Sm8750Torch kext through its IORegistry properties; the kext
 // checks the caller is an administrator and does every hardware check itself (limits, read-back, time limit, the module's faults).
-//   baldur-torch on [MA [SECONDS]]   on at MA mA (default: the 1000 mA rating) for SECONDS s (default: until turned off)
+//   baldur-torch on [MA [SECONDS]]   on at MA mA (default: the 500 mA rating) for SECONDS s (default: until turned off)
 //   baldur-torch off
 //   baldur-torch toggle
 //   baldur-torch status              (also without arguments)
@@ -90,7 +90,7 @@ int main(int argc, char **argv)
   }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Torch"));
   if (!s) {
-    fprintf(stderr, "%s: no Sm8750Torch service (boot with sm8750-torch=2)\n", prog);
+    fprintf(stderr, "%s: no Sm8750Torch service (boot with baldur-torch=2)\n", prog);
     return 2;
   }
   const int want = args.command == STATUS ? -1 : args.command == TOGGLE ? !lit(s) : args.command == ON;
@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     if (r != KERN_SUCCESS) {
       fprintf(stderr, "%s: the kext refused the request: %#x%s\n", prog, r,
               r == kIOReturnNotPrivileged ? " (not an administrator: use sudo)"
-              : r == kIOReturnUnsupported ? " (sm8750-torch=1: read-only)"
+              : r == kIOReturnUnsupported ? " (baldur-torch=1: read-only)"
               : r == kIOReturnNotReady ? " (control is not up: see the status)" : "");
       IOObjectRelease(s);
       return 1;

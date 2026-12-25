@@ -1,0 +1,38 @@
+{
+  "copyright": "Copyright © 2026 UniXNU contributors",
+  "name": "Sm8750Sdhc",
+  "bundle": "org.baldur.driver.Sm8750Sdhc",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Sdhc/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOStorageFamily": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.baldur.driver.ARMPlatformStandIn": "1.0.0"
+  },
+  "personalities": {
+    "Sm8750Sdhc": {
+      "CFBundleIdentifier": "org.baldur.driver.Sm8750Sdhc",
+      "IOClass": "Sm8750Sdhc",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Sdhc"
+    }
+  },
+  "vtable": {
+    "class": "Sm8750Sdhc",
+    "base": "IOBlockStorageDevice",
+    "base_kext": "com.apple.iokit.IOStorageFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

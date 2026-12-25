@@ -167,10 +167,6 @@ static inline bool baldur_should_swap_volume_keys(int rotDeg, bool dynamicEnable
     return (norm == 180 || norm == 270);
 }
 
-static inline int baldur_apply_volume_delta(int rawDelta, int rotDeg, bool dynamicEnabled) {
-    return baldur_should_swap_volume_keys(rotDeg, dynamicEnabled) ? -rawDelta : rawDelta;
-}
-
 // -----------------------------------------------------------------------------
 // 4. 9-Dot Pattern Geometry (Exact 8 Collinear Midpoint Auto-Insertions) & PIN
 // -----------------------------------------------------------------------------

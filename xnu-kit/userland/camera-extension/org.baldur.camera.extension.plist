@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-<!-- On-demand CoreMediaIO camera extension daemon for OnePlus Pad 2 Pro (baldur). -->
+<!-- On-demand CoreMediaIO camera extension daemon for the Lenovo Legion Tab Y700 5th Gen (baldur). -->
 <plist version="1.0">
 <dict>
   <key>EnablePressuredExit</key>

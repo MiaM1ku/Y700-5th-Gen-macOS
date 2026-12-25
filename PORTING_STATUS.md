@@ -41,4 +41,6 @@
 | **空闲省电 / S2idle** | PSCI `CPU_SUSPEND`（8 核 `ret` cpuidle 与 S2idle 休眠/唤醒均已验证）+ PDC v3.2 + RPMh | `xnu-kit/kernel/patches/`（`baldur-sm8850-s2idle`） | ✅ 正常 |
 | **音频（扬声器 / 麦克风）** | 2 × AW88461（PID `0x2308`，QUP1 SE4 `i2c4 0x34/0x37`，GPIO 36/37）+ WCD9395 SoundWire（TX `0x07630000` / RX `0x06ad0000`）+ ADSP SPF（`baldur-audio=3`，运行期加载 `/Library/Firmware/BaldurAudio/aw882xx_acf.bin`） | `BaldurAudio`（`audio` + `audio-input`） | ✅ 正常 |
 | **视频硬解** | Iris VPU 4.0 2-pipe（`0x02000000` / `0x020f0000`，4 SMMU SID，PAS 9 `vpu40_2v.mbn`，实测 4K 10-bit HEVC 解码） | `Sm8750Video` | ✅ 正常 |
+| **闪光灯 / 手电** | PMH0101 闪光灯模块（SPMI Bus 0 PPID `0x1ee`，通道 1+4，500 mA） | `Sm8750Torch` + `baldur-torch` | 🔄 待实机验证 |
+| **摄像头** | 后摄 S5KJNS（CCI0 M0 `0x56`，CSIPHY3 `0x09529000`）/ 前摄 GC08A8（CCI2 M1 `0x31`，CSIPHY2 `0x09527000`），CAMCC `0x0956d000`，CSID-lite `0x092d3000`，TFE-lite `0x092dc000`，SMMU SID `0x1c00`；MCLK 为 RPMh `C11A_E0` 经 PMK8850 GPIO1/8 输出 | `Sm8750Camera` + `BaldurCameraExtension` | 🔄 待实机验证 |
 | **诊断回传** | `firstboot.sh` 定时落盘至 LUN0 `macos_nvram` 分区 | `tools/build-baldur-project.py` | ✅ 正常 |

@@ -3,7 +3,7 @@
 // The Sm8750Torch service's interface, header only (no link dependency): the names other code uses to reach it.
 //
 // From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "Sm8750Torch"; baldur-torch):
-//   "sm8750-torch-set"      a number: the lamp current in mA (0 = off; clamped to the 1000 mA rating), or a boolean (true = on at
+//   "sm8750-torch-set"      a number: the lamp current in mA (0 = off; clamped to the 500 mA rating), or a boolean (true = on at
 //                           the rating, false = off)
 //   "sm8750-torch-seconds"  optional, with an on: the auto-off time in seconds (none by default, 32-bit seconds)
 // Published on the service: "sm8750-torch" (the level), "sm8750-torch-survey" (level 1's summary line), "sm8750-torch-state" (one line:

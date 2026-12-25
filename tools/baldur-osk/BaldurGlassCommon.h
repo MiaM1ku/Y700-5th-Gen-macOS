@@ -40,6 +40,43 @@ static inline BOOL baldurIsSystemScreenLocked(void) {
     return locked;
 }
 
+// The native lock screen hides every window of the user's session, whatever its level: only a window server space above the lock
+// screen's own absolute level (300) stays visible, which is how Notification Center appears there (400). The space is made once,
+// from SkyLight's functions looked up at run time. NO when one is missing or refuses.
+static inline BOOL baldurShowAboveLockScreen(NSArray<NSWindow *> *windows) {
+    typedef int (*MainConnectionFn)(void);
+    typedef int (*SpaceCreateFn)(int cid, int options, int flags);
+    typedef int (*SetLevelFn)(int cid, int space, int level);
+    typedef int (*ShowSpacesFn)(int cid, CFArrayRef spaces);
+    typedef int (*AddWindowsFn)(int cid, int space, CFArrayRef windows, int mask);
+    static int cid = 0, space = 0;
+    static AddWindowsFn addWindows = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (!sl) return;
+        MainConnectionFn mainConnection = (MainConnectionFn)dlsym(sl, "SLSMainConnectionID");
+        SpaceCreateFn create = (SpaceCreateFn)dlsym(sl, "SLSSpaceCreate");
+        SetLevelFn setLevel = (SetLevelFn)dlsym(sl, "SLSSpaceSetAbsoluteLevel");
+        ShowSpacesFn show = (ShowSpacesFn)dlsym(sl, "SLSShowSpaces");
+        AddWindowsFn add = (AddWindowsFn)dlsym(sl, "SLSSpaceAddWindowsAndRemoveFromSpaces");
+        if (!mainConnection || !create || !setLevel || !show || !add) return;
+        cid = mainConnection();
+        space = create(cid, 1, 0);
+        if (!space) return;
+        setLevel(cid, space, 400);
+        show(cid, (__bridge CFArrayRef)@[ @(space) ]);
+        addWindows = add;
+    });
+    if (!addWindows) return NO;
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    for (NSWindow *w in windows) {
+        if (w.windowNumber > 0) [ids addObject:@(w.windowNumber)];
+    }
+    if (ids.count) addWindows(cid, space, (__bridge CFArrayRef)ids, 7);
+    return YES;
+}
+
 // Zero-extra-link-flag check for macOS Secure Event Input (password dialogs / sudo / Keychain sheets)
 static inline BOOL baldurIsSecureEventInputEnabled(void) {
     typedef Boolean (*BaldurIsSecureFn)(void);

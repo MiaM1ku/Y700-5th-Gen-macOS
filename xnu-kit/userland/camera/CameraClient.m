@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "CameraClient.h"
+#include "CameraOrientation.h"
 #include "CameraPreview.h"
 _Static_assert(sizeof(Sm8750CameraLiveFrame)==72, "Camera response ABI");
 _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Camera request ABI");
@@ -43,7 +44,7 @@ _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveRe
         uint8_t *rgb = malloc(pixels * 3), *bgra = malloc(pixels * 4);
         Sm8750IspStats stats = {0};
         if (work && rgb && bgra && !baldurPreview((const uint8_t *)(uintptr_t)(_ring + offset), f.width, f.height,
-              f.stride, f.bayer, f.black, 1, work, rgb, bgra, &stats)) {
+              f.stride, f.bayer, f.black, 1, baldurCameraRotate180(0), work, rgb, bgra, &stats)) {
             image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
                   bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
                   bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:w*4 bitsPerPixel:32];

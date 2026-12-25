@@ -21,11 +21,12 @@ def build(work):
     driver = source.parents[1] / 'drivers/soc/camera'
     work.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
+    arch = os.environ.get('ARCH', 'arm64e')
 
     obj = work / 'BaldurCameraExtension.o'
-    flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3',
+    flags = ['-target', f'{arch}-apple-macos14.0', '-isysroot', sdk, '-O3',
              '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
-             '-I', str(source), '-I', str(driver)]
+             '-I', str(source), '-I', str(driver), '-I', str(source.parent / 'camera')]
     subprocess.run([cc, *flags, '-c', str(source / 'BaldurCameraExtension.m'), '-o', str(obj)], check=True)
 
     root = work / 'install'
@@ -36,7 +37,7 @@ def build(work):
     macos_dir.mkdir(parents=True, exist_ok=True)
     binary = macos_dir / EXEC_NAME
 
-    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+    subprocess.run([ld, '-arch', arch, '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', str(binary), str(obj),
                     '-framework', 'CoreMediaIO', '-framework', 'CoreMedia',
                     '-framework', 'CoreVideo',
@@ -54,7 +55,7 @@ def build(work):
         'CFBundlePackageType': 'SYSX',
         'CFBundleSupportedPlatforms': ['MacOSX'],
         'LSMinimumSystemVersion': '14.0',
-        'NSSystemExtensionUsageDescription': 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
+        'NSSystemExtensionUsageDescription': 'Provides the built-in cameras of the Lenovo Legion Tab Y700 (5th Gen).',
         'CMIOExtension': {
             'CMIOExtensionMachServiceName': BUNDLE_ID,
         },

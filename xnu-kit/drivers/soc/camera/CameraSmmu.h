@@ -175,7 +175,7 @@ inline Release releaseRoute(const RoutePlan &p, Read rd, Write wr, Expired expir
   return out;
 }
 
-// Whether level 3 may write an SMMU word: the group and bank the plan chose, the global TLB invalidate and its sync.
+// Whether the stream may write an SMMU word: the group and bank the plan chose, the global TLB invalidate and its sync.
 inline bool smmuWritable(const RoutePlan &p, uint32_t off)
 {
   if (p.route != Route::window) return false;

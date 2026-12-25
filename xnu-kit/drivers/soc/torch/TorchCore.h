@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Torch's portable part: the SPMI write channel, the survey of the PM8550 flash module, the only writes the driver makes (an
+// Sm8750Torch's portable part: the survey of the PMH0101 flash module, the only writes the driver makes (an
 // allowlist of that peripheral's registers, each written read-modify-write under its mask and read back), the torch on/off
 // sequences, and the guard that turns it off (a requested time limit, the module's own fault and over-temperature bits, a lost
 // or unreadable state). No I/O of its own: reads and writes go through a Bus the kext or the host test gives.
@@ -14,30 +14,8 @@
 #include <string.h>
 #endif
 #include "FlashHw.h"
-#include "Sm8750Spmi.h"   // the SPMI lock and the transactions every kext shares
 
 namespace sm8750torch {
-
-// ------------------------------------------------------------------------------------------------- the SPMI write channel
-// The write channel of one APID: its 0x20 bytes at chnls + 0x1000 * APID (the kext maps that one page and nothing else of the
-// channel window). rd/wr take an offset into the channel.
-struct ChnlIo {
-  void *ctx;
-  uint32_t (*rd)(void *ctx, uint32_t offset);
-  void (*wr)(void *ctx, uint32_t offset, uint32_t value);
-  void (*delayUs)(void *ctx, unsigned us);
-};
-
-enum class WriteResult : uint8_t { ok, error, timeout };
-
-// One register write of one byte (spmi-pmic-arb v7: the data first, then the command; status bit 0 done, bits 1-3 failure): the
-// transaction is Sm8750Spmi.h's, under the SPMI lock every kext shares.
-inline WriteResult spmiWriteByte(const ChnlIo &io, uint8_t reg, uint8_t value, uint32_t *status = nullptr)
-{
-  return WriteResult(uint8_t(sm8750spmi::write([&](uint32_t off) { return io.rd(io.ctx, off); },
-                                               [&](uint32_t off, uint32_t v) { io.wr(io.ctx, off, v); },
-                                               [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, &value, 1, status)));
-}
 
 // ------------------------------------------------------------------------------------------------------------- the bus
 // read: bytes (1..8) from reg over the observer channel; write: one byte over the owner channel (null at level 1).
@@ -71,7 +49,7 @@ struct Survey {
   // The four-channel decode (meaningful with fourChannel).
   bool moduleEn() const { return reg[kRegModuleEn] & kModuleEnBit; }
   uint8_t chanEn() const { return reg[kRegChanEn] & 0x0f; }
-  bool lit() const { return moduleEn() && (chanEn() & kSm8750ChannelMask); }
+  bool lit() const { return moduleEn() && (chanEn() & kLampChannelMask); }
   ChannelView channel(unsigned ch) const
   {
     ChannelView v;
@@ -82,7 +60,7 @@ struct Survey {
     v.on = chanEn() & (1u << ch);
     return v;
   }
-  Faults faults() const { return decodeFaults(reg[kRegStatus1], reg[kRegStatus2], reg[kRegStatus3], kSm8750ChannelMask); }
+  Faults faults() const { return decodeFaults(reg[kRegStatus1], reg[kRegStatus2], reg[kRegStatus3], kLampChannelMask); }
 };
 
 inline Survey survey(const Bus &bus, bool stopOnFailure = false)
@@ -122,8 +100,8 @@ inline Survey survey(const Bus &bus, bool stopOnFailure = false)
 }
 
 // Why level 2 must not write, or nullptr. ownerEe: the owner of the flash APID (cnfg); the arbiter drops another EE's writes.
-// channels: the channels this driver drives (kSm8750ChannelMask normally; the probe may name another pair).
-inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe, uint8_t channels = kSm8750ChannelMask)
+// channels: the channels this driver drives (kLampChannelMask normally; the probe may name another pair).
+inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe, uint8_t channels = kLampChannelMask)
 {
   if (apid < 0) return "the flash module's PPID 0x1ee is not in the SPMI arbiter's APID map";
   if (ownerEe != 0) return "the flash APID belongs to another execution environment (owner EE is not 0): the arbiter refuses our writes";
@@ -137,7 +115,6 @@ inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe, uin
 
 // ----------------------------------------------------------------------------------------------- level 2: the writes
 // Every register level 2 may write and the bits it may change in it. Nothing else is ever written (Controller::put refuses).
-// All four sinks are wired in two pairs on this board.
 struct Writable {
   uint8_t reg, mask;
 };
@@ -177,9 +154,9 @@ inline void formatFaults(const Faults &f, char *out, unsigned size)
 }
 
 constexpr unsigned kDefaultLevel = 0;
-// sm8750-baldur.dts: two LED pairs, led-max-microamp 500000 each. An on without its own current lights the full rating; torch mode
+// baldur-haptics-flash.dtsi: one LED, led-max-microamp 500000. An on without its own current lights the full rating; torch mode
 // has no safety timer (Linux qcom-flash-led sets none either), so a request without a duration stays on until turned off.
-constexpr unsigned kHardMaxMa = kFactoryTorchMaxMa;
+constexpr unsigned kHardMaxMa = kLampTorchMaxMa;
 constexpr unsigned kOnMa = kHardMaxMa;
 // leds-qcom-flash.c: the lowest over-temperature thresholds of the four-channel module (OTST1 3 on revision 0x01, else 0; OTST2
 // 0) and the total current allowed when the module reports OTST1 or OTST2 at them.
@@ -252,7 +229,7 @@ class Controller {
  public:
   // Torch on at itarget over the channels of mask (one bit a channel, baldur's pair by default), with Linux's torch settings:
   // software strobe, 5 mA steps, no safety timer, the clamp set for maxMa. Stops at the first failure; the caller runs off().
-  StepResult on(uint8_t itarget, uint8_t clamp, uint8_t mask = kSm8750ChannelMask)
+  StepResult on(uint8_t itarget, uint8_t clamp, uint8_t mask = kLampChannelMask)
   {
     StepResult r;
     if (!allowChannels(r, mask)) return r;
@@ -293,7 +270,7 @@ class Controller {
   }
 
   // Torch off: channels, module, current to the lowest step. Every step is tried even after a failure.
-  StepResult off(uint8_t mask = kSm8750ChannelMask)
+  StepResult off(uint8_t mask = kLampChannelMask)
   {
     StepResult r;
     if (!allowChannels(r, mask)) return r;
@@ -360,7 +337,7 @@ class Controller {
     unsigned channels = 0;
     for (unsigned ch = 0; ch < kChannels4ch; ++ch) channels += (mask >> ch) & 1u;
     // Keep the pair's per-channel ceiling even when a single channel is selected.
-    if (channels < kSm8750Channels) channels = kSm8750Channels;
+    if (channels < kLampChannels) channels = kLampChannels;
     return uint8_t(maxMa * 1000 / (channels * stepUa) - 1);
   }
 
@@ -381,7 +358,7 @@ class Controller {
     return false;
   }
   Bus bus_;
-  static constexpr uint8_t channels_ = kSm8750ChannelMask;
+  static constexpr uint8_t channels_ = kLampChannelMask;
   uint8_t cache_[256] = {};
   bool known_[256] = {};
 };
@@ -419,9 +396,9 @@ inline Reason supplyFault(uint8_t status2)
   return Reason::none;
 }
 
-// The module's own protection decides: a known trip takes precedence over unreadable fields. An open channel is not a trip:
-// baldur's second LED (<2 3>) reads open with the real-time fault bit set while lit under Linux, which reads only the short bits.
-inline Reason judge(const Controller::Live &l, unsigned &unreadable, uint8_t mask = kSm8750ChannelMask)
+// The module's own protection decides: a known trip takes precedence over unreadable fields. An open channel is not a trip: Linux
+// reads only the short-circuit bits.
+inline Reason judge(const Controller::Live &l, unsigned &unreadable, uint8_t mask = kLampChannelMask)
 {
   if (l.statusOk) {
     const Reason supply = supplyFault(l.status2);
@@ -464,7 +441,7 @@ class Torch {
     if (!s.moduleEn() && !s.chanEn()) return {};
     if (operational()) return turnOff(nowMs, Reason::bootFoundOn);
     // Startup may finish surveying while the power callback has control blocked.
-    mask_ = kSm8750ChannelMask;
+    mask_ = kLampChannelMask;
     lastReason_ = Reason::bootFoundOn;
     return {};
   }
@@ -494,7 +471,7 @@ class Torch {
       return o;
     }
     const uint8_t itarget = itargetForMa(clampMa(ma, o.ceilingMa));
-    mask_ = kSm8750ChannelMask;
+    mask_ = kLampChannelMask;
     o.steps = ctl_.on(itarget, clampForMa(kHardMaxMa));
     o.steps.writes += derate.writes;
     o.steps.readbacks += derate.readbacks;
@@ -549,7 +526,7 @@ class Torch {
   Outcome turnOff(uint64_t, Reason why)
   {
     Outcome o;
-    if (!mask_) mask_ = kSm8750ChannelMask;
+    if (!mask_) mask_ = kLampChannelMask;
     o.steps = ctl_.off(mask_);
     if (!o.steps.ok) {
       const StepResult first = o.steps;
@@ -586,9 +563,9 @@ class Torch {
   {
     if (lit_ && deadlineMs_ != UINT64_MAX) {
       const uint64_t left = deadlineMs_ > nowMs ? (deadlineMs_ - nowMs + 999) / 1000 : 0;
-      snprintf(out, size, "on %u mA (4 x %u mA, itarget %u), off in %llu s", ma_, ma_ / 4, itarget_, (unsigned long long)left);
+      snprintf(out, size, "on %u mA (2 x %u mA, itarget %u), off in %llu s", ma_, ma_ / kLampChannels, itarget_, (unsigned long long)left);
     } else if (lit_) {
-      snprintf(out, size, "on %u mA (4 x %u mA, itarget %u)", ma_, ma_ / 4, itarget_);
+      snprintf(out, size, "on %u mA (2 x %u mA, itarget %u)", ma_, ma_ / kLampChannels, itarget_);
     } else if (needsOff()) {
       snprintf(out, size, "off unconfirmed (%s)", reasonName(lastReason_));
     } else if (lastReason_ == Reason::none) {

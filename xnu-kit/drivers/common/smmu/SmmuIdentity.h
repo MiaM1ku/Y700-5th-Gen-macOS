@@ -19,6 +19,7 @@ constexpr uint32_t kSctlrIdentity=0x1027, kSctlrRequired=0x27, kCbarStage1=0x1f3
   kFsrFaults=0xc00001fe, kS2crFields=0x300ff;
 struct IdentityPlan {
   unsigned groups=0,banks=0,pages=0,slot=~0u,bank=~0u,asid=0;
+  uint16_t stream=0;
   bool reuse=false;
   uint32_t smr=0,s2cr=0,idr0=0,idr1=0,idr2=0,scr0=0;
   uint32_t baseline[12]={};
@@ -33,7 +34,7 @@ inline bool identityCovers(uint32_t smr,uint16_t stream) {
   return ((smr^stream)&0x7fff&~((smr>>16)&0x7fff))==0;
 }
 // Fingerprint/revalidation is a detectable no-competition precondition, not a
-// cross-kext atomic lock. SID 0x40 itself has exactly one initializer (Sm8750Dwc3).
+// cross-kext atomic lock. Each stream has exactly one initializer (0x40: Sm8750Dwc3, 0x540: Sm8750Sdhc).
 template<class Read> const char *identityOwners(const IdentityPlan &p, Read rd, uint64_t &stamp) {
   stamp=1469598103934665603ull;
   auto mix=[&](uint32_t v){stamp=(stamp^v)*1099511628211ull;};
@@ -41,7 +42,7 @@ template<class Read> const char *identityOwners(const IdentityPlan &p, Read rd, 
     if(i==p.slot) continue;
     const uint32_t smr=rd(0x800+4*i),s2cr=rd(0xc00+4*i);
     mix(smr);mix(s2cr);
-    if((smr&0x80000000u) && (identityCovers(smr,0x40) || (s2cr&kS2crFields)==p.bank))
+    if((smr&0x80000000u) && (identityCovers(smr,p.stream) || (s2cr&kS2crFields)==p.bank))
       return "SID or bank acquired another owner";
   }
   for(unsigned b=0;b<p.banks;++b) {
@@ -56,7 +57,7 @@ template<class Read> const char *identityOwners(const IdentityPlan &p, Read rd, 
 }
 template<class Read> IdentityPlan planSmmuIdentity(uint16_t stream,uint64_t bytes,Read rd) {
   IdentityPlan p;
-  p.scr0=rd(0);p.idr0=rd(0x20);p.idr1=rd(0x24);p.idr2=rd(0x28);
+  p.stream=stream;p.scr0=rd(0);p.idr0=rd(0x20);p.idr1=rd(0x24);p.idr2=rd(0x28);
   if(!(p.idr0&(1u<<30)) || !(p.idr2&(1u<<12)) || (p.scr0&8)) {p.error="unsupported S1/4K/stream layout";return p;}
   // The entire 36-bit identity window must be reachable at input and output.
   if((p.idr2&15)<1 || ((p.idr2>>4)&15)<1 || ((p.idr2>>8)&15)<1) {p.error="identity window needs IAS/OAS/UBS >=36";return p;}

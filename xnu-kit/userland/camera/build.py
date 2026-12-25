@@ -18,7 +18,8 @@ def build(output):
     driver = source.parents[1] / 'drivers/soc/camera'
     output.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
-    flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
+    arch = os.environ.get('ARCH', 'arm64e')
+    flags = ['-target', f'{arch}-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
              '-fobjc-arc', '-fblocks', '-I', str(driver)]
     for name in ('CameraClient', 'main', 'App'):
         subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
@@ -35,7 +36,7 @@ def build(output):
     entitlement.write_bytes(plistlib.dumps({'org.baldur.camera.client': True}))
     for entry, binary, identifier in [('main', cli, 'org.unixnu.baldur-camera'),
                                       ('App', app / 'MacOS/BaldurCamera', 'org.unixnu.BaldurCamera')]:
-        subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,
+        subprocess.run([ld, '-arch', arch, '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,
                         '-o', str(binary), str(output / 'CameraClient.o'), str(output / (entry + '.o')),
                         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
                         '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)

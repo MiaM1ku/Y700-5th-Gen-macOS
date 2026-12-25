@@ -25,7 +25,7 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
            'Sm8750Bluetooth', 'BaldurAdsp', 'BaldurAudio', 'BaldurAudioOutput', 'BaldurPower', 'BaldurPump', 'BaldurPenCharger',
            'BaldurBacklight',
            'BaldurKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
-           'Sm8750Dp', 'Sm8750Camera')
+           'Sm8750Dp', 'Sm8750Camera', 'Sm8750Sdhc')
 
 
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'

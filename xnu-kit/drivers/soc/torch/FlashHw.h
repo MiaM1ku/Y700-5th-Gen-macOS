@@ -1,6 +1,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PM8550 register model. Board wiring: sm8750-baldur.dts, baldur-v0.12.2.
+// The four-channel flash module (Linux leds-qcom-flash.c mvflash_4ch_regs; PMH0101 on baldur). Board wiring: live-fdt.dtb
+// led-controller@ee00 and tb323fu-linux baldur-haptics-flash.dtsi.
 #ifndef SM8750_TORCH_FLASH_HW_H
 #define SM8750_TORCH_FLASH_HW_H
 #include <stdint.h>
@@ -8,26 +9,14 @@
 namespace sm8750torch {
 
 // ---------------------------------------------------------------------------------------------------- where the module is
-#ifdef KERNEL
-inline uint32_t kSid, kBase;
-inline uint16_t kPpid;
-inline uint64_t kSpmiChnls;
-#else
-constexpr uint32_t kSid = 1;              // PM8550 (pmic@1)
-constexpr uint32_t kBase = 0xee00;        // led-controller@ee00
-constexpr uint16_t kPpid = uint16_t(kSid << 8 | kBase >> 8);   // 0x1ee: the APID map's key
-constexpr uint64_t kSpmiChnls = 0x0c500000;                    // the write channels, 0x1000 per APID
-#endif
-constexpr uint32_t kChnlStride = 0x1000, kChnlCmd = 0x00, kChnlStatus = 0x08, kChnlWdata0 = 0x10;
-constexpr uint32_t kOpExtWriteL = 0;      // command = opcode << 27 | register << 4 | (bytes - 1)
-constexpr uint32_t kStatusDone = 1u << 0, kStatusErrors = 0xeu;   // bits 1-3: failure, denied, dropped
+constexpr uint16_t kPpid = 0x1ee;   // SPMI bus 0, PMH0101 (SID 1), led-controller@ee00
 
 // ---------------------------------------------------------------------------------------------- identity (all variants)
 constexpr uint8_t kRegRevision = 0x00, kRegType = 0x04, kRegSubtype = 0x05;
 constexpr uint8_t kTypeFlash = 0x18;
 constexpr uint8_t kSubtype4ch = 0x07, kSubtype3chPm8150 = 0x04, kSubtype3chPmi8998 = 0x03;
 
-// ----------------------------------------------------------------------------------- the four-channel layout (PM8550)
+// ----------------------------------------------------------------------------------- the four-channel layout
 constexpr uint8_t kRegStatus1 = 0x06;     // per channel two bits from 2 * channel: first short circuit, second open
 constexpr uint8_t kRegStatus2 = 0x07;     // module faults, bits below
 constexpr uint8_t kRegStatus3 = 0x09;     // per channel: bit 2 * channel = the safety timer expired
@@ -58,31 +47,26 @@ constexpr uint8_t kSts2Current = kSts2BclIbat | kSts2BobIlimS1 | kSts2BobIlimS2;
 constexpr uint8_t kSts2Voltage = kSts2VphLow;
 
 // --------------------------------------------------------------------------------------------------------- baldur's wiring
-constexpr uint8_t kSm8750ChannelMask = 0x0f;          // led-sources <1 4> and <2 3>
-constexpr unsigned kSm8750Channels = 4;
+// One white LED on led-sources <1 4>. The vendor tree's second LED (<2 3>) is not fitted: driving it lights nothing.
+constexpr uint8_t kLampChannelMask = 0x09;
+constexpr unsigned kLampChannels = 2;
 constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
-constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
-constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
-constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
-constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 10: one step on each channel
-
-// The two other channels' bits of a register that holds one bit per channel.
-constexpr uint8_t kPair0Mask = 0x09, kPair1Mask = 0x06;
-constexpr uint8_t kOtherChannelMask = 0x0f & uint8_t(~kSm8750ChannelMask);
+constexpr unsigned kLampTorchMaxMa = 500;            // led-max-microamp 500000
+constexpr unsigned kTorchMinMa = kLampChannels * kTorchStepUa / 1000;   // 10: one step on each channel
 
 // ITARGET for a total lamp current split over baldur's two channels (Linux's rounding: the per-channel current + 1 uA, divided
 // by the step, minus one; at least 0). 50 mA -> 4 (25 mA a channel), 100 mA -> 9 (50 mA).
 constexpr uint8_t itargetForMa(unsigned totalMa)
 {
-  const unsigned perUa = totalMa * 1000 / kSm8750Channels + 1;
+  const unsigned perUa = totalMa * 1000 / kLampChannels + 1;
   return perUa > kTorchStepUa ? uint8_t(perUa / kTorchStepUa - 1) : uint8_t(0);
 }
 // The lamp current an ITARGET gives with both channels on (torch steps).
-constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kSm8750Channels; }
+constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kLampChannels; }
 // Linux's clamp for a lamp limit: the per-channel limit in torch steps, minus one (9 for 100 mA).
 constexpr uint8_t clampForMa(unsigned totalMa)
 {
-  const unsigned steps = totalMa * 1000 / kSm8750Channels / kTorchStepUa;
+  const unsigned steps = totalMa * 1000 / kLampChannels / kTorchStepUa;
   return steps ? uint8_t(steps - 1) : uint8_t(0);
 }
 
@@ -138,5 +122,5 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
 }  // namespace sm8750torch
 #endif
 
-static_assert(sm8750torch::itargetForMa(400) == 19, "four 100 mA channels");
-static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");
+static_assert(sm8750torch::itargetForMa(400) == 39, "two 200 mA channels");
+static_assert(sm8750torch::clampForMa(500) == 49, "two 250 mA channels");

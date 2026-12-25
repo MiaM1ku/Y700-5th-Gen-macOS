@@ -1,6 +1,8 @@
 # 更新日志 (Changelog)
 
-## [Unreleased]
+## [v0.2.6] - 2026-12-25
+
+> 本版改动通过了宿主测试与镜像打包校验，**尚未完成实机验证**。启动异常时重启即回退 Android，刷回 v0.2.5 的 ESP 即可恢复。
 
 ### 待实机验证
 - **每台设备独立的 Wi-Fi / 蓝牙地址 (`BaldurUnitSeed.h`)**：此前所有设备共用镜像内置的 `02:50:49:41:4e:01/02`，同一局域网内会冲突。现由 `macos` 分区的随机 GUID 派生本地管理地址，重刷 ESP 与系统盘后保持不变，重新分区后才会改变。升级后路由器会把平板识别为新设备，蓝牙外设可能需要重新配对。
@@ -9,7 +11,18 @@
 - **待机功耗**：默认开启 Wi-Fi 省电（`sm8750-wifi-ps=1`，可用 `machdep.sm8750_wifi_ps` 切换）；未接 USB 设备时次级中断轮询由 20 ms 放宽到 100 ms。`pack-baldur-esp.py --gpu-ifpc` 可打包开启 GPU 帧间断电的测试镜像。
 - **横屏开机卡在加载 (`sm8750-rotated`)**：登录未完成或屏幕休眠时若平板处于横屏，旋屏守护进程会每 1 ms 重试一次并持续请求 WindowServer（宿主复现：10 秒约 9400 次，竖屏为 1 次）。现改为 500 ms 重试；登录完成 3 秒后才开始自动旋转，且首次旋转不加黑场过渡。
 - **系统盘大小与 ESP 不一致时卡进度条 (`NativeRamBlock`)**：ESP 固定记录 128 GiB，若 `macos` 分区内的系统盘按其他大小制作，内核会拒绝挂载。现改为以分区内 `SHNGDATA` 头记录的大小为准（校验头部 CRC、种子摘要与分区容量后采用），同一份 ESP 可用于不同大小的系统盘。分区小于系统盘所需空间时仍无法启动，`baldur-partition.sh` 现会直接拒绝小于 129 GiB 的设置。
+- **移除附加音量条 (`baldur-osk`)**：原生音量指示显示正常，去掉重复的顶部音量条。同时移除其改写系统音量的逻辑：它从固定的 50% 起算，会覆盖原生调节的结果。动态音量键换向保留。
+- **电源键只开关屏幕 (`BaldurButtons` + `baldur-osk`)**：此前短按直接整机休眠，且启动参数残留测试用的 `sm8750-sleep-max=15`，休眠 15 秒后会自行亮屏。现在按一下立即熄屏、再按一下立即亮屏，熄屏期间 macOS 继续运行；熄屏满 5 分钟且没有应用要求保持唤醒（播放、下载等）时才进入 S2idle。已移除 15 秒自动唤醒，并在休眠中每 500 ms 兜底读取一次电源键（按住即可唤醒）。
+- **锁屏界面虚拟键盘丢失 (`baldur-osk`)**：系统锁屏会隐藏用户会话的所有窗口，仅提高窗口层级无效，现将键盘放入锁屏之上的 SkyLight 空间；同时修复触控锁屏与系统锁屏叠加时键盘被禁止弹出、息屏时淡入动画中断导致键盘透明的问题。
+- **CPU 瞬时热点不再长时间压频 (`Sm8750Thermal`)**：实机日志中结温 56 °C 时大核上限仍只有 2438 MHz，原因是单个传感器的一次尖峰会让上限骤降十余档，再逐档缓慢恢复。现在低于 100 °C 时每 100 ms 最多降 2 档，并按温度余量每 200 ms 恢复 1 / 2 / 4 档；100 °C 以上立即降频、105 °C 降到最低频与关机保护不变。
+- **闪光灯 / 手电 (`Sm8750Torch`)**：适配 PMH0101 闪光灯模块（SPMI Bus 0 `0x1ee`，通道 1+4，最大 500 mA）与 SPMI v8；写入前校验 `owner == 0` 并通过写通道只读比对 `TYPE/SUBTYPE`。`sudo /opt/baldur/bin/baldur-torch on [mA [秒]] | off | toggle | status`，启动参数 `baldur-torch=2`。
+- **前后摄像头 (`Sm8750Camera`)**：新增 SM8850 CAMSS 实时取流：后摄 S5KJNS（CCI0 / CSIPHY3）与前摄 GC08A8（CCI2 / CSIPHY2），RAW10 经 CSID-lite + TFE-lite 写入受 SMMU 限定的双缓冲，内核 2×2 同色合并后输出 2040×1536 / 1632×1224 @ 30 fps，并注册为系统摄像头「Front Camera」「Back Camera」。启动参数 `baldur-camera=1`；诊断命令 `sudo /opt/baldur/bin/baldur-camera --probe`。后摄暂为固定焦点，两个摄像头不能同时使用，竖屏下画面方向不正确。
+- **microSD 读卡器，只读 (`Sm8750Sdhc`)**：新增 SDHC2 驱动，支持 SDSC / SDHC / SDXC 卡的热插拔、弹出与休眠后恢复，1.8 V 信号下以 100 MHz 运行（理论约 50 MB/s）。本版本不会向卡写入任何数据；exFAT / FAT32 能否挂载待实机确认。去掉启动参数 `baldur-sdhc=1` 可关闭。
 - **诊断**：新增 `skin-limited-ms` / `junction-limited-ms` / `quiet-max-mC`，用于区分温控降频与调速器未升频。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+- 单独关闭新驱动：从 `tools/pack-baldur-esp.py` 去掉 `baldur-torch=2`、`baldur-camera=1` 或 `baldur-sdhc=1` 后重新打包。
 
 ## [v0.2.5] - 2026-12-24
 

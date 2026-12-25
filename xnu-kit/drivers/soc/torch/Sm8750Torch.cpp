@@ -1,17 +1,15 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Torch: the rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired LED pairs together). Facts and
-// sources: FlashHw.h.
-//   sm8750-torch=1  a read-only survey of the SPMI arbiter and the flash module, logged; the only store is the SPMI observer
-//                   channel's read command.
-//   sm8750-torch=2  the survey, then torch control: writes only to that peripheral, only TorchCore.h's allowlisted registers,
+// Sm8750Torch: the rear torch (the PMH0101 flash LED module at SPMI bus 0 SID 1 0xee00, one white LED on channels 1 and 4). Facts
+// and sources: FlashHw.h; the arbiter: Sm8850Spmi.h.
+//   baldur-torch=1  a read-only survey of the flash module, logged; the only store is the SPMI observer channel's read command.
+//   baldur-torch=2  the survey, then torch control: writes only to that peripheral, only TorchCore.h's allowlisted registers,
 //                   each read back; off on the module's own fault and over-temperature bits, a requested time limit, system
 //                   sleep and shutdown. Control: an administrator's IORegistry property or another driver's callPlatformFunction
 //                   (Sm8750TorchClient.h).
-// With sm8750-torch omitted or 0 the driver declines in probe() and maps nothing.
+// With baldur-torch omitted or 0 the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
-#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
@@ -23,11 +21,9 @@
 #include <stdarg.h>
 #include <Sm8750PowerContract.h>
 #include "TorchSpmi.h"
-#include <libkern/c++/OSData.h>
 #include "Sm8750TorchClient.h"
 
 using namespace sm8750torch;
-using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -50,7 +46,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("sm8750-torch", kDefaultLevel);
+  gArgs.level = bootArg("baldur-torch", kDefaultLevel);
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -83,44 +79,43 @@ inline uint32_t rd32(uintptr_t a)
 }
 inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
 
-// ------------------------------------------------------------------------------------------------------------ SPMI windows
-struct Region {
+// ---------------------------------------------------------------------------------------------------------------- SPMI pages
+// The arbiter's pages, mapped as they are first used: core, bus 0's map and owner table while the APID is looked for, then the flash
+// module's own observer and owner channel pages. A page that does not map reads as all ones, which no check accepts.
+struct Page {
+  uint64_t pa;
   IOMemoryMap *map;
   uintptr_t va;
 };
-Region gCore, gCnfg, gObsv, gChnl;
+Page gPages[24];
+unsigned gPageCount;
 
-bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
+uintptr_t pageVa(uint64_t pa)
 {
-  if (r.va) return true;
-  const uint64_t base = pa & ~0xfffull, length = ((pa + bytes + 0xfff) & ~0xfffull) - base;
-  IODeviceMemory *m = IODeviceMemory::withRange(base, length);
-  r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  const uint64_t base = pa & ~0xfffull;
+  for (unsigned i = 0; i < gPageCount; ++i)
+    if (gPages[i].pa == base) return gPages[i].va + uintptr_t(pa - base);
+  if (gPageCount == sizeof gPages / sizeof gPages[0]) return 0;
+  IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
+  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   if (m) m->release();
-  r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
-  return r.va != 0;
+  if (!map) return 0;
+  gPages[gPageCount++] = {base, map, uintptr_t(map->getVirtualAddress())};
+  return uintptr_t(map->getVirtualAddress()) + uintptr_t(pa - base);
 }
-void unmapRegion(Region &r)
+uint32_t ioRd(void *, uint64_t pa)
 {
-  if (r.map) r.map->release();
-  r = {};
+  const uintptr_t va = pageVa(pa);
+  return va ? rd32(va) : 0xffffffffu;
 }
-
-uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
-uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
-// The observer channel's command word (a read request). No PMIC register is written through it.
-void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w) + offset, value); }
+void ioWr(void *, uint64_t pa, uint32_t value)
+{
+  if (const uintptr_t va = pageVa(pa)) wr32(va, value);
+}
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-
-// The flash APID's owner channel (level 2): the one page mapped, the only PMIC write path of this driver.
-uint32_t chRd(void *, uint32_t offset) { return rd32(gChnl.va + offset); }
-void chWr(void *, uint32_t offset, uint32_t value) { wr32(gChnl.va + offset, value); }
-const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
+const sm8850spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
 SpmiPort gPort;
-sm8750power::Arbiter gArbiter;
-sm8750power::Apid gApid;
 Survey gSurvey;
 
 // ------------------------------------------------------------------------------------------------------ the control state
@@ -164,7 +159,7 @@ void reportSurvey(const Survey &s)
     const ChannelView v = s.channel(ch);
     const unsigned ua = v.ua();
     note("flash ch%u%s: itarget %u (%u.%u mA in %s steps) strobe %02x (%s) timer %02x (%s)%s", ch,
-         (kSm8750ChannelMask & (1u << ch)) ? " (baldur's lamp)" : " (not wired on baldur)", v.itarget, ua / 1000, ua % 1000 / 100,
+         (kLampChannelMask & (1u << ch)) ? " (the lamp)" : " (no LED)", v.itarget, ua / 1000, ua % 1000 / 100,
          v.torchSteps ? "5 mA" : "12.5 mA", v.strobe, strobeName(v.strobe), v.timer,
          (v.timer & kTimerEnable) ? "safety timer on" : "safety timer off", v.on ? ", ON" : "");
   }
@@ -178,12 +173,12 @@ void reportSurvey(const Survey &s)
 void summary(const Survey &s, const char *refusal, char *out, unsigned size)
 {
   if (!s.flash) {
-    snprintf(out, size, "no flash module at 0x1ee (APID %d, type %02x)", gApid.apid, s.type);
+    snprintf(out, size, "no flash module at 0x1ee (APID %d, type %02x)", gPort.pmic.apid, s.type);
     return;
   }
-  snprintf(out, size, "%s rev %02x %s; APID %d owner EE %u; ch0/ch1 itarget %u/%u ires %02x clamp %u; status %02x %02x %02x; %s",
-           s.fourChannel ? "4ch" : "other", s.revision, s.lit() ? "LIT" : s.moduleEn() ? "module-on" : "off", gApid.apid, gApid.owner,
-           s.reg[kRegItarget0] & kItargetMask, s.reg[kRegItarget0 + 1] & kItargetMask, s.reg[kRegIres] & 0x0f,
+  snprintf(out, size, "%s rev %02x %s; APID %d owner EE %u; ch1/ch4 itarget %u/%u ires %02x clamp %u; status %02x %02x %02x; %s",
+           s.fourChannel ? "4ch" : "other", s.revision, s.lit() ? "LIT" : s.moduleEn() ? "module-on" : "off", gPort.pmic.apid, gPort.pmic.owner,
+           s.reg[kRegItarget0] & kItargetMask, s.reg[kRegItarget0 + 3] & kItargetMask, s.reg[kRegIres] & 0x0f,
            s.reg[kRegTorchClamp] & kClampMask, s.reg[kRegStatus1], s.reg[kRegStatus2], s.reg[kRegStatus3],
            refusal ? "not writable" : "writable");
 }
@@ -196,8 +191,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     return;
   }
   if (o.lit) {
-    note("on: %u mA (4 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
-         o.ma, o.ma / 4, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
+    note("on: %u mA (2 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
+         o.ma, o.ma / kLampChannels, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
     if (askedMa && askedMa != o.ma)
       note("on: %u mA asked, %u mA set (the limit is %u mA%s, 5 mA steps a channel)", askedMa, o.ma, o.ceilingMa,
@@ -241,6 +236,7 @@ class Sm8750Torch : public IOService {
   OSDeclareDefaultStructors(Sm8750Torch)
   void run();
   void serve();
+  void fail(const char *why);
   void offNow(Reason why, const char *what);
   static void thread(void *self, wait_result_t);
 
@@ -266,27 +262,9 @@ IOService *Sm8750Torch::probe(IOService *provider, SInt32 *score)
 bool Sm8750Torch::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  IORegistryEntry *board = IORegistryEntry::fromPath("/chosen/baldur-torch", gIODTPlane);
-  if (!board) return false;
-  auto read = [&](const char *name, uint64_t &value) {
-    auto *data = OSDynamicCast(OSData, board->getProperty(name));
-    if (!data || data->getLength() != 8) return false;
-    const uint8_t *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
-    value = 0;
-    for (unsigned i = 0; i < 8; ++i) value |= uint64_t(b[i]) << (i * 8);
-    return true;
-  };
-  uint64_t sid, base, mask, maxMa;
-  bool valid = read("sid", sid) && read("base", base) && read("channel-mask", mask) &&
-      read("max-milliamps", maxMa) && read("spmi-core", sm8750power::kSpmiCore) &&
-      read("spmi-config", sm8750power::kSpmiCnfg) && read("spmi-observer", sm8750power::kSpmiObsv) &&
-      read("spmi-channels", kSpmiChnls);
-  board->release();
-  if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
-  kSid = uint32_t(sid); kBase = uint32_t(base); kPpid = uint16_t(sid << 8 | base >> 8);
-  note("start: sm8750-torch=%u (PM8550 SID %u flash %#x, PPID %#x)", gArgs.level, kSid, kBase, kPpid);
+  note("start: baldur-torch=%u (PMH0101 flash module, PPID %#x)", gArgs.level, kPpid);
   if (gArgs.level > 2) {
-    note("sm8750-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
+    note("baldur-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
     gArgs.level = 2;
   }
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
@@ -313,35 +291,32 @@ void Sm8750Torch::thread(void *self, wait_result_t)
   static_cast<Sm8750Torch *>(self)->run();
 }
 
+// No control this boot: why, in the log and in the state property.
+void Sm8750Torch::fail(const char *why)
+{
+  stage(-sm8750_torch_stage, why);
+  IOLockLock(gLock);
+  snprintf(gState, sizeof gState, "unavailable: %s", why);
+  IOLockUnlock(gLock);
+  publishState(this);
+}
+
 void Sm8750Torch::run()
 {
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
-  using namespace sm8750power;
-  if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
-      !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
-    stage(-1, "the SPMI arbiter windows do not map");
+  sm8850spmi::Peripheral &pmic = gPort.pmic;
+  const char *missing = pmic.open(gIo, kPpid);
+  note("spmi: arbiter %#x, %u peripherals on bus 0; flash PPID %#x: APID %d, owner EE %u, type %02x/%02x%s%s", pmic.version, pmic.count,
+       kPpid, pmic.apid, pmic.owner, pmic.type, pmic.subtype, missing ? ": " : "", missing ? missing : "");
+  if (missing) {
+    fail(missing);
     return;
   }
-  gArbiter = spmiArbiter(gIo);
-  if (!gArbiter.v7) {
-    note("spmi: arbiter version %#x, %u APIDs: not the v7 layout", gArbiter.version, gArbiter.count);
-    stage(-1, "not the SPMI arbiter v7; nothing read");
-    return;
-  }
-  gApid = spmiFindApid(gIo, gArbiter, kPpid);
-  note("spmi: arbiter %#x, %u APIDs; flash PPID %#x: APID %d, owner EE %u%s", gArbiter.version, gArbiter.count, kPpid, gApid.apid,
-       gApid.owner, gApid.apid < 0 ? " (NOT in the map)" : gApid.owner == 0 ? " (this processor: writes possible)" : " (another EE: our writes would be refused)");
-  if (gApid.apid < 0) {
-    stage(-1, "the flash module is not in the APID map");
-    return;
-  }
-  gPort.io = &gIo;
-  gPort.apid = gApid.apid;
 
   stage(2, "the flash module's registers over the observer channel (read only)");
   gSurvey = survey(portBus(gPort));
   reportSurvey(gSurvey);
-  const char *refusal = writeRefusal(gSurvey, gApid.apid, gApid.owner);
+  const char *refusal = writeRefusal(gSurvey, pmic.apid, pmic.owner);
   if (!refusal && gArgs.level >= 2 && !gPowerJoined) refusal = "could not register for synchronous power-off";
   char line[200];
   summary(gSurvey, refusal, line, sizeof line);
@@ -357,33 +332,26 @@ void Sm8750Torch::run()
     stage(3, "done");
     note("done: %u observer reads (%u failed), 0 PMIC writes", gPort.reads, gPort.readFailures);
     IOLockLock(gLock);
-    snprintf(gState, sizeof gState, "unavailable: read-only survey (sm8750-torch=1)");
+    snprintf(gState, sizeof gState, "unavailable: read-only survey (baldur-torch=1)");
     IOLockUnlock(gLock);
     publishState(this);
-    unmapRegion(gCore);
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
     return;
   }
 
   stage(3, "level 2: torch control (writes to the flash module only, each read back)");
-  if (refusal || !mapRegion(gChnl, kSpmiChnls + uint64_t(kChnlStride) * uint32_t(gApid.apid), 0x20)) {
-    note("level 2 refused: %s; the survey above is all this boot does", refusal ? refusal : "the APID's write channel does not map");
-    IOLockLock(gLock);
-    snprintf(gState, sizeof gState, "unavailable: %s", refusal ? refusal : "no write channel");
-    IOLockUnlock(gLock);
-    publishState(this);
-    stage(-3, "no control");
+  if (!refusal) refusal = pmic.allowWrites();
+  if (refusal) {
+    note("level 2 refused: %s; the survey above is all this boot does", refusal);
+    fail(refusal);
     return;
   }
-  gPort.chnl = &gChnlIo;
   IOLockLock(gLock);
   gTorch.configure(portBus(gPort));
   gReady = true;
   const Torch::Outcome o = gTorch.checkBootState(nowMs(), gSurvey);
   gTorch.describe(nowMs(), gState, sizeof gState);
   IOLockUnlock(gLock);
-  note("level 2: torch control on all four channels, %u mA unless asked otherwise; writes only to PPID %#x, %u allowlisted "
+  note("level 2: torch control on channels 1 and 4, %u mA unless asked otherwise; writes only to PPID %#x, %u allowlisted "
        "registers", kOnMa, kPpid, unsigned(sizeof kWritable / sizeof kWritable[0]));
   if (o.reason == Reason::bootFoundOn) logOutcome("it was lit when the driver started", o, 0);
   publishState(this);

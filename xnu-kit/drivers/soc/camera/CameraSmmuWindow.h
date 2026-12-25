@@ -126,6 +126,9 @@ struct Plan {
   const char *error = nullptr;
 };
 
+// SM8850's apps SMMU: context banks 0, 3, 7, 8 and 78 up belong to the platform (drivers/soc/video/VideoSmmu.h).
+constexpr bool bankReserved(unsigned b) { return b == 0 || b == 3 || b == 7 || b == 8 || b >= 78; }
+
 template <class Read>
 inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
 {
@@ -189,8 +192,11 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
   // The stream's own bank (a bypass bank level 3 gave it) counts as free; any other bank with translation on belongs to someone.
   const unsigned own = p.reuse && ((p.s2cr >> 16) & 3u) == 0 ? (p.s2cr & 255u) : ~0u;
   for (unsigned b = p.banks - 1; b-- > 0;) {
+    if (bankReserved(b) && b != own) continue;
     if ((used[b / 64] >> (b % 64)) & 1u) continue;
     if ((rd((p.pages + b) * 4096 + kCbSctlr) & kSctlrM) && b != own) continue;
+    const uint32_t cbar = rd(cbarOffset(b));
+    if (b != own && ((cbar && ((cbar >> 16) & 3u) != 1u) || (rd((p.pages + b) * 4096 + kCbFsr) & kFsrFaults))) continue;
     p.bank = b;
     p.cb = (p.pages + b) * 4096;
     return p;

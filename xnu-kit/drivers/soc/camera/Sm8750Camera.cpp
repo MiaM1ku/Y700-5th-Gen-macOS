@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// Native dual SmartSens camera service and UserClient for SM8750.
+// Sm8750Camera: the front and rear cameras of the TB-323FU (SM8850) as a live RAW10 stream behind a UserClient. baldur-camera=1
+// enables it; without the boot argument the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -16,25 +17,28 @@
 #include <Sm8750PowerContract.h>
 #include "CameraPower.h"
 #include "CameraStream.h"
-#include "CameraRpmh.h"
-#include "CameraSurvey.h"
+#include "CameraBin.h"
 #include "Sm8750CameraABI.h"
-#include "SpmiObserver.h"
-#include "CameraReset.h"
 #include "CameraLease.h"
+#include <CmdDb.h>
 #include <Sm8750SmmuLock.h>
+#include <Sm8850Spmi.h>
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 using namespace sm8750camera;
-using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
 // Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): Sm8750Gpu is listed before this kext and named as a library in
-// Sm8750Camera.json, so the KC link resolves both to its one copy (as for Sm8750Wifi, BaldurTouch, Sm8750Bluetooth).
+// Sm8750Camera.json, so the KC link resolves them to its one copy (as for Sm8750Wifi, BaldurTouch, Sm8750Bluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
+// Sm8750Gpu's RPMh transaction on the application processor's RSC, under its DRV-2 lock: the commands (address, data, wait for the
+// response) complete before it returns 0. State 0 is the active vote.
+struct sm8750_rpmh_cmd {
+  uint32_t addr, data, wait;
+};
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 // The shared multimedia votes (package/include/Sm8750MmVotes.h: MXC, MMCX, MM1 with Sm8750Video), Sm8750Gpu's words too.
 extern volatile uint32_t sm8750_mm_votes_owner;
 extern volatile uint32_t sm8750_mm_votes[32];
@@ -76,7 +80,7 @@ void cancelLiveLocked()
 
 // ------------------------------------------------------------------------------------------------ the camera thread's stack
 // XNU's kernel threads have 16 KiB of stack (KERNEL_STACK_SIZE; the exception vector's check is SP within kstackptr - 0x4000).
-// The sequence's objects overflow it, so they live in static slots (gWork below); the least free stack
+// The sequence's objects overflow it, so they live in static slots (gSessionStorage, gStreamStorage); the least free stack
 // seen at a log line or before an IOKit mapping is logged at the end of every run, and a mapping with less than kStackWarn left
 // says so first (the line a further overflow would leave in the mailbox).
 constexpr vm_offset_t kStackBytes = 16384, kStackWarn = 6144;
@@ -141,10 +145,9 @@ struct Page {
   IOMemoryMap *map;
   uintptr_t va;
 };
-constexpr unsigned kMaxPages = 64;
+constexpr unsigned kMaxPages = 96;
 Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures;
-uint64_t gLoads, gStores, gQuietStores;
 
 uintptr_t pageVa(uint64_t pa)
 {
@@ -167,7 +170,6 @@ uint32_t load(uint64_t pa)
     ++gMapFailures;
     return 0xffffffffu;
   }
-  ++gLoads;
   return rd32(va + uintptr_t(pa & 0xfff));
 }
 void store(uint64_t pa, uint32_t v)
@@ -180,78 +182,16 @@ void store(uint64_t pa, uint32_t v)
   wr32(va + uintptr_t(pa & 0xfff), v);
   dsb();
 }
-uint32_t loaderRd(void *, uint64_t pa) { return load(pa); }
-const Loader gLoader = {nullptr, loaderRd};
 
-// ------------------------------------------------------------------------------------------------------------------- SPMI
-struct Region {
-  IOMemoryMap *map;
-  uintptr_t va;
-};
-Region gCore, gCnfg, gObsv;
-unsigned gSpmiReads;
-
-bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
-{
-  if (r.va) return true;
-  const uint64_t base = pa & ~0xfffull, length = ((pa + bytes + 0xfff) & ~0xfffull) - base;
-  stackCheck("an SPMI window's mapping");
-  IODeviceMemory *m = IODeviceMemory::withRange(base, length);
-  r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
-  return r.va != 0;
-}
-void unmapRegion(Region &r)
-{
-  if (r.map) r.map->release();
-  r = {};
-}
-uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
-uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
-// The observer channel's command word: the read request itself (SpmiObserver.h). No PMIC register is written this way.
-void ioWr(void *, Window w, uint32_t offset, uint32_t value)
-{
-  ++gSpmiReads;
-  wr32(windowBase(w) + offset, value);
-}
-void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-sm8750power::Arbiter gArbiter;
-bool gSpmiTried, gSpmiOk;
-
-bool mapSpmi()
-{
-  using namespace sm8750power;
-  if (gSpmiTried) return gSpmiOk;
-  gSpmiTried = true;
-  if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
-      !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
-    note("spmi: the arbiter windows do not map: no PMIC is read");
-    return false;
-  }
-  gArbiter = spmiArbiter(gIo);
-  note("spmi: arbiter %#x, %u APIDs%s", gArbiter.version, gArbiter.count, gArbiter.v7 ? "" : ": NOT the v7 layout, no PMIC is read");
-  gSpmiOk = gArbiter.v7;
-  return gSpmiOk;
-}
-int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
-{
-  if (!mapSpmi()) return -19;
-  const sm8750power::Apid a = sm8750power::spmiFindApid(gIo, gArbiter, ppid);
-  *apid = a.apid;
-  *owner = a.owner;
-  return a.apid < 0 ? -19 : 0;
-}
-int pmicRead(void *, int apid, uint8_t reg, uint8_t *value, unsigned n)
-{
-  if (!mapSpmi()) return -19;
-  return sm8750power::spmiRead(gIo, apid, reg, value, n) == sm8750power::ReadResult::ok ? 0 : -5;
-}
+// ------------------------------------------------------------------------------------------------------------------- PMIC pads
+uint32_t spmiRd(void *, uint64_t pa) { return load(pa); }
+void spmiWr(void *, uint64_t pa, uint32_t v) { store(pa, v); }
+void spmiDelay(void *, unsigned us) { IODelay(us); }
+const sm8850spmi::Io gSpmiIo = {nullptr, spmiRd, spmiWr, spmiDelay};
 
 // ---------------------------------------------------------------------------------------------------------------- cmd-db
 uint8_t *gCmdDb;   // a copy, read once (IOMallocData), freed at the end of the run
-int cmdDbLookup(void *, const char *name, uint32_t *address)
+int cmdDbLookup(const char *name, uint32_t *address)
 {
   if (!gCmdDb) {
     stackCheck("cmd-db's mapping");
@@ -273,7 +213,6 @@ int cmdDbLookup(void *, const char *name, uint32_t *address)
   }
   return sm8750_rpmh::cmdDbFind(gCmdDb, kCmdDbBytes, name, address);
 }
-const Pmic gPmic = {nullptr, pmicApid, pmicRead, cmdDbLookup};
 
 // ---------------------------------------------------------------------------------------------------------- the lock words
 bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)
@@ -297,39 +236,9 @@ void lockRelease(volatile uint32_t *word)
   __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-// --------------------------------------------------------------------------------------------------------------- RPMh DRV-2
-IOMemoryMap *gRscMap;
-uintptr_t gRscVa;
-Rsc gRsc;
-uint32_t rscRd(void *, uint32_t off) { return rd32(gRscVa + kRscTcsBlock + off); }
-void rscWr(void *, uint32_t off, uint32_t v)
-{
-  wr32(gRscVa + kRscTcsBlock + off, v);
-  dsb();
-}
-void rscSleep(void *, unsigned ms) { IOSleep(ms); }
-const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep};
-bool mapRsc()
-{
-  if (gRscVa) return true;
-  stackCheck("DRV-2's mapping");
-  IODeviceMemory *m = IODeviceMemory::withRange(kRscDrv2, kRscDrv2Bytes);
-  gRscMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  if (!gRscMap) {
-    note("rsc: cannot map apps DRV-2 (%#llx)", (unsigned long long)kRscDrv2);
-    return false;
-  }
-  gRscVa = uintptr_t(gRscMap->getVirtualAddress());
-  const uint32_t id = rd32(gRscVa);
-  gRsc.layout = sm8750_rpmh::rscLayout(id);
-  note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, kRscTcsBlock);
-  return true;
-}
-
 // ------------------------------------------------------------------ the shared multimedia votes (Sm8750MmVotes.h): MXC, MMCX, MM1
-// This kext is the helper's camera client: CAMCC's domains (levels 2 and 3), MM1 for the camera NoC (level 3). The resources from
-// the cmd-db copy (the helper's reader), each transaction one TCS on apps DRV-2 under the DRV-2 lock (rpmhSend).
+// This kext is the helper's camera client: CAMCC's domains and MM1 for the camera NoC. The resources from
+// the cmd-db copy (the helper's reader), each transaction one sm8750_rpmh_write_batch.
 Sm8750MmArc gArc[2];   // mxc.lvl, mmcx.lvl
 uint32_t gMm1Addr;
 int gMmLookup = 1;    // 1 not looked up, 0 found, negative missing
@@ -338,7 +247,7 @@ int mmLookup()
 {
   if (gMmLookup <= 0) return gMmLookup;
   uint32_t any = 0;
-  (void)cmdDbLookup(nullptr, "mxc.lvl", &any);   // the copy, made once
+  (void)cmdDbLookup("mxc.lvl", &any);   // the copy, made once
   if (!gCmdDb) {
     gMmMissing = "cmd-db";
     return gMmLookup = -12;
@@ -359,16 +268,18 @@ int mmLookup()
 }
 uint32_t mmAddress(void *, unsigned r) { return r == SM8750_MM_MXC ? gArc[0].addr : r == SM8750_MM_MMCX ? gArc[1].addr : r == SM8750_MM_MM1 ? gMm1Addr : 0; }
 int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? sm8750_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
+int rpmhSend(const sm8750_rpmh_cmd *cmds, unsigned n)
+{
+  const int rc = sm8750_rpmh_write_batch(0, cmds, n);
+  if (rc) note("rpmh: %u command(s) from %#x=%#x: NOT completed (rc %d)", n, cmds[0].addr, cmds[0].data, rc);
+  return rc ? -5 : 0;
+}
 int mmSend(void *, const Sm8750MmCmd *cmds, unsigned n)
 {
-  if (!mapRsc()) return -19;
-  RpmhCmd c[3];
-  for (unsigned i = 0; i < n && i < 3; ++i) c[i] = {cmds[i].addr, cmds[i].data};
-  VrmResult res;
-  const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
-  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via sm8750_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
-       n > 1 ? ", ..." : "", rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", rc);
-  return rc;
+  sm8750_rpmh_cmd c[3];
+  if (!n || n > 3) return -22;
+  for (unsigned i = 0; i < n; ++i) c[i] = {cmds[i].addr, cmds[i].data, 1};
+  return rpmhSend(c, n);
 }
 void mmSleep(void *, uint32_t ms) { IOSleep(ms); }
 void mmReport(void *, uint32_t event, uint32_t a, uint32_t b)
@@ -403,117 +314,7 @@ int mmUpdate(uint32_t mask, const uint32_t need[SM8750_MM_RESOURCES], const char
   return rc;
 }
 
-// --------------------------------------------------------------------------------------------------------------- the report
-const char *branchWord(uint32_t v)
-{
-  if (branchRunning(v)) return branchEnabled(v) ? "on" : "on (not ours: voted/hw)";
-  if (branchEnabled(v)) return branchHwGated(v) ? "on (hardware-gated, idle)" : "ENABLED but halted";
-  return branchHwGated(v) ? "off (hardware-gated)" : "off";
-}
-
-// Items joined into lines of at most ~200 characters, each line under its title (a continuation says "(cont.)").
-class Lines {
- public:
-  explicit Lines(const char *title) : title_(title) {}
-  void add(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
-  {
-    char item[120];
-    va_list ap;
-    va_start(ap, fmt);
-    const int written = vsnprintf(item, sizeof item, fmt, ap);
-    va_end(ap);
-    if (written < 0) return;
-    const size_t len = strlen(item);
-    if (n_ && n_ + 2 + len > kWidth) flush();
-    if (n_) {
-      line_[n_++] = ',';
-      line_[n_++] = ' ';
-    }
-    memcpy(line_ + n_, item, len + 1);
-    n_ += len;
-  }
-  void flush()
-  {
-    if (!n_) return;
-    note("%s%s: %s", title_, parts_ ? " (cont.)" : "", line_);
-    ++parts_;
-    n_ = 0;
-    line_[0] = 0;
-  }
-  // The same buffer under the next title (one Lines at a time on the camera thread's stack).
-  void restart(const char *title)
-  {
-    flush();
-    title_ = title;
-    parts_ = 0;
-  }
-
- private:
-  static constexpr size_t kWidth = 190;
-  const char *title_;
-  char line_[kWidth + 130] = {};
-  size_t n_ = 0;
-  unsigned parts_ = 0;
-};
-
-// GCC's camera branches, the two clock controllers, the CAMSS blocks and CCI0 (level 1's survey; again after level 2's step 201).
-void reportControllers(const Survey &s)
-{
-  const GccState &g = s.gcc;
-  note("gcc: camera ahb %08x (%s) xo %08x (%s) mclk-cc ahb %08x (%s) hf-axi %08x (%s) sf-axi %08x (%s); qmip %08x %08x %08x",
-       g.cameraAhb, branchWord(g.cameraAhb), g.cameraXo, branchWord(g.cameraXo), g.mclkAhb, branchWord(g.mclkAhb), g.hfAxi,
-       branchWord(g.hfAxi), g.sfAxi, branchWord(g.sfAxi), g.qmip[0], g.qmip[1], g.qmip[2]);
-  note("gcc: QUP2 vote %08x (s1 %u); m-ahb %08x s-ahb %08x core %08x core2x %08x s1 %08x; s1 rcg cmd %08x cfg %08x (source %u): SE1 %s",
-       g.qupVote, (g.qupVote & kVoteS1) != 0, g.qup[0], g.qup[1], g.qup[2], g.qup[3], g.qup[4], g.s1RcgCmd, g.s1RcgCfg,
-       rcgSource(g.s1RcgCfg), g.qupSe1Clocked ? "clocked" : "not clocked");
-  const CcState &c = s.cc;
-  if (!c.read) {
-    note("camcc: not read (%s)", c.why);
-  } else {
-    // Lines of at most ~200 characters: the console cuts a line at 255 with its prefix and loses its newline.
-    // One Lines for the four (each is 0.3 KiB of the camera thread's stack).
-    Lines l("camcc gdsc");
-    for (unsigned i = 0; i < kCcGdscCount; ++i)
-      l.add("%s %08x/%08x (%s)", kCcGdscs[i].name, c.gdsc[i].gdscr, c.gdsc[i].cfg, gdscOn(c.gdsc[i].gdscr) ? "ON" : "off");
-    l.restart("camcc branches");
-    for (unsigned i = 0; i < kCcBranchCount; ++i) l.add("%s %08x", kCcBranches[i].name, c.branch[i]);
-    l.restart("camcc rcgs");
-    for (unsigned i = 0; i < kCcRcgCount; ++i)
-      l.add("%s %08x/%08x src %u%s", kCcRcgs[i].name, c.rcg[i].cmd, c.rcg[i].cfg, rcgSource(c.rcg[i].cfg), c.rcg[i].rootOff ? " root-off" : "");
-    l.restart("camcc plls");
-    for (unsigned p = 0; p < kCcPllCount; ++p)
-      l.add("pll%u mode %08x op %x L %#x (%s)", p, c.pllMode[p], c.pllOpmode[p], c.pllL[p],
-            pllRunning(c.pllMode[p], c.pllOpmode[p]) ? "RUNNING" : pllLocked(c.pllMode[p]) ? "locked" : "off");
-    l.flush();
-  }
-  const MclkState &m = s.mclk;
-  if (!m.read) {
-    note("mclk-cc: not read (%s)", m.why);
-  } else {
-    note("mclk-cc: pll0 mode %08x op %x L %#x user %08x (%s); sleep branch %08x", m.pllMode, m.pllOpmode, m.pllL, m.pllUser,
-         pllRunning(m.pllMode, m.pllOpmode) ? "RUNNING" : pllLocked(m.pllMode) ? "locked" : "off", m.sleep);
-    for (unsigned i = 0; i < kMclkCount; ++i)
-      note("mclk%u: rcg %08x/%08x m %02x n %02x d %02x (source %u%s, %llu Hz from the XO) branch %08x (%s)%s", i, m.rcg[i].cmd,
-           m.rcg[i].cfg, m.rcg[i].m & 0xff, m.rcg[i].n & 0xff, m.rcg[i].d & 0xff, rcgSource(m.rcg[i].cfg),
-           m.rcg[i].rootOff ? ", root off" : "", (unsigned long long)m.rcg[i].hz, m.branch[i], branchWord(m.branch[i]),
-           i == 1 ? " <- rear (24 MHz in Linux)" : i == 4 ? " <- front (19.2 MHz)" : "");
-  }
-  for (unsigned i = 0; i < kBlockCount; ++i) {
-    const BlockState &b = s.blocks[i];
-    if (b.read)
-      note("camss %s: HW_VERSION %08x (%u.%u.%u)", kBlocks[i].name, b.version, b.version >> 28, (b.version >> 16) & 0xfff, b.version & 0xffff);
-    else
-      note("camss %s: not read (%s)", kBlocks[i].name, b.why);
-  }
-  if (s.cci.read)
-    note("cci0: HW_VERSION %08x; irq mask %08x status %08x; m1 scl %08x sda0 %08x misc %08x; queues %u/%u words; read level %u",
-         s.cci.version, s.cci.irqMask, s.cci.irqStatus, s.cci.sclCtl, s.cci.sdaCtl0, s.cci.miscCtl, s.cci.curCount[0],
-         s.cci.curCount[1], s.cci.readLevel);
-  else
-    note("cci0: not read (%s)", s.cci.why);
-}
-
-// --------------------------------------------------------------------------------------------------------------- level 2 ops
+// --------------------------------------------------------------------------------------------------------------- the hardware ops
 class Ops {
  public:
   struct SmmuGuard {
@@ -521,87 +322,66 @@ class Ops {
     bool held;
     explicit SmmuGuard(Ops &) : guard(kTag), held(guard.held) {}
   };
-  bool rearReset(bool high) {
-    if (!mapSpmi()) return false;
-    auto a = sm8750power::spmiFindApid(gIo, gArbiter, BALDUR_CAMERA_REAR_RESET_PPID);
-    if (a.apid < 0 || a.owner != 0) return false;
-    Region channel = {};
-    if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
-    const bool ok = baldurcamera::pmicReset(high,
-      [&](uint8_t reg, uint8_t &value) { return pmicRead(nullptr,a.apid,reg,&value,1)==0; },
-      [&](uint8_t reg, uint8_t value) {
-        return sm8750spmi::write([&](uint32_t off) { return rd32(channel.va+off); },
-          [&](uint32_t off,uint32_t v) { wr32(channel.va+off,v); },
-          [&](unsigned us) { IODelay(us); },reg,&value,1)==sm8750spmi::Result::ok;
-      });
-    unmapRegion(channel);
-    return ok;
-  }
   static bool managed(uint64_t pa, uint64_t bytes) {
     for (uint64_t offset=0; offset<bytes; offset+=4096)
       if (!pmap_valid_address(pa+offset)) return false;
     return true;
   }
   uint32_t rd(uint64_t pa) { return load(pa); }
-  void wr(uint64_t pa, uint32_t v, const char *what)
-  {
-    ++gStores;
-    note("write %#llx = %08x (%s)", (unsigned long long)pa, v, what);
-    store(pa, v);
-  }
-  void wrQuiet(uint64_t pa, uint32_t v)
-  {
-    ++gQuietStores;
-    store(pa, v);
-  }
+  void wr(uint64_t pa, uint32_t v) { store(pa, v); }
   void udelay(unsigned us)
   {
     if (us >= 2000) IOSleep((us + 999) / 1000);
     else IODelay(us);
   }
   void msleep(unsigned ms) { IOSleep(ms); }
-  int vrm(unsigned rail, const VrmCmd *cmds, unsigned n)
+  int vrm(const char *name, const VrmCmd *cmds, unsigned n)
   {
-    if (sharedRail(rail)) for (unsigned i=0;i<n;++i)
-      if (cmds[i].reg==kVrmEnable && !cmds[i].value) return -1;
-    const uint32_t base = survey ? survey->rails[rail].address : 0;
-    if (!base || !mapRsc()) {
-      note("rsc: %s: no RPMh address (or no DRV-2 mapping), nothing sent", kRails[rail].cmdDb);
+    uint32_t base = 0;
+    if (cmdDbLookup(name, &base) || !base) {
+      ::note("rpmh: cmd-db has no %s: nothing sent", name);
       return -19;
     }
-    VrmResult res;
-    const int rc = vrmSend(gRsc, gRscIo, base, cmds, n, res);
-    char line[120] = {};
-    size_t at = 0;
-    for (unsigned i = 0; i < n && at < sizeof line - 24; ++i) {
-      const int written = snprintf(line + at, sizeof line - at, "%s%s %u", i ? ", " : "",
-                                   cmds[i].reg == kVrmVoltage ? "mV" : cmds[i].reg == kVrmEnable ? "enable" : "mode", cmds[i].value);
-      if (written < 0) {
-        line[at] = 0;
-        break;
-      }
-      at += size_t(written);
-    }
-    note("rsc: %s (%#x): %s through TCS %d %s after %u ms", kRails[rail].cmdDb, base, line, res.tcs,
-         res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waited);
+    sm8750_rpmh_cmd c[3];
+    if (!n || n > 3) return -22;
+    for (unsigned i = 0; i < n; ++i) c[i] = {base + cmds[i].reg, cmds[i].value, 1};
+    const int rc = rpmhSend(c, n);
+    ::note("rpmh: %s (%#x): +%u=%u%s: %s", name, base, cmds[n - 1].reg, cmds[n - 1].value, n > 1 ? " with its mode and voltage" : "",
+           rc ? "FAILED" : "done");
     return rc;
   }
-  int pmic(unsigned rail, RailState &r)
+  // The four PMIC pads (two resets, two MCLK outputs), found once: Sm8850Spmi.h's write gate decides whether they may be driven.
+  sm8850spmi::Peripheral *pad(uint16_t ppid)
   {
-    r = RailState();
-    if (!survey || !survey->rails[rail].found) return -19;
-    r = survey->rails[rail];
-    r.read = false;
-    uint8_t vset[2] = {}, me[2] = {};
-    if (pmicRead(nullptr, r.apid, kPmicStatus1, &r.status, 1) || pmicRead(nullptr, r.apid, kPmicVset, vset, 2) ||
-        pmicRead(nullptr, r.apid, kPmicMode, me, 2))
-      return -5;
-    r.mv = uint16_t(vset[0] | vset[1] << 8);
-    r.mode = me[0];
-    r.en = me[1];
-    r.read = true;
-    note("rail %s (%s): status %02x %u mV mode %02x en %02x", kRails[rail].supply, kRails[rail].cmdDb, r.status, r.mv, r.mode, r.en);
-    return 0;
+    for (Pad &p : pads)
+      if (p.ppid == ppid) return &p.pmic;
+    return nullptr;
+  }
+  bool padOpen(uint16_t ppid)
+  {
+    if (pad(ppid)) return true;
+    for (Pad &p : pads) {
+      if (p.ppid) continue;
+      const char *no = p.pmic.open(gSpmiIo, ppid);
+      if (!no && p.pmic.type != kPadType) no = "not a GPIO";
+      if (!no) no = p.pmic.allowWrites();
+      ::note("spmi: pad %#05x: APID %d owner EE %u type %02x/%02x: %s", ppid, p.pmic.apid, p.pmic.owner, p.pmic.type, p.pmic.subtype,
+             no ? no : "ours");
+      if (no) return false;
+      p.ppid = ppid;
+      return true;
+    }
+    return false;
+  }
+  bool padRead(uint16_t ppid, uint8_t reg, uint8_t &value)
+  {
+    sm8850spmi::Peripheral *p = pad(ppid);
+    return p && p->read(reg, &value, 1);
+  }
+  bool padUpdate(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t value)
+  {
+    sm8850spmi::Peripheral *p = pad(ppid);
+    return p && p->update(reg, mask, value);
   }
   bool gccLock(bool take)
   {
@@ -616,11 +396,6 @@ class Ops {
       note("GCC vote lock held by %#x for 50 ms: the camera branch is written anyway (no other driver writes it)",
            __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
     return gccHeld;
-  }
-  void surveyed(const Survey &s)
-  {
-    note("step 202: the controllers with GCC's branches enabled (the survey again):");
-    reportControllers(s);
   }
   int mmRails(bool on)
   {
@@ -645,28 +420,28 @@ class Ops {
     baldur_log::vlogf("Sm8750Camera: ", fmt, ap);
     va_end(ap);
   }
-  // Level 5 must reserve before the desktop fragments wired memory. This costs
-  // 16 MiB + 16 KiB for the service's lifetime, not one allocation per app start.
+  // The reserve is taken before the desktop fragments wired memory. This costs
+  // 32 MiB + 16 KiB for the service's lifetime, not one allocation per app start.
   // No MMIO, power or SMMU route is changed here. Failed hardware teardown keeps
   // the lease; the existing unsafe-state gate then refuses another start.
   bool reserveDma()
   {
     Dma d;
-    if (!dmaAlloc(kDmaReserveBytes, true, d)) return false;
+    if (!dmaAlloc(kDmaReserveBytes, d)) return false;
     dmaReserve.install(d);
     ::note("dma reserve ready bytes=%llu pa=%#llx tables=%#llx alignment=2097152 policy=early-dma-v1",
            (unsigned long long)d.bytes, (unsigned long long)d.pa, (unsigned long long)d.tablePa);
     return true;
   }
-  // Level 3: the frame buffer (one physically contiguous range, 2 MiB aligned, below 1 TiB: the write master's reach), a cacheable
+  // The frame buffer (one physically contiguous range, 2 MiB aligned, below 1 TiB: the write master's reach), a cacheable
   // kernel view; the window's two 4 KiB table pages in a 16 KiB contiguous allocation.
-  bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
+  bool dmaAlloc(uint64_t bytes, Dma &d)
   {
-    renew(d);
+    d = Dma();
     if (dmaReserve.ready()) {
-      const bool ok = dmaReserve.take(bytes, tables, d);
-      ::note("dma reserve lease bytes=%llu tables=%u busy=%u result=%u pa=%#llx", (unsigned long long)bytes,
-             tables, dmaReserve.busy(), ok, (unsigned long long)d.pa);
+      const bool ok = dmaReserve.take(bytes, true, d);
+      ::note("dma reserve lease bytes=%llu busy=%u result=%u pa=%#llx", (unsigned long long)bytes,
+             dmaReserve.busy(), ok, (unsigned long long)d.pa);
       return ok;
     }
     stackCheck("the frame buffer's allocation");
@@ -694,7 +469,7 @@ class Ops {
       dmaFree(d);
       return false;
     }
-    if (tables) {
+    {
       tableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
           kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), 0x4000, 0x000000fffffff000ull);
       if (!tableMem) {
@@ -720,9 +495,8 @@ class Ops {
         return false;
       }
     }
-    ::note("dma: frame buffer %llu bytes at %#llx (cpu %p)%s", (unsigned long long)bytes, (unsigned long long)d.pa, (void *)d.cpu,
-           tables ? "; the window's tables follow" : "");
-    if (tables) ::note("dma: the window's tables at %#llx", (unsigned long long)d.tablePa);
+    ::note("dma: frame buffer %llu bytes at %#llx, the window's tables at %#llx", (unsigned long long)bytes, (unsigned long long)d.pa,
+           (unsigned long long)d.tablePa);
     return true;
   }
   void dmaFree(Dma &d)
@@ -760,7 +534,6 @@ class Ops {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000;
   }
-  void frameReady(const uint8_t *, const StreamResult &) {}   // live frames go through liveFrame
   uint64_t hostTicks() { return mach_absolute_time(); }
   bool liveCancelled()
   {
@@ -769,17 +542,11 @@ class Ops {
     IOLockUnlock(gServeLock);
     return cancelled;
   }
-  void livePaced(uint64_t missing)
+  // One frame of the sensor, binned 2 x 2 into a free slot of the client's ring.
+  void liveFrame(const uint8_t *raw, const SensorFacts &f, uint32_t rawStride, uint32_t exposure, uint32_t gain, uint64_t sequence,
+                 uint64_t sof, uint64_t missing)
   {
-    IOLockLock(gServeLock);
-    ++gLiveStatus.paced;
-    gLiveStatus.dropped += missing;
-    gLiveMissed += missing;
-    IOLockUnlock(gServeLock);
-  }
-  void liveFrame(const uint8_t *buf, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
-  {
-    const uint32_t bytes = r.frameBytes;
+    const uint32_t width = f.width / 2, height = f.height / 2, stride = raw10Stride(width), bytes = stride * height;
     IOLockLock(gServeLock);
     gLiveStatus.dropped += missing;
     gLiveMissed += missing;
@@ -789,7 +556,7 @@ class Ops {
     }
     unsigned slot = 0;
     while (slot < kSm8750CameraSlots && gSlotState[slot] != slotFree) ++slot;
-    if (slot == kSm8750CameraSlots || bytes > kSm8750CameraSlotBytes || !bytes) {
+    if (slot == kSm8750CameraSlots || bytes > kSm8750CameraSlotBytes) {
       ++gLiveStatus.dropped;
       ++gLiveSlotFull;
       IOLockUnlock(gServeLock);
@@ -798,65 +565,40 @@ class Ops {
     auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
     gSlotState[slot] = slotWriting;
     IOLockUnlock(gServeLock);
-    memcpy(base + uint64_t(slot) * kSm8750CameraSlotBytes, buf, bytes);
+    binRaw10(raw, f.width, f.height, rawStride, base + uint64_t(slot) * kSm8750CameraSlotBytes, stride);
     IOLockLock(gServeLock);
     if (gLiveStop) {
       gSlotState[slot] = slotFree;
     } else {
-      gSlots[slot] = describeLiveFrame(gLiveSensor, slot, r.width, r.height, bytes,
-          r.exposure, r.gain, sequence, sof, gLiveStatus.dropped);
+      gSlots[slot] = {kSm8750CameraLiveVersion, gLiveSensor, slot, width, height, stride, f.bayer, kRawBlack,
+                      exposure, gain, f.gUnit, bytes, sequence, sof, gLiveStatus.dropped};
       // Unlock publishes both the metadata and completed payload. Wait acquires
       // the same lock before granting a lease.
       gSlotState[slot] = slotReady;
       gLiveStatus.state = kSm8750CameraStreaming;
       if (++gLiveStatus.produced == 1)
-        ::note("abi2 first RAW sensor=%u seq=%llu sof=%llu bytes=%u", gLiveSensor, (unsigned long long)sequence,
-               (unsigned long long)sof, bytes);
+        ::note("abi2 first RAW sensor=%u seq=%llu sof=%llu %ux%u", gLiveSensor, (unsigned long long)sequence, (unsigned long long)sof,
+               width, height);
       IOLockWakeup(gServeLock, &gLiveStatus, false);
     }
     IOLockUnlock(gServeLock);
   }
   IOBufferMemoryDescriptor *tableMem = nullptr;
   DmaReserve dmaReserve;
-  const Survey *survey = nullptr;
+  struct Pad {
+    uint16_t ppid = 0;
+    sm8850spmi::Peripheral pmic;
+  } pads[4];
   bool gccHeld = false;
 };
 
 IOLock *gSequenceLock;   // held while a sequence runs: a power transition waits for its power-down
 
-// ------------------------------------------------------------------------------------------- the sequence's objects, off the stack
-// One object in static storage, built in place for each use and destroyed after it (a stream's Session and Stream): a Session is 2.6 KiB with its survey copy, a Stream 1.9 KiB with its result, on a 16 KiB stack (see stackMark).
-template <class T>
-class Slot {
- public:
-  template <class... A>
-  T &make(A &&...a)
-  {
-    drop();
-    p_ = ::new (static_cast<void *>(buf_)) T(static_cast<A &&>(a)...);
-    return *p_;
-  }
-  void drop()
-  {
-    if (p_) p_->~T();
-    p_ = nullptr;
-  }
-
- private:
-  alignas(T) unsigned char buf_[sizeof(T)];
-  T *p_ = nullptr;
-};
-// The one camera thread's (start() makes one per boot): level 1's survey, the options, the ops, the sequence's objects.
-struct Work {
-  Survey survey;
-  SurveyOptions so;
-  PowerOptions po;
-  StreamOptions o;
-  Ops ops;
-  Slot<Session<Ops>> session;
-  Slot<Stream<Ops>> stream;
-};
-Work gWork;
+// The one camera thread's hardware ops, session and stream: static, off its 16 KiB stack (see stackMark), built anew for each run.
+Ops gOps;
+alignas(Session<Ops>) unsigned char gSessionStorage[sizeof(Session<Ops>)];
+alignas(Stream<Ops>) unsigned char gStreamStorage[sizeof(Stream<Ops>)];
+static_assert(__is_trivially_destructible(Session<Ops>) && __is_trivially_destructible(Stream<Ops>));
 
 }  // namespace
 
@@ -878,8 +620,8 @@ OSDefineMetaClassAndStructors(Sm8750Camera, IOService)
 
 IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 {
-  uint32_t baldurSkip = 0;
-  if (PE_parse_boot_argn("baldur-skip-legacy", &baldurSkip, sizeof(baldurSkip)) && baldurSkip) return nullptr;
+  uint32_t enabled = 0;
+  if (!PE_parse_boot_argn("baldur-camera", &enabled, sizeof enabled) || !enabled) return nullptr;
   if (!OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
@@ -915,12 +657,11 @@ void Sm8750Camera::thread(void *self, wait_result_t)
   reportStack();
 }
 
-// Everything of size in gWork (the camera thread's stack is 16 KiB).
 void Sm8750Camera::run()
 {
   // Reserve managed memory before the desktop fragments it; this performs no MMIO.
   // Allocation on demand remains available if the early reserve cannot be made.
-  if (!gWork.ops.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
+  if (!gOps.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
   serve();
 }
 
@@ -928,49 +669,38 @@ void Sm8750Camera::run()
 void Sm8750Camera::serveLive(uint32_t sensor, uint32_t antiBandingHz)
 {
   IOLockLock(gSequenceLock);
-  Work &k = gWork;
   IOLockLock(gServeLock);
   const bool cancelled = gLiveStop || gSuspended;
   IOLockUnlock(gServeLock);
   const StreamResult *result = nullptr;
   if (!cancelled) {
     note("abi2 worker start sensor=%u antiBandingHz=%u", sensor, antiBandingHz);
-    renew(k.po);
-    renew(k.o);
-    k.o.live = true;
-    k.o.antiBandingHz = validAntiBandingHz(antiBandingHz) ? antiBandingHz : 0u;
-    k.ops.survey = &k.survey;
-    const Sensor which = sensor == kSm8750CameraRear ? Sensor::rear : Sensor::front;
-    Session<Ops> &session = k.session.make(k.ops, k.po);
-    Stream<Ops> &stream = k.stream.make(k.ops, session, k.o);
-    result = &stream.run(which, gLoader, gPmic, k.so, k.survey);
+    auto *session = ::new (static_cast<void *>(gSessionStorage)) Session<Ops>(gOps, sensor == kSm8750CameraRear ? Sensor::rear : Sensor::front);
+    auto *stream = ::new (static_cast<void *>(gStreamStorage)) Stream<Ops>(gOps, *session, antiBandingHz);
+    result = &stream->run();
   } else {
     note("abi2 worker cancelled before hardware sensor=%u", sensor);
   }
   IOLockLock(gServeLock);
   gLiveStatus.cleanOff = !result || result->cleanOff;
   gLiveStatus.failedStep = result ? uint32_t(result->failedStep) : 0;
-  gLiveStatus.guardFault = result && result->failure == StreamFailure::guard;
+  gLiveStatus.guardFault = result && result->guardFault;
   gLiveStatus.smmuFault = result ? result->fault.fsr & iova::kFsrFaults : 0;
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
   gLiveStatus.state = !result || result->ok ? kSm8750CameraStopped : kSm8750CameraFailed;
-  if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
+  if (!gLiveStatus.cleanOff || gLiveStatus.smmuFault) gHardwareUnsafe = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
-       "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u",
+       "sof=%u bufdone=%u missed=%llu slotfull=%llu",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
        (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
        (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep),
-       result ? result->sof : 0u, result ? result->bufDone : 0u, (unsigned long long)gLiveMissed,
-       (unsigned long long)gLiveSlotFull, result ? result->liveDrained : 0u, result ? result->liveTargets : 0u);
+       result ? result->sof : 0u, result ? result->frames : 0u, (unsigned long long)gLiveMissed,
+       (unsigned long long)gLiveSlotFull);
   IOBufferMemoryDescriptor *mem = gLiveMemory;
   gLiveMemory = nullptr;
   gLiveActive = false;
   IOLockWakeup(gServeLock, &gLiveStatus, false);
   IOLockUnlock(gServeLock);
-  if (result) {
-    k.stream.drop();
-    k.session.drop();
-  }
   IOLockUnlock(gSequenceLock);
   mem->release();
 }

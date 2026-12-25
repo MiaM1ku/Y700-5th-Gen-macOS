@@ -87,13 +87,13 @@
 | **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复** |
 | **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
-| **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减联动 OSD 并支持随旋屏动态换向；**短按电源键**休眠/唤醒；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
+| **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减使用 macOS 原生指示并支持随旋屏动态换向；**短按电源键**开关屏幕；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
 | **扬声器 / 麦克风** | 2 × AW88461 (`i2c4 0x34/0x37`) + WCD9395 SoundWire + ADSP SPF | ✅ 可用 | 硬件实测可用（`baldur-audio=3`）：内置双扬声器（2× AW88461 功放，加载 Music ACF）与内置麦克风（WCD9395 SoundWire）均已接入 macOS 默认内置音频设备；功放配置文件需用户从原厂安卓 `/vendor/firmware/aw882xx_acf.bin` 自行提取至 `build/baldur-fw/audio/aw882xx_acf.bin`（已加入 `.gitignore`，本仓不含任何闭源固件） |
 | **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC (`3840×2160`) VideoToolbox 硬件解码**（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
-| **摄像头 / 闪光灯** | CAMSS (S5KJN5 / GC08A8) | ❌ 暂不支持 | 未适配 |
-| **microSD 读卡器** | SDHCI | ❌ 暂不支持 | macOS 侧暂无 SDHCI 驱动（建议用于 Android/共享备份） |
-| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键进入 S2idle 休眠、再按唤醒，实机已验证正常（默认开启）；8 核 PSCI `ret` 运行期 cpuidle 已实机验证；亮屏待机功耗仍在优化 |
+| **摄像头 / 闪光灯** | CAMSS（后摄 S5KJNS / 前摄 GC08A8）+ PMH0101 手电 | 🔄 待实机验证 | 驱动已适配；后摄固定焦点，暂不支持闪光拍照 |
+| **microSD 读卡器** | SDHC2（SDCC5）+ BH201 | 🔄 待实机验证 | 只读，SDR104 时序 / 100 MHz；写入将在实机验证只读后开放 |
+| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键熄屏，熄屏 5 分钟后自动进入 S2idle 休眠、按电源键唤醒，休眠与唤醒已实机验证（默认开启）；8 核 PSCI `ret` 运行期 cpuidle 已实机验证；亮屏待机功耗仍在优化 |
 
 ---
 
