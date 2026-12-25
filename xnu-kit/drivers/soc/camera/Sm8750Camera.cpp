@@ -186,8 +186,9 @@ void store(uint64_t pa, uint32_t v)
 // ------------------------------------------------------------------------------------------------------------------- PMIC pads
 uint32_t spmiRd(void *, uint64_t pa) { return load(pa); }
 void spmiWr(void *, uint64_t pa, uint32_t v) { store(pa, v); }
+bool spmiMap(void *, uint64_t pa) { return pageVa(pa) != 0; }
 void spmiDelay(void *, unsigned us) { IODelay(us); }
-const sm8850spmi::Io gSpmiIo = {nullptr, spmiRd, spmiWr, spmiDelay};
+const sm8850spmi::Io gSpmiIo = {nullptr, spmiMap, spmiRd, spmiWr, spmiDelay};
 
 // ---------------------------------------------------------------------------------------------------------------- cmd-db
 uint8_t *gCmdDb;   // a copy, read once (IOMallocData), freed at the end of the run

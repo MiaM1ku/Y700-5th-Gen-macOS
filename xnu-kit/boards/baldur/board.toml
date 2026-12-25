@@ -590,8 +590,8 @@ phy = 3
 link_hz = 672000000
 reset_ppid = 0x892
 mclk_ppid = 0x0b8
-rails = [["ldob10", 1800, false], ["ldob11", 1072, true], ["ldob7", 2848, false], ["ldob6", 2800, false]]
-phy_rails = ["ldoi3", "ldod1"]
+rails = [["L10B_E0", 1800, false], ["L11B_E0", 1072, true], ["L7B_E0", 2848, false], ["L6B_E0", 2800, false]]
+phy_rails = ["L3I_E0", "L1D_E0"]
 
 [camera.front]
 cci = 2
@@ -603,8 +603,8 @@ phy = 2
 link_hz = 336000000
 reset_ppid = 0x893
 mclk_ppid = 0x0bf
-rails = [["ldob16", 2904, false], ["ldob18", 1304, false], ["ldob10", 1800, false]]
-phy_rails = ["ldod3", "ldod1"]
+rails = [["L16B_E0", 2904, false], ["L18B_E0", 1304, false], ["L10B_E0", 1800, false]]
+phy_rails = ["L3D_E0", "L1D_E0"]
 
 [gpu]
 # GPU memory model (sm8750-gpu-mem): "paged" maps each buffer with one record and builds the
@@ -781,9 +781,9 @@ smmu = 0x15000000
 pads = 0xdd000
 pad_ma = 6
 detect_gpio = 55
-vdd = "ldob9"
+vdd = "L9B_E0"
 vdd_mv = 2960
-vdd_io = "ldob8"
+vdd_io = "L8B_E0"
 vdd_io_high_mv = 2960
 vdd_io_low_mv = 1800
 

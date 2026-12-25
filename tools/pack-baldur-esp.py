@@ -69,6 +69,8 @@ def main() -> None:
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--gpu-ifpc", action="store_true",
                     help="Let the GMU collapse the GPU core between frames (gpu-ifpc=1, idle power; not yet proven on the tablet)")
+    ap.add_argument("--without", action="append", default=[], choices=("torch", "camera", "sdhc"),
+                    help="Leave out this driver's boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     args = ap.parse_args()
@@ -169,8 +171,8 @@ def main() -> None:
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3 agx-glbundle=1"
-                " baldur-torch=2 baldur-camera=1"
-                " baldur-sdhc=1"
+                + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"),
+                                                      ("sdhc", "baldur-sdhc=1")) if name not in args.without) +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
                 + (" gpu-ifpc=1" if args.gpu_ifpc else "")

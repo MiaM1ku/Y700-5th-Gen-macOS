@@ -18,9 +18,11 @@ constexpr uint64_t kCore = 0x0c400000, kMap = 0x0c403000, kBus0Owner = 0x0c42a00
 constexpr uint32_t kObsvStride = 0x20, kChnlStride = 0x200, kMaxPeripherals = 8192, kCountMask = 0x1fff, kPpidMask = 0x1fff;
 constexpr uint8_t kRegType = 0x04;
 
-// The caller's 32-bit MMIO by physical address, and a delay.
+// The caller's 32-bit MMIO by physical address, and a delay. A transaction runs with the interrupts off (Sm8750Spmi.h), where mapping
+// a page panics, so `map` makes a channel's page reachable first; false when it cannot.
 struct Io {
   void *ctx = nullptr;
+  bool (*map)(void *ctx, uint64_t pa) = nullptr;
   uint32_t (*rd)(void *ctx, uint64_t pa) = nullptr;
   void (*wr)(void *ctx, uint64_t pa, uint32_t value) = nullptr;
   void (*delayUs)(void *ctx, unsigned us) = nullptr;
@@ -54,6 +56,10 @@ class Peripheral {
       if (ee == 0) break;
     }
     if (apid < 0) return "the peripheral is not in the arbiter's map";
+    if (!io_.map(io_.ctx, obsv())) {
+      apid = -1;
+      return "the peripheral's read channel does not map";
+    }
     uint8_t id[2] = {};
     if (!channelRead(obsv(), kRegType, id, 2, true)) return "the peripheral's TYPE did not read";
     type = id[0];
@@ -69,6 +75,7 @@ class Peripheral {
     writable_ = false;
     if (apid < 0) return "the peripheral was not found";
     if (owner != 0) return "the peripheral belongs to another execution environment";
+    if (!io_.map(io_.ctx, chnl())) return "the peripheral's write channel does not map";
     uint8_t id[2] = {};
     if (!channelRead(chnl(), kRegType, id, 2, true)) return "the write channel did not answer the TYPE read";
     if (!type || id[0] != type || id[1] != subtype) return "the write channel answers with another peripheral's TYPE";

@@ -112,8 +112,9 @@ void ioWr(void *, uint64_t pa, uint32_t value)
 {
   if (const uintptr_t va = pageVa(pa)) wr32(va, value);
 }
+bool ioMap(void *, uint64_t pa) { return pageVa(pa) != 0; }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8850spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+const sm8850spmi::Io gIo = {nullptr, ioMap, ioRd, ioWr, ioDelay};
 
 SpmiPort gPort;
 Survey gSurvey;

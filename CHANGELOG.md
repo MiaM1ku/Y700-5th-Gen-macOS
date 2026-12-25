@@ -1,7 +1,26 @@
 # 更新日志 (Changelog)
 
+## [v0.2.7] - 2026-12-25
+
+> 修复 v0.2.6 无法启动的问题。已在 16 GB 机型上确认可正常开机；12 GB 镜像使用相同的内核与组件，尚未实机启动。手电、摄像头与 microSD 的实际功能仍待实机验证。
+
+### 修复
+- **v0.2.6 启动约 0.6 秒后内核崩溃 (`Sm8750Torch`)**：手电驱动在关中断的 SPMI 事务中首次映射寄存器页，触发内存分配断言。现在进入事务前先完成映射，并新增可重现该问题的宿主测试。
+- **打开摄像头时的同类崩溃 (`Sm8750Camera`)**：与手电共用同一段 SPMI 代码，一并修复。
+- **摄像头与 microSD 找不到电源 (`board.toml`)**：RPMh 电源名误用旧平台的 `ldob9` 格式，现改为本机的 `L9B_E0` 格式。
+- **microSD 中断 (`Sm8750Sdhc`)**：改为在控制器时钟开启后才接入，避免时钟关闭时访问寄存器。
+
+### 工具
+- `pack-baldur-esp.py` 新增 `--without torch|camera|sdhc`（可重复），用于打包关闭指定驱动的镜像。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+- 从 v0.2.5 升级的用户请同时查看 [v0.2.6 的更新内容](https://github.com/MiaM1ku/Y700-5th-Gen-macOS/blob/main/CHANGELOG.md)，这些改动首次随可启动的版本提供。
+
 ## [v0.2.6] - 2026-12-25
 
+> **请勿刷入：本版启动时会内核崩溃，请使用 v0.2.7。**
+>
 > 本版改动通过了宿主测试与镜像打包校验，**尚未完成实机验证**。启动异常时重启即回退 Android，刷回 v0.2.5 的 ESP 即可恢复。
 
 ### 待实机验证
@@ -22,7 +41,6 @@
 
 ### 刷机说明（12 GB / 16 GB 双内存版本）
 - 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
-- 单独关闭新驱动：从 `tools/pack-baldur-esp.py` 去掉 `baldur-torch=2`、`baldur-camera=1` 或 `baldur-sdhc=1` 后重新打包。
 
 ## [v0.2.5] - 2026-12-24
 

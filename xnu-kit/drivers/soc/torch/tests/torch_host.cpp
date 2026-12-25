@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "TorchSpmi.h"
 #include <assert.h>
+#include <set>
 #include <stdio.h>
 using namespace sm8750torch;
 struct Fake {
@@ -17,12 +18,25 @@ struct Fake {
     }
     Bus bus() { return {this,read,write}; }
 };
+// The shared SPMI lock with a mark for "interrupts off": in there a page that is not mapped yet must not be touched.
+bool gMasked=false;
+Sm8750SpmiWords gWords={};
+uintptr_t mask(void *) { const bool was=gMasked; gMasked=true; return was; }
+void unmask(void *,uintptr_t was) { gMasked=was!=0; }
+uint64_t self(void *) { return 1; }
+void spin(void *) {}
+const Sm8750SpmiLockOps gLockOps={nullptr,mask,unmask,self,spin,nullptr};
+Sm8750SpmiLock gLock={&gWords,1,0,&gLockOps,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 // The arbiter: bus 0 holds the flash module twice (APID 7 another EE's, APID 1500 ours); every channel runs the real command words.
 struct Arbiter {
     Fake module; uint32_t ver=0x80000000; uint32_t owner=0; int channelApid=1500; unsigned chnlWrites=0, stray=0;
-    uint32_t data[2]={}, wdata=0;
+    uint32_t data[2]={}, wdata=0; std::set<uint64_t> pages; uint64_t unmappable=0;
+    static bool map(void *p, uint64_t pa) {
+        auto &a=*static_cast<Arbiter *>(p); if (a.unmappable && pa>=a.unmappable) return false;
+        assert(!gMasked || a.pages.count(pa>>12)); a.pages.insert(pa>>12); return true;
+    }
     static uint32_t rd(void *p, uint64_t pa) {
-        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi;
+        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi; map(p,pa);
         if (pa==kCore) return a.ver;
         if (pa==kCore+4 || pa==kCore+8) return 2048;
         if (pa>=kMap && pa<kMap+0x8000) { const unsigned i=unsigned(pa-kMap)/4; return i==7 || i==1500 ? kPpid : i<1600 ? 0x100u+(i&0x7f) : 0; }
@@ -31,7 +45,7 @@ struct Arbiter {
         return off==0x08 ? 1u : off==0x18 ? a.data[0] : off==0x1c ? a.data[1] : 0;
     }
     static void wr(void *p, uint64_t pa, uint32_t v) {
-        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi;
+        auto &a=*static_cast<Arbiter *>(p); using namespace sm8850spmi; map(p,pa);
         const bool chnl=pa>=kChnls; const uint64_t base=chnl ? kChnls+0x200ull*1500 : kObsv+0x20ull*1500;
         if (pa<base || pa>=base+0x20) { ++a.stray; return; }
         const uint32_t off=uint32_t(pa-base); if (off==0x10) a.wdata=v; if (off) return;
@@ -43,7 +57,7 @@ struct Arbiter {
         memcpy(a.data,b,8);
     }
     static void delay(void *, unsigned) {}
-    sm8850spmi::Io io() { return {this,rd,wr,delay}; }
+    sm8850spmi::Io io() { return {this,map,rd,wr,delay}; }
     Arbiter() { module.reg[kRegType]=kTypeFlash; module.reg[kRegSubtype]=kSubtype4ch; }
 };
 void arbiter() {
@@ -59,10 +73,15 @@ void arbiter() {
     assert(!f.pmic.open(foreign.io(),kPpid) && f.pmic.allowWrites() && !f.pmic.writable());
     Arbiter aliased; aliased.channelApid=9; SpmiPort g;
     assert(!g.pmic.open(aliased.io(),kPpid) && g.pmic.allowWrites() && !g.pmic.write(kRegModuleEn,0x80) && !aliased.chnlWrites);
+    Arbiter noObsv; noObsv.unmappable=sm8850spmi::kObsv; SpmiPort m; assert(m.pmic.open(noObsv.io(),kPpid) && m.pmic.apid<0);
+    Arbiter noChnl; noChnl.unmappable=sm8850spmi::kChnls; SpmiPort n;
+    assert(!n.pmic.open(noChnl.io(),kPpid) && n.pmic.allowWrites() && !n.pmic.writable());
+    assert(gLock.takes && !gMasked);
     Arbiter old; old.ver=0x70000000; SpmiPort h; assert(h.pmic.open(old.io(),kPpid));
     SpmiPort none; assert(none.pmic.open(a.io(),0xabc) && none.pmic.apid<0);
 }
 int main() {
+    sm8750_spmi_host_lock=&gLock;
     arbiter();
     static_assert(kDefaultLevel==0 && kOnMa==500 && kHardMaxMa==500);
     static_assert(kLampChannelMask==0x09 && kLampChannels==2);

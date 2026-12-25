@@ -261,9 +261,9 @@ struct Model {
   {
     CHECK(!titan() && !mm1 && !domains && !dmaBusy && !refused);
     for (auto &v : railOn) {
-      const bool shared = v.first == "ldob11" || v.first == "ldoi3" || v.first == "ldod3" || v.first == "ldod1";
+      const bool shared = v.first == "L11B_E0" || v.first == "L3I_E0" || v.first == "L3D_E0" || v.first == "L1D_E0";
       CHECK(v.second == (shared ? 1u : 0u));
-      if (v.first == "ldoi3" || v.first == "ldod3" || v.first == "ldod1") CHECK(!railMv.count(v.first));   // never given a voltage
+      if (v.first == "L3I_E0" || v.first == "L3D_E0" || v.first == "L1D_E0") CHECK(!railMv.count(v.first));   // never given a voltage
     }
     CHECK(!padHigh(board->resetPpid) && (pads[board->mclkPpid][0x46] & 0x80) == 0 && pads[board->mclkPpid][0x44] == 0x01);
     CHECK(!on(kGcc + kGccCameraAhb) && !on(kGcc + kGccCameraHfAxi) && !(reg[kCamCc + kPllOpmode] & 1));

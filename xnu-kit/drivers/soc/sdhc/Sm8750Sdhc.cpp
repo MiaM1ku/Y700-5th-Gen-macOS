@@ -331,10 +331,6 @@ bool Sm8750Sdhc::setUp()
   fIo.detect.write(0, (fIo.detect.ctl & ~sm8750tlmm::kCtlConfig) |
                           ((fIo.detect.ctl & sm8750tlmm::kCtlEgpioPresent) ? sm8750tlmm::kCtlEgpioEnable : 0u));
 
-  if (const IOReturn r = fIo.line.attach(sm8750irq::intid(BALDUR_SDHC_SPI), false, interrupt, &fIo); r != kIOReturnSuccess) {
-    note("interrupt %u: %#x", sm8750irq::intid(BALDUR_SDHC_SPI), r);
-    return false;
-  }
   char why[120] = {};
   if (fPin.open("Sm8750Sdhc", BALDUR_SDHC_DETECT_GPIO, uintptr_t(fIo.detect.regs), sm8750irq::tlmm::Trigger::both, why, sizeof why))
     __atomic_store_n(&fWake, &fPin.s->gen[fPin.slot], __ATOMIC_RELEASE);
@@ -349,6 +345,12 @@ Result Sm8750Sdhc::bringUp(CardInfo &card)
   if (!pathVote(true)) return Result::power;
   pads(true);
   Result e = fHost->start();
+  // The handler reads the controller, so the line is attached only once its clocks run; it is never detached.
+  if (e == Result::ok && !fIo.line.up &&
+      fIo.line.attach(sm8750irq::intid(BALDUR_SDHC_SPI), false, interrupt, &fIo) != kIOReturnSuccess) {
+    note("interrupt %u: %#x", sm8750irq::intid(BALDUR_SDHC_SPI), fIo.line.result);
+    e = Result::unsupported;
+  }
   if (e == Result::ok) e = smmuUp() ? fHost->open(card) : Result::dma;
   if (e != Result::ok) takeDown();
   return e;
