@@ -648,7 +648,7 @@ static void draw_os_card(const Canvas *c, int item, int selected) {
     if (item == ITEM_ANDROID) {
         draw_android_icon(c, cx, icon_cy, selected ? 0x3DDC84U : 0x2A9D62U, fill);
         draw_text_centered(c, cx, y + 540, "Android", 9, TEXT_PRIMARY);
-        draw_text_centered(c, cx, y + 648, "ColorOS 16  (Slot A)", 4, subcol);
+        draw_text_centered(c, cx, y + 648, "Android  (Slot A)", 4, subcol);
     } else {
         draw_macos_icon(c, cx, icon_cy, selected);
         draw_text_centered(c, cx, y + 540, "macOS", 9, TEXT_PRIMARY);
@@ -1101,7 +1101,7 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     if (chosen == ITEM_ANDROID) {
-        draw_status_banner(&cv, "Rebooting to Android (ColorOS 16)...", 0x34D399U);
+        draw_status_banner(&cv, "Rebooting to Android...", 0x34D399U);
         if (bs->Stall) bs->Stall(150000U);
         if (rt && rt->ResetSystem) {
             rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);

@@ -22,20 +22,25 @@ backup_tcc() {
 
 grant_accessibility() {
   local client="$1"
+  if [[ "$client" == *$'\n'* || "$client" == *$'\r'* ]]; then
+    echo "错误：client 参数不能包含换行符。" >&2
+    exit 1
+  fi
+  local sql_client="${client//\'/\'\'}"
   local client_type="0"
   if [[ "$client" == /* ]]; then
     client_type="1"
   fi
   backup_tcc
   local exists
-  exists=$(sqlite3 "$TCC_DB" "SELECT COUNT(*) FROM access WHERE service='kTCCServiceAccessibility' AND client='${client}';")
+  exists=$(sqlite3 "$TCC_DB" "SELECT COUNT(*) FROM access WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';")
   if [ "$exists" -gt 0 ]; then
-    sqlite3 "$TCC_DB" "UPDATE access SET auth_value=2, auth_reason=4, csreq=NULL, last_modified=CAST(strftime('%s','now') AS INTEGER) WHERE service='kTCCServiceAccessibility' AND client='${client}';"
+    sqlite3 "$TCC_DB" "UPDATE access SET auth_value=2, auth_reason=4, csreq=NULL, last_modified=CAST(strftime('%s','now') AS INTEGER) WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';"
   else
-    sqlite3 "$TCC_DB" "INSERT INTO access(service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified) VALUES('kTCCServiceAccessibility','${client}',${client_type},2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,CAST(strftime('%s','now') AS INTEGER));"
+    sqlite3 "$TCC_DB" "INSERT INTO access(service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified) VALUES('kTCCServiceAccessibility','${sql_client}',${client_type},2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,CAST(strftime('%s','now') AS INTEGER));"
   fi
   echo "==> 已无弹窗授予辅助功能权限 (kTCCServiceAccessibility):"
-  sqlite3 "$TCC_DB" "SELECT service,client,client_type,auth_value,auth_reason,datetime(last_modified,'unixepoch','localtime') FROM access WHERE service='kTCCServiceAccessibility' AND client='${client}';"
+  sqlite3 "$TCC_DB" "SELECT service,client,client_type,auth_value,auth_reason,datetime(last_modified,'unixepoch','localtime') FROM access WHERE service='kTCCServiceAccessibility' AND client='${sql_client}';"
 }
 
 register_status_trio_power_helper() {
