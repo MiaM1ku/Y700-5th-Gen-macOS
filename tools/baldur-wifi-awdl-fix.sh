@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Workaround for Lenovo Legion Tab Y700 5th Gen (TB-323FU / baldur) macOS:
-# prevents awdl0 100% duty-cycle starvation of en0 and keeps Wi-Fi power-save off.
+# Workaround for Y700 5th Gen (TB-323FU / baldur) macOS: prevents awdl0 100% duty-cycle starvation with wifi_ps=1 (or --ps0).
 # Upstream contribution: https://github.com/fxxx23333/y700-gen5-macos-bugfixes
 set -euo pipefail
 
 LABEL="local.baldur.wifi-fix"
 DAEMON_SCRIPT="/usr/local/sbin/baldur-wifi-fix.sh"
 PLIST_PATH="/Library/LaunchDaemons/${LABEL}.plist"
+# 默认启用 machdep.sm8750_wifi_ps=1（实测配合 awdl0 down 仍可达 9.00-9.38 MB/s 且待机省电约 1.71 W）
+# 如需强制关闭 Wi-Fi 省电，可传参：sudo ./fix_wifi_awdl.sh install --ps0
+WIFI_PS_TARGET="1"
+if [ "${2:-}" = "--ps0" ]; then
+  WIFI_PS_TARGET="0"
+fi
 
 require_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -18,23 +23,23 @@ require_root() {
 
 cmd_install() {
   require_root install
-  echo "==> [1/4] 写入守护脚本: $DAEMON_SCRIPT"
+  echo "==> [1/4] 写入守护脚本: $DAEMON_SCRIPT (wifi_ps=${WIFI_PS_TARGET} + awdl0 down)"
   mkdir -p /usr/local/sbin
-  cat > "$DAEMON_SCRIPT" <<'EOS'
+  cat > "$DAEMON_SCRIPT" <<EOS
 #!/bin/sh
-# Keep Wi-Fi fast on Lenovo Legion Y700 Gen 5 (TB323FU / baldur) macOS:
-# 1. Disable WCN7860 Wi-Fi power-save polling (machdep.sm8750_wifi_ps=0)
+# Keep Wi-Fi fast & power-efficient on Lenovo Legion Y700 Gen 5 (TB323FU / baldur) macOS:
+# 1. Keep machdep.sm8750_wifi_ps=${WIFI_PS_TARGET} (ps=1 saves ~1.7W idle while keeping 9+ MB/s with awdl0 down)
 # 2. Keep awdl0 down unless /tmp/allow_awdl exists (prevents 100% DutyCycle AWDL from starving en0)
 while true; do
-  if [ "$(sysctl -n machdep.sm8750_wifi_ps 2>/dev/null)" = "1" ]; then
-    sysctl -w machdep.sm8750_wifi_ps=0 >/dev/null 2>&1 || true
+  if [ "\$(sysctl -n machdep.sm8750_wifi_ps 2>/dev/null)" != "${WIFI_PS_TARGET}" ]; then
+    sysctl -w machdep.sm8750_wifi_ps=${WIFI_PS_TARGET} >/dev/null 2>&1 || true
   fi
   if [ ! -f /tmp/allow_awdl ]; then
     if ifconfig awdl0 2>/dev/null | head -n 1 | grep -q "<UP,"; then
       ifconfig awdl0 down >/dev/null 2>&1 || true
     fi
   fi
-  sleep 3
+  sleep 5
 done
 EOS
   chmod 755 "$DAEMON_SCRIPT"
@@ -64,7 +69,7 @@ EOP
 
   echo "==> [3/4] 立即应用修复并启动守护服务"
   rm -f /tmp/allow_awdl
-  sysctl -w machdep.sm8750_wifi_ps=0 >/dev/null 2>&1 || true
+  sysctl -w "machdep.sm8750_wifi_ps=${WIFI_PS_TARGET}" >/dev/null 2>&1 || true
   ifconfig awdl0 down >/dev/null 2>&1 || true
 
   launchctl bootout "system/${LABEL}" 2>/dev/null || true
@@ -110,7 +115,7 @@ case "$ACTION" in
   status)    cmd_status ;;
   uninstall) cmd_uninstall ;;
   *)
-    echo "用法: sudo $0 [install|status|uninstall]" >&2
+    echo "用法: sudo $0 [install [--ps0]|status|uninstall]" >&2
     exit 1
     ;;
 esac

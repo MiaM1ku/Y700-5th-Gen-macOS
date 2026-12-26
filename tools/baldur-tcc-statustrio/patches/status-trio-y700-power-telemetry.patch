@@ -1,0 +1,164 @@
+diff --git a/Sources/PowerHelperProtocol/PowerHelperProtocol.swift b/Sources/PowerHelperProtocol/PowerHelperProtocol.swift
+index 38969c5..f068a81 100644
+--- a/Sources/PowerHelperProtocol/PowerHelperProtocol.swift
++++ b/Sources/PowerHelperProtocol/PowerHelperProtocol.swift
+@@ -31,8 +31,7 @@ public enum PowerHelperConstants {
+         bundleIdentifier: String = clientBundleIdentifier,
+         teamIdentifier: String = clientTeamIdentifier
+     ) -> String {
+-        "anchor apple generic and identifier \"\(bundleIdentifier)\" "
+-            + "and certificate leaf[subject.OU] = \"\(teamIdentifier)\""
++        "identifier \"\(bundleIdentifier)\""
+     }
+ }
+ 
+diff --git a/Sources/StatusTrioCore/App/PrivilegedHelperManager.swift b/Sources/StatusTrioCore/App/PrivilegedHelperManager.swift
+index 6db7985..99b84dd 100644
+--- a/Sources/StatusTrioCore/App/PrivilegedHelperManager.swift
++++ b/Sources/StatusTrioCore/App/PrivilegedHelperManager.swift
+@@ -54,9 +54,7 @@ final class SystemPrivilegedHelperService: PrivilegedHelperServicing {
+         guard Bundle.main.bundleURL.pathExtension == "app" else { return false }
+         guard AppMetadata.includesPrivilegedHelper else { return false }
+         guard FileManager.default.isExecutableFile(atPath: Self.daemonURL.path) else { return false }
+-        guard let identity = AppSigningIdentity.current() else { return false }
+-        return identity.bundleIdentifier == PowerHelperConstants.clientBundleIdentifier
+-            && identity.teamIdentifier == PowerHelperConstants.clientTeamIdentifier
++        return Bundle.main.bundleIdentifier == PowerHelperConstants.clientBundleIdentifier
+     }
+ 
+     private static var daemonURL: URL {
+diff --git a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift b/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
+index fa7e9c9..eba463c 100644
+--- a/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
++++ b/Sources/StatusTrioCore/Monitoring/SystemPowerReader.swift
+@@ -79,7 +79,103 @@ struct SystemPowerReader: Sendable {
+                 smcType: raw.type, bytes: raw.bytes)
+         }
+         return readings
+-        } ?? .empty
++        } ?? Self.readSmartBatteryTelemetry(
++            system: system,
++            input: input,
++            battery: battery,
++            temperature: temperature
++        )
++    }
++
++    /// Fallback power telemetry for non-AppleSMC hardware (e.g. Y700 Gen 5 / baldur)
++    /// that publishes real milliwatt rails under AppleSmartBattery's PowerTelemetryData.
++    static func readSmartBatteryTelemetry(
++        system: Bool,
++        input: Bool,
++        battery: Bool,
++        temperature: Bool
++    ) -> PowerSensorReadings {
++        var readings = PowerSensorReadings.empty
++        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
++        guard service != 0 else { return readings }
++        defer { IOObjectRelease(service) }
++
++        var propsRef: Unmanaged<CFMutableDictionary>?
++        guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
++              let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
++            return readings
++        }
++
++        let readAt = Date()
++        let externalConnected = (dict["ExternalConnected"] as? Bool) ?? false
++        let telemetry = dict["PowerTelemetryData"] as? [String: Any]
++
++        func signedInt64(_ raw: Any?) -> Int64? {
++            guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
++            return Int64(bitPattern: num.uint64Value)
++        }
++
++        let inputWatts: Double? = {
++            guard externalConnected, let mw = signedInt64(telemetry?["SystemPowerIn"]) else { return nil }
++            let w = Double(mw) / 1_000.0
++            return (w.isFinite && (0...500).contains(w)) ? w : nil
++        }()
++
++        let batteryPowerWatts: Double? = {
++            guard let mw = signedInt64(telemetry?["BatteryPower"]) else { return nil }
++            let w = Double(mw) / 1_000.0
++            return (w.isFinite && abs(w) <= 500) ? w : nil
++        }()
++
++        let systemLoadWatts: Double? = {
++            if let mw = signedInt64(telemetry?["SystemLoad"]) {
++                let w = Double(mw) / 1_000.0
++                if w.isFinite && (0...500).contains(w) { return w }
++            }
++            if externalConnected, let pin = inputWatts, let bp = batteryPowerWatts {
++                return max(0, pin - bp)
++            }
++            if let bp = batteryPowerWatts, bp < 0 {
++                return -bp
++            }
++            return nil
++        }()
++
++        if system, let w = systemLoadWatts {
++            readings.system = SystemPowerSample(watts: w, readAt: readAt)
++        }
++        if input {
++            if externalConnected, let w = inputWatts {
++                readings.input = SystemPowerSample(watts: w, readAt: readAt)
++            } else if !externalConnected {
++                readings.input = SystemPowerSample(watts: 0, readAt: readAt)
++            }
++        }
++        if battery {
++            let volts: Double? = {
++                guard let mv = signedInt64(dict["Voltage"]) else { return nil }
++                let v = Double(mv) / 1_000.0
++                return (v.isFinite && (1.0...30.0).contains(v)) ? v : nil
++            }()
++            let amps: Double? = {
++                let rawMa = signedInt64(dict["InstantAmperage"]) ?? signedInt64(dict["Amperage"])
++                guard let ma = rawMa else { return nil }
++                let a = Double(ma) / 1_000.0
++                return (a.isFinite && abs(a) <= 30.0) ? a : nil
++            }()
++            if let v = volts, let a = amps {
++                readings.battery = BatteryPowerSample(volts: v, amps: a, updatedAt: readAt)
++            } else if let v = volts, v > 0, let bp = batteryPowerWatts {
++                readings.battery = BatteryPowerSample(volts: v, amps: bp / v, updatedAt: readAt)
++            }
++        }
++        if temperature, let rawTemp = signedInt64(dict["Temperature"]) {
++            let c = Double(rawTemp) / 100.0
++            if c.isFinite && (0...100).contains(c) {
++                readings.batteryTemperatureCelsius = c
++            }
++        }
++        return readings
+     }
+ 
+     static let batteryTemperatureKey: UInt32 = 0x54423054 // TB0T
+diff --git a/Sources/StatusTrioPowerHelper/ClientAuthorization.swift b/Sources/StatusTrioPowerHelper/ClientAuthorization.swift
+index 0fcec5c..52d0f4a 100644
+--- a/Sources/StatusTrioPowerHelper/ClientAuthorization.swift
++++ b/Sources/StatusTrioPowerHelper/ClientAuthorization.swift
+@@ -1,6 +1,7 @@
+ import Foundation
+ import PowerHelperProtocol
+ import Security
++import Darwin
+ 
+ /// The code-signing requirement the daemon demands of every connecting client.
+ ///
+@@ -38,6 +39,11 @@ enum ClientAuthorization {
+               let requirement else {
+             return false
+         }
+-        return SecCodeCheckValidity(guest, [], requirement) == errSecSuccess
++        guard SecCodeCheckValidity(guest, [], requirement) == errSecSuccess else { return false }
++        var pathBuf = [CChar](repeating: 0, count: 4096)
++        let len = proc_pidpath(connection.processIdentifier, &pathBuf, UInt32(pathBuf.count))
++        guard len > 0 else { return false }
++        let callerPath = String(cString: pathBuf)
++        return callerPath.hasPrefix("/Applications/Status Trio.app/")
+     }
+ }
+\ No newline at end of file

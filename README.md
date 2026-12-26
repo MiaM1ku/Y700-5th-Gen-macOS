@@ -83,17 +83,17 @@
 | **重力感应自动旋屏** | ADSP 6 轴 IMU (`lsm6dsv` + `stk3acx`) | ✅ 可用 | 0°/90°/180°/270° 四向自动旋转（含方向锁定开关、手动旋转菜单与 `CGDisplayFade` 硬件无半屏平滑过渡） |
 | **Wi-Fi 无线网络** | Qualcomm WCN7860 (`PCIe0`, 802.11ax/be) | ✅ 可用 | 2.4/5 GHz 扫描与联网正常，支持原生系统设置切换；实机已验证开机自动回连（`/private/var/db/sm8750-wifi/last-joined` 绕过 `System.keychain` ACL）；如遇 `awdl0` 100% 占空比导致网速极慢/断流，参见 [Wi-Fi AWDL 修复指南](docs/WIFI_AWDL_FIX.md) |
 | **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
-| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`） |
+| **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`）；如遇脱离电脑冷启动进 macOS 时 OTG 无响应（`GDSC=0222f801`），参见 [USB-C OTG 冷启动修复指南](docs/USB_OTG_COLD_BOOT_FIX.md) |
 | **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复** |
-| **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery` |
+| **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery`；Status Trio 实时功耗遥测补丁及系统设置权限弹窗避坑参见 [TCC 授权避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md) |
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减使用 macOS 原生指示并支持随旋屏动态换向；**短按电源键**开关屏幕；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
-| **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险 |
+| **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险；可选装 [UEFI 图形双系统启动菜单 (`BaldurBootGui.efi`)](docs/DUALBOOT_BOOT_GUI.md) 实现每次开机图形化选系统 |
 | **扬声器 / 麦克风** | 2 × AW88461 (`i2c4 0x34/0x37`) + WCD9395 SoundWire + ADSP SPF | ✅ 可用 | 硬件实测可用（`baldur-audio=3`）：内置双扬声器（2× AW88461 功放，加载 Music ACF）与内置麦克风（WCD9395 SoundWire）均已接入 macOS 默认内置音频设备；功放配置文件需用户从原厂安卓 `/vendor/firmware/aw882xx_acf.bin` 自行提取至 `build/baldur-fw/audio/aw882xx_acf.bin`（已加入 `.gitignore`，本仓不含任何闭源固件） |
 | **视频硬解 (VPU)** | Iris VPU 4.0 (`vpu40_2v.mbn`) | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC (`3840×2160`) VideoToolbox 硬件解码**（固件需用户从原厂安卓 `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含任何闭源固件） |
 | **摄像头 / 闪光灯** | CAMSS（后摄 S5KJNS / 前摄 GC08A8）+ PMH0101 手电 | ⏸️ 默认关闭 | 两者同时启用时 USB OTG 失效，原因待查；后摄固定焦点，暂不支持闪光拍照 |
 | **microSD 读卡器** | SDHC2（SDCC5）+ BH201 | 🔄 待实机验证 | 只读，SDR104 时序 / 100 MHz；写入将在实机验证只读后开放 |
-| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键熄屏，熄屏 5 分钟后自动进入 S2idle 休眠、按电源键唤醒，休眠与唤醒已实机验证（默认开启）；8 核 PSCI `ret` 运行期 cpuidle 已实机验证；亮屏待机功耗仍在优化 |
+| **休眠 (S2idle) & 空闲省电** | PSCI `CPU_SUSPEND` / PDC / RPMh | ✅ 可用 | 短按电源键熄屏，熄屏 5 分钟后自动进入 S2idle 休眠、按电源键唤醒，休眠与唤醒已实机验证（默认开启）；8 核 PSCI `ret` 运行期 cpuidle 已实机验证；亮屏待机功耗仍在优化，可选 [三档电源/刷新率自动联动与实测报告](docs/POWER_POLICY_AND_BENCHMARK.md) |
 
 ---
 
@@ -195,8 +195,8 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 │   ├── drivers/soc/          # BaldurGpu (Adreno 840)、BaldurAudio (AW88461+WCD9395)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
 │   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列（含 PMK8850 RTC / PSCI cpuidle）
 │   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
-├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本
-├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词与源码编译文档
+├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本，以及社区实用工具（baldur-boot-gui / baldur-power-policy / baldur-tcc-statustrio / baldur-wifi-awdl-fix）
+├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词、源码编译，以及社区修复与调优文档
 ├── PORTING_STATUS.md         # 逐子系统技术架构与移植状态
 ├── CHANGELOG.md              # 版本变更记录
 └── AGENTS.md                 # AI 助手操作红线规范
