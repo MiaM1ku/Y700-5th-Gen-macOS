@@ -85,7 +85,7 @@
 | **蓝牙 (Bluetooth)** | Qualcomm WCN7860 (`QUP3 SE5 UART18`, SPMI v8 `0x98c`) | ✅ 可用 | 实机已验证 WCN7860 固件加载（`step 412`）、BLE + 经典蓝牙扫描与外设连接正常（修复 Broadcom VSC `0xfce2`/`0xfe6e` 死锁，零重启循环） |
 | **USB-C OTG / 外设** | DWC3 xHCI (`0xa600000`) + `pmih0108` / `PTN3222` + 双口复用 `GPIO30` | ✅ 可用 | 实机已验证 USB 2.1 Hub（480 Mbps）及无线/有线键鼠稳定工作（3 中断源 + 4 ms/20 ms 自适应次级轮询 + Park Mode 关闭 + `HIDRMDeviceState=Allowed`）；如遇脱离电脑冷启动进 macOS 时 OTG 无响应（`GDSC=0222f801`），参见 [USB-C OTG 冷启动修复指南](docs/USB_OTG_COLD_BOOT_FIX.md) |
 | **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复** |
-| **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery`；Status Trio 实时功耗遥测补丁及系统设置权限弹窗避坑参见 [TCC 授权避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md) |
+| **电池与电源遥测** | PMIC-GLINK (`PMIC_RTR_SOCCP_APPS`) | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery`；Status Trio 实时功耗遥测补丁及系统设置权限弹窗避坑参见 [TCC 授权避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md)；免编译开源轻量菜单栏监控参见 [SwiftBar + BaldurStatus 指南](docs/BALDUR_STATUS_SWIFTBAR.md) |
 | **硬件时钟 (RTC)** | PMK8850 RTC (`PPID 0x061`) + SDAM2 (`0xbc`) | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机瞬间恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
 | **实体按键** | PMK8850 PON (Power / Vol-) + TLMM GPIO101 (Vol+) | ✅ 可用 | 音量加减使用 macOS 原生指示并支持随旋屏动态换向；**短按电源键**开关屏幕；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **双系统无缝切换** | A/B 槽位 (`boot_a`=Android, `boot_b`=macOS UEFI) | ✅ 可用 | 支持锁 BL (`efisp`)；通过 `baldur-set-tries1` 单次启动槽位 B，任意重启自动回退 Android，零变砖风险；可选装 [UEFI 图形双系统启动菜单 (`BaldurBootGui.efi`)](docs/DUALBOOT_BOOT_GUI.md) 实现每次开机图形化选系统 |
@@ -195,7 +195,7 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 │   ├── drivers/soc/          # BaldurGpu (Adreno 840)、BaldurAudio (AW88461+WCD9395)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
 │   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列（含 PMK8850 RTC / PSCI cpuidle）
 │   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
-├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本，以及社区实用工具（baldur-boot-gui / baldur-power-policy / baldur-tcc-statustrio / baldur-wifi-awdl-fix）
+├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本，以及社区实用工具（baldur-boot-gui / baldur-power-policy / baldur-status / baldur-tcc-statustrio / baldur-wifi-awdl-fix）
 ├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词、源码编译，以及社区修复与调优文档
 ├── PORTING_STATUS.md         # 逐子系统技术架构与移植状态
 ├── CHANGELOG.md              # 版本变更记录

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Restricted root helper for BaldurStatus (SwiftBar) menu bar controls.
+# Intended to be granted via /etc/sudoers.d/baldur-status (NOPASSWD) to avoid GUI password popups on acm_fastsim=1.
+set -e
+case "${1:-}" in
+  profile)
+    case "${2:-}" in
+      0|1|2)
+        touch /tmp/baldur_power_manual
+        /usr/sbin/sysctl -w "kern.baldur_cpu.thermal_profile=${2}" kern.baldur_cpu.cap0_khz=0 kern.baldur_cpu.cap1_khz=0 >/dev/null
+        ;;
+      auto)
+        rm -f /tmp/baldur_power_manual
+        /bin/launchctl kickstart -k system/local.baldur.power-auto >/dev/null 2>&1 || true
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  hz)
+    case "${2:-}" in
+      60|90|120|165)
+        touch /tmp/baldur_power_manual
+        ;;
+      auto)
+        rm -f /tmp/baldur_power_manual
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  reboot)
+    /sbin/reboot
+    ;;
+  *)
+    exit 2
+    ;;
+esac
