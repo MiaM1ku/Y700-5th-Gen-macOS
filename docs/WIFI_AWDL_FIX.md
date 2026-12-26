@@ -1,8 +1,10 @@
 # 解决 Y700 五代刷 macOS 后 Wi-Fi 速度极慢 / 断流（由 `awdl0` 100% 占空比死循环导致）
 
-> 上游社区排查与修复脚本来源：[`fxxx23333/y700-gen5-macos-bugfixes`](https://github.com/fxxx23333/y700-gen5-macos-bugfixes)
+> 社区排查、脚本与补丁来源：[`fxxx23333/y700-gen5-macos-bugfixes`](https://github.com/fxxx23333/y700-gen5-macos-bugfixes)
 
-适用设备：**联想拯救者 Y700 五代（`TB-323FU` / `baldur`，高通 SM8850 + WCN7860）**，原生运行 macOS 27.3（`v0.2.7` / `v0.2.8` 及同内核版本）。
+适用设备：**联想拯救者 Y700 五代（`TB323FU` / `baldur`，高通 SM8850 + WCN7860）**，原生运行 macOS 27.3（`MiaM1ku/Y700-5th-Gen-macOS` `v0.2.7` / `v0.2.8` 及同内核版本）。
+
+> **2026-12-26 v1.1 功耗实测更新**：进一步实测证实，造成断流的主因完全在于 `awdl0` 100% 占空比死循环；只要保持 `awdl0 down`，**重新开启 `machdep.sm8750_wifi_ps=1`（Wi-Fi 省电）仍可维持 9.00–9.38 MB/s 满速，且待机整机功耗可立省约 1.71 W**。因此本脚本默认改为 `wifi_ps=1 + awdl0 down`（并保留 `--ps0` 可选参数）。
 
 ---
 
@@ -22,76 +24,70 @@ com.apple.wifi.awdl0: LQM-WiFi:AWDL Active Time 6000ms(100%) 6.000s
 com.apple.p2p.awdl0: AWDLStateDump AWDL on for more than 30 seconds with no TX or RX
 ```
 
-由于高通 WCN7860 的正常上网接口 `en0` 与虚拟点对点接口 `awdl0` 共享同一套射频信道与时间片：
-1. **`awdl0` 100% 占空比空转**：几乎吃光了全部无线射频空口时间，导致 `en0` 的 TCP/TLS 数据包大量被饿死或严重超时；
-2. **默认开启 Wi-Fi 省电（`machdep.sm8750_wifi_ps=1`）**：空口本就紧张时，省电休眠会进一步放大延迟与丢包。
-
-并且即使手动执行一次 `sudo ifconfig awdl0 down`，只要打开访达、睡眠唤醒或重连 Wi-Fi，macOS 的 `sharingd` / `airportd` 又会自动把 `awdl0` 重新拉起，导致问题复发。
+由于高通 WCN7860 的正常上网接口 `en0` 与虚拟点对点接口 `awdl0` 共享同一套射频信道与时间片，`awdl0` 100% 占空比空转会吃光全部无线空口时间，导致 `en0` 的 TCP/TLS 数据包被严重饿死。即使手动执行 `sudo ifconfig awdl0 down`，打开访达、休眠唤醒或重连 Wi-Fi 后 `sharingd` / `airportd` 又会自动将其重新拉起。
 
 ---
 
-## 二、修复方案与实测效果
+## 二、修复方案与实测对比
 
-本仓库中的 [`tools/baldur-wifi-awdl-fix.sh`](../tools/baldur-wifi-awdl-fix.sh) 会在 macOS 中安装一个极轻量的系统级常驻守护进程（`LaunchDaemon`）：
+本目录下的 [[`tools/baldur-wifi-awdl-fix.sh`](../tools/baldur-wifi-awdl-fix.sh)](tools/baldur-wifi-awdl-fix.sh) 会在 macOS 中安装一个极轻量的系统级守护进程（`LaunchDaemon`）：
 - 安装路径：
   - 脚本：`/usr/local/sbin/baldur-wifi-fix.sh`
   - 服务：`/Library/LaunchDaemons/local.baldur.wifi-fix.plist`
-- 运行逻辑（每 3 秒轻量检查一次，几乎 0% CPU 占用）：
-  1. 自动保持 `machdep.sm8750_wifi_ps=0`（持久化关闭 Wi-Fi 省电模式）；
-  2. 若检测到 `awdl0` 被系统重新拉起为 `UP`（且不存在 `/tmp/allow_awdl` 临时放行标记），立即执行 `ifconfig awdl0 down`，彻底避免射频被 100% 占空比抢占。
+- 运行逻辑（每 5 秒检查一次，几乎 0% CPU 占用）：
+  1. 默认保持 `machdep.sm8750_wifi_ps=1`（开启 Wi-Fi 省电，兼顾待机续航）；
+  2. 若检测到 `awdl0` 被系统拉起为 `UP`（且不存在 `/tmp/allow_awdl` 临时放行标记），立即执行 `ifconfig awdl0 down`。
 
-### 实机修复前后对比（同一 iPhone 个人热点下实测）
+### 实机修复前后与省电对照实测
 
-| 测速项目 | 修复前（`awdl0` 100% 占空比） | 修复后（`awdl0` 关闭 + `wifi_ps=0`） |
-| --- | --- | --- |
-| 阿里云镜像（19.3 MB 文件） | `0 B/s`（超时失败） | **7.83 – 9.37 MB/s**（约 63–75 Mbps，2.1 秒下完） |
-| Cloudflare（10 MB 文件） | `0 B/s`（超时失败） | **4.30 MB/s**（约 34.4 Mbps，2.3 秒下完） |
-| IPv6 HTTPS 建连 | 5 秒超时 | **68 ms 正常响应** |
+| 状态配置 | 阿里云镜像测速（41.1 MB / 19.3 MB） | 165 Hz 亮屏待机均耗对比 |
+| :--- | :---: | :---: |
+| 修复前（`awdl0` 100% 占空比） | `0 B/s`（超时失败） | — |
+| 旧方案（`awdl0 down` + `wifi_ps=0`） | 7.83 – 9.37 MB/s | 14.15 W（多消耗 ~1.71 W） |
+| **v1.1 默认方案（`awdl0 down` + `wifi_ps=1`）** | **9.00 – 9.38 MB/s**（72–75 Mbps，无掉速） | **12.44 W（单 Wi-Fi 项立省 1.71 W）** |
 
 ---
 
 ## 三、修复后的影响（副作用与注意事项）
 
 1. **会停用苹果原生隔空投送（AirDrop）与依赖 AWDL 的点对点功能**：
-   - 因为 `awdl0` 被持续保持关闭，原生 AirDrop 不会工作。
-   - 日常跨设备传文件与同步剪贴板建议使用 **LocalSend**（局域网直传，不依赖 AWDL 也不需退出 Apple ID）。
-2. **Wi-Fi 待机功耗略微增加**：
-   - 持久化关闭 `machdep.sm8750_wifi_ps=0` 后，亮屏状态下 Wi-Fi 不再频繁在信标间隙休眠，换来稳定的低延迟与高吞吐；整体续航影响很小。
-3. **不影响的功能**：
+   - 实际上，上游移植版 macOS 的原生 AirDrop 本身也要求退出 Apple ID 且仅支持「所有人 + 6 位验证码」；日常跨设备传文件推荐使用 **LocalSend**。
+2. **不影响的功能**：
    - 不影响正常 Wi-Fi 上网（`en0`）、2.4G/5G 切换、IPv4/IPv6；
    - 不影响普通蓝牙键鼠/耳机配对与使用；
-   - 不影响开机自动回连 Wi-Fi（注：开机或手动开关 Wi-Fi 后约 15–20 秒才连上是 WCN7860 冷启动加载固件与双频被动扫描的固有耗时，与本脚本无关）。
+   - 不影响开机自动回连 Wi-Fi。
 
 ---
 
 ## 四、使用方法
 
-在平板的 macOS **终端（Terminal）** 中执行：
+在平板的 macOS **终端（Terminal）** 中进入本文件夹执行：
 
-### 1. 一键安装并立即生效（无需重启，重启后自动生效）
+### 1. 一键安装（默认节能满速模式 `wifi_ps=1` + `awdl0 down`）
 ```bash
 chmod +x tools/baldur-wifi-awdl-fix.sh
-sudo ./tools/baldur-wifi-awdl-fix.sh install
+sudo tools/baldur-wifi-awdl-fix.sh install
 ```
-（输入平板 macOS 登录密码，默认镜像密码为 `baldur`。）
+如需沿用旧版强制关闭 Wi-Fi 省电（`wifi_ps=0`）：
+```bash
+sudo tools/baldur-wifi-awdl-fix.sh install --ps0
+```
 
 ### 2. 查看当前运行状态
 ```bash
-sudo ./tools/baldur-wifi-awdl-fix.sh status
+sudo tools/baldur-wifi-awdl-fix.sh status
 ```
-正常输出应显示：`local.baldur.wifi-fix` 为 `running`、`machdep.sm8750_wifi_ps: 0`，且 `awdl0` 不含 `<UP,` 标志。
 
 ### 3. 如需临时启用隔空投送（不卸载脚本）
 ```bash
 touch /tmp/allow_awdl && sudo ifconfig awdl0 up
 ```
-用完后恢复满速网络（或重启后自动恢复）：
+用完后恢复满速网络：
 ```bash
 rm -f /tmp/allow_awdl
 ```
 
 ### 4. 一键彻底卸载并恢复系统默认状态
 ```bash
-sudo ./tools/baldur-wifi-awdl-fix.sh uninstall
+sudo tools/baldur-wifi-awdl-fix.sh uninstall
 ```
-卸载后会停止并删除守护进程与脚本，重新拉起 `awdl0` 并恢复 `machdep.sm8750_wifi_ps=1`。

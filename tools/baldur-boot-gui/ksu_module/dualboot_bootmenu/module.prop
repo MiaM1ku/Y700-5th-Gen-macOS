@@ -1,0 +1,6 @@
+id=dualboot_bootmenu
+name=Y700 Dual-Boot UEFI Menu Trigger
+version=v1.0
+versionCode=1
+author=Antigravity
+description=Arms Slot B (tries=1, succ=0) after Android boot_completed so every reboot/power-on shows BaldurBootGui.efi (Android / macOS).
