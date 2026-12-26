@@ -42,6 +42,9 @@
 @property (nonatomic, assign) int currentRefreshHz;
 @property (nonatomic, copy) NSArray<NSNumber *> *supportedRefreshRates;
 @property (nonatomic, assign) int currentScalePct;
+@property (nonatomic, assign) int bypassLimitPct;
+@property (nonatomic, assign) BOOL bypassChargeHeld;
+@property (nonatomic, assign) BOOL bypassExternalPower;
 @end
 
 @implementation BaldurControlCenterState
@@ -75,6 +78,7 @@
 - (void)ccToggleRotationFadeAnim;
 - (void)ccSelectRefreshRateHz:(int)hz;
 - (void)ccSelectScalePercent:(int)pct;
+- (void)ccSelectBypassLimitPct:(int)pct;
 - (void)ccRequestRestartToAndroid;
 @end
 
@@ -147,6 +151,7 @@ typedef enum {
     kCCActExtKbdHide,
     kCCActRefreshRate,
     kCCActScalePct,
+    kCCActBypassLimit,
     kCCActLockNowBottom,
     kCCActRestartAndroid,
 } BaldurCCActionId;
@@ -342,10 +347,10 @@ typedef struct {
 @end
 
 @implementation BaldurCCInteractiveView {
-    BaldurCCHitZone _zones[48];
+    BaldurCCHitZone _zones[64];
     int _zoneCount;
-    NSRect _cardRects[14];
-    CGFloat _cardRadii[14];
+    NSRect _cardRects[16];
+    CGFloat _cardRadii[16];
     int _cardCount;
     NSRect _trackSliderBar;
     NSRect _scrollSliderBar;
@@ -362,7 +367,7 @@ typedef struct {
 }
 
 + (CGFloat)preferredWidth { return 344.0; }
-+ (CGFloat)preferredHeight { return 624.0; }
++ (CGFloat)preferredHeight { return 686.0; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -385,7 +390,7 @@ typedef struct {
 }
 
 - (void)addCard:(NSRect)r radius:(CGFloat)rad {
-    if (_cardCount < 14) {
+    if (_cardCount < 16) {
         _cardRects[_cardCount] = r;
         _cardRadii[_cardCount] = rad;
         _cardCount++;
@@ -393,7 +398,7 @@ typedef struct {
 }
 
 - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
-    if (_zoneCount < 48) {
+    if (_zoneCount < 64) {
         _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
     }
 }
@@ -504,7 +509,18 @@ typedef struct {
     }
     y += 76.0 + gap;
 
-    // 9. Row 9: Lock Now | Restart to Android (y=582..618, bottom pad=6 -> total 624pt)
+    // 8B. Row 8B: Bypass Charging / Charge Limit (y=582..638)
+    NSRect rBypass = NSMakeRect(pad, y, cw, 56.0);
+    [self addCard:rBypass radius:18.0];
+    const int bypassVals[5] = { 0, 60, 70, 80, 90 };
+    CGFloat bpPillW = (cw - 24.0 - 6.0 * 4.0) / 5.0;
+    for (int i = 0; i < 5; ++i) {
+        [self addZone:NSMakeRect(pad + 12.0 + i * (bpPillW + 6.0), y + 25.0, bpPillW, 24.0)
+               action:kCCActBypassLimit param:bypassVals[i]];
+    }
+    y += 56.0 + gap;
+
+    // 9. Row 9: Lock Now | Restart to Android (y=644..680, bottom pad=6 -> total 686pt)
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
     [self addCard:rLockNow radius:18.0];
@@ -837,6 +853,51 @@ typedef struct {
     }
     y += 76.0 + gap;
 
+    // Row 8B: Bypass Charging (Charge Limit)
+    NSRect rBypass = NSMakeRect(pad, y, cw, 56.0);
+    baldurDrawGlassCard(rBypass, 18.0, st.bypassLimitPct > 0 ? 0.50 : 0.46, st.bypassLimitPct > 0 ? 0.24 : 0.20);
+    [@"旁路供电" drawAtPoint:NSMakePoint(pad + 14.0, y + 6.0) withAttributes:hAttr];
+    NSString *bpRight = nil;
+    NSColor *bpRightColor = [NSColor colorWithWhite:1.0 alpha:0.65];
+    if (st.bypassLimitPct <= 0) {
+        bpRight = @"关闭 · 充至 100%";
+    } else if (st.bypassChargeHeld) {
+        bpRight = [NSString stringWithFormat:@"上限 %d%% · 直供中", st.bypassLimitPct];
+        bpRightColor = [NSColor colorWithSRGBRed:0.25 green:0.86 blue:0.46 alpha:0.96];
+    } else if (st.bypassExternalPower) {
+        bpRight = [NSString stringWithFormat:@"上限 %d%% · 充电中", st.bypassLimitPct];
+        bpRightColor = [NSColor colorWithSRGBRed:0.45 green:0.78 blue:1.0 alpha:0.92];
+    } else {
+        bpRight = [NSString stringWithFormat:@"上限 %d%% · 未接电源", st.bypassLimitPct];
+        bpRightColor = [NSColor colorWithWhite:1.0 alpha:0.72];
+    }
+    NSDictionary *bpRAttr = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+                               NSForegroundColorAttributeName: bpRightColor };
+    NSSize bpRSz = [bpRight sizeWithAttributes:bpRAttr];
+    [bpRight drawAtPoint:NSMakePoint(pad + cw - 14.0 - bpRSz.width, y + 6.0) withAttributes:bpRAttr];
+
+    const int bypassVals[5] = { 0, 60, 70, 80, 90 };
+    NSArray<NSString *> *bypassLbls = @[ @"关闭", @"60%", @"70%", @"80%", @"90%" ];
+    CGFloat bpPillW = (cw - 24.0 - 6.0 * 4.0) / 5.0;
+    for (int i = 0; i < 5; ++i) {
+        NSRect br = NSMakeRect(pad + 12.0 + i * (bpPillW + 6.0), y + 25.0, bpPillW, 24.0);
+        BOOL sel = (bypassVals[i] == 0) ? (st.bypassLimitPct <= 0) : (st.bypassLimitPct == bypassVals[i]);
+        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:br xRadius:8.5 yRadius:8.5];
+        NSColor *fill = sel
+            ? (st.bypassChargeHeld && bypassVals[i] > 0
+                ? [NSColor colorWithSRGBRed:0.18 green:0.74 blue:0.38 alpha:0.92]
+                : baldurAccentBlue())
+            : [NSColor colorWithWhite:1.0 alpha:0.12];
+        [fill setFill];
+        [bp fill];
+        NSString *lbl = bypassLbls[(NSUInteger)i];
+        NSDictionary *la = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:(sel ? NSFontWeightSemibold : NSFontWeightMedium)],
+                              NSForegroundColorAttributeName: [NSColor whiteColor] };
+        NSSize lsz = [lbl sizeWithAttributes:la];
+        [lbl drawAtPoint:NSMakePoint(round(NSMidX(br) - lsz.width * 0.5), round(NSMidY(br) - lsz.height * 0.5)) withAttributes:la];
+    }
+    y += 56.0 + gap;
+
     // Row 9: Lock Now | Restart to Android
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
@@ -918,6 +979,7 @@ typedef struct {
         case kCCActExtKbdHide:      [self.delegate ccToggleHideOskOnExternalKbd]; break;
         case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
         case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
+        case kCCActBypassLimit:     [self.delegate ccSelectBypassLimitPct:z.param]; break;
         case kCCActLockNowBottom:   [self.delegate ccTriggerLockNow]; break;
         case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
         default: break;

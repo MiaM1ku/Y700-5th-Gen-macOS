@@ -1457,6 +1457,69 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     }
 }
 
+static void baldurReadBypassChargeState(int *outLimitPct, BOOL *outHeld, BOOL *outExternalPower) {
+    if (outLimitPct) *outLimitPct = 0;
+    if (outHeld) *outHeld = NO;
+    if (outExternalPower) *outExternalPower = NO;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurPower"));
+    if (svc) {
+        CFTypeRef limRef = IORegistryEntryCreateCFProperty(svc, CFSTR("ChargeLimitPercent"), kCFAllocatorDefault, 0);
+        if (limRef) {
+            if (CFGetTypeID(limRef) == CFNumberGetTypeID()) {
+                int32_t v = 0;
+                if (CFNumberGetValue((CFNumberRef)limRef, kCFNumberSInt32Type, &v) && outLimitPct) {
+                    *outLimitPct = (int)v;
+                }
+            }
+            CFRelease(limRef);
+        }
+        CFTypeRef heldRef = IORegistryEntryCreateCFProperty(svc, CFSTR("ChargeLimitHeld"), kCFAllocatorDefault, 0);
+        if (heldRef) {
+            if (CFGetTypeID(heldRef) == CFBooleanGetTypeID() && outHeld) {
+                *outHeld = CFBooleanGetValue((CFBooleanRef)heldRef) ? YES : NO;
+            }
+            CFRelease(heldRef);
+        }
+        IOObjectRelease(svc);
+    }
+    if (outExternalPower) {
+        io_service_t batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+        if (batt) {
+            BOOL ext = NO;
+            CFTypeRef rawRef = IORegistryEntryCreateCFProperty(batt, CFSTR("AppleRawExternalConnected"), kCFAllocatorDefault, 0);
+            if (rawRef) {
+                if (CFGetTypeID(rawRef) == CFBooleanGetTypeID()) {
+                    ext = CFBooleanGetValue((CFBooleanRef)rawRef) ? YES : NO;
+                }
+                CFRelease(rawRef);
+            } else {
+                CFTypeRef extRef = IORegistryEntryCreateCFProperty(batt, CFSTR("ExternalConnected"), kCFAllocatorDefault, 0);
+                if (extRef) {
+                    if (CFGetTypeID(extRef) == CFBooleanGetTypeID()) {
+                        ext = CFBooleanGetValue((CFBooleanRef)extRef) ? YES : NO;
+                    }
+                    CFRelease(extRef);
+                }
+            }
+            *outExternalPower = ext;
+            IOObjectRelease(batt);
+        }
+    }
+}
+
+static BOOL baldurApplyBypassChargeLimit(int pct) {
+    if (pct != 0 && (pct < 55 || pct > 100)) return NO;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurPower"));
+    if (!svc) return NO;
+    int32_t v = (int32_t)pct;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+    if (!num) { IOObjectRelease(svc); return NO; }
+    kern_return_t kr = IORegistryEntrySetCFProperty(svc, CFSTR("baldur-charge-limit"), num);
+    CFRelease(num);
+    IOObjectRelease(svc);
+    return kr == KERN_SUCCESS;
+}
+
 - (BaldurControlCenterState *)snapshotControlCenterState {
     BaldurControlCenterState *st = [[BaldurControlCenterState alloc] init];
     st.trackpadMode = _trackpadMode;
@@ -1486,6 +1549,13 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     st.currentRefreshHz = (int)llround(baldurCurrentRefreshRateHz());
     st.supportedRefreshRates = baldurSupportedRefreshRates();
     st.currentScalePct = _targetScalePct;
+    int bpLim = 0;
+    BOOL bpHeld = NO;
+    BOOL bpExt = NO;
+    baldurReadBypassChargeState(&bpLim, &bpHeld, &bpExt);
+    st.bypassLimitPct = bpLim;
+    st.bypassChargeHeld = bpHeld;
+    st.bypassExternalPower = bpExt;
     return st;
 }
 
@@ -1910,6 +1980,34 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
         [s positionPanels];
         [s refreshControlCenter];
     });
+}
+
+- (void)ccSelectBypassLimitPct:(int)pct {
+    if (pct != 0 && (pct < 55 || pct > 100)) return;
+    BOOL ok = baldurApplyBypassChargeLimit(pct);
+    if (ok) {
+        [[NSUserDefaults standardUserDefaults] setInteger:pct forKey:@"BaldurBypassLimitPctV1"];
+        [self refreshControlCenter];
+        if (pct == 0) {
+            [self showRotationHud:@"旁路供电已关闭"
+                         subtitle:@"恢复正常充电至 100%"
+                           symbol:@"battery.100.bolt"];
+        } else {
+            [self showRotationHud:[NSString stringWithFormat:@"旁路供电上限已设为 %d%%", pct]
+                         subtitle:@"达到上限后自动切换为适配器直供"
+                           symbol:@"bolt.shield.fill"];
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1600 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            BaldurOskApp *s = weakSelf;
+            if (s) [s refreshControlCenter];
+        });
+    } else {
+        [self showRotationHud:@"旁路供电设置失败"
+                     subtitle:@"请确认已升级至 v0.2.9 及以上内核"
+                       symbol:@"exclamationmark.triangle.fill"];
+    }
 }
 
 static OSStatus baldurSendLoginWindowRestartEvent(void) {
@@ -2523,6 +2621,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 
     __weak typeof(self) weakSelf = self;
     if (getuid() != 0) {
+        NSInteger savedBypass = [ud integerForKey:@"BaldurBypassLimitPctV1"];
+        if (savedBypass >= 55 && savedBypass <= 100) {
+            BOOL ok = baldurApplyBypassChargeLimit((int)savedBypass);
+            oskLog("baldur-osk: restored bypass charge limit=%ld%% ok=%d", (long)savedBypass, (int)ok);
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             BaldurOskApp *s = weakSelf;
