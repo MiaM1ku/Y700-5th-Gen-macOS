@@ -8,6 +8,7 @@
 #include "PortEvents.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#include "BaldurStandardCharge.h"
 #include "ChargeControls.h"
 #include "PumpLink.h"
 #include "PenLink.h"
@@ -39,6 +40,8 @@ struct Runtime {
 };
 static Runtime runtime;
 static bool baldurMode;
+static bool baldurUcsi = true;
+static uint8_t baldurUcsiConnector = BALDUR_UCSI_CONNECTOR;
 static bool portEvents;
 static unsigned chargeLimit;
 static bool inputSuspend;
@@ -200,7 +203,8 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation = 1;
     if (baldurMode) {
-        if (owner != PBM_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) return;
+        if (owner != PBM_OWNER && !(baldurUcsi && owner == SM8750_CONTRACT_OWNER) &&
+            !(portEvents && owner == USBC_PAN_OWNER)) return;
     } else {
         if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
              !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
@@ -228,6 +232,7 @@ struct Session {
     Sm8750ChargeContract contract;
     UsbcPanState port;
     ChargeModel model;
+    BaldurStandardCharge standard;
 };
 static Session session;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
@@ -243,19 +248,22 @@ static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
+    BaldurStandardCharge standard = session.standard;
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
-    if (pd != session.pd) model.firmwareReset();
-    else model.transportReset();
+    if (pd != session.pd) { model.firmwareReset(); standard.firmwareReset(); }
+    else { model.transportReset(); standard.transportReset(); }
     bzero(&session, sizeof(session));
     session.model = model;
+    session.standard = standard;
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     if (baldurMode) {
         pagani_bm_init(&session.battery);
         session.battery.no_vendor = 1;
         sm8750_contract_init(&session.contract);
-        sm8750_contract_link(&session.contract, 0);
+        sm8750_contract_link(&session.contract, ready && baldurUcsi);
+        session.contract.connector = baldurUcsiConnector;
         session.port.enable = ready && portEvents;
     } else {
         baldur_battery_init(&session.battery);
@@ -370,7 +378,7 @@ static void sample(uint64_t now) {
     if (pagani_bm_has(&b, PbmProbe13)) number("Probe13", (uint64_t)(int64_t)b.value[PbmProbe13], 64);
     ChargeView view;
     if (baldurMode) {
-        view.enabled = true;
+        view.enabled = !session.standard.held && !session.standard.inputSuspended;
     } else {
         const ChargeModel &m = session.model;
         const Levers::Applied &enable = m.levers.applied[ChgEn];
@@ -422,7 +430,7 @@ static void dispatch(const Frame &f, uint64_t now) {
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
-            if (!baldurMode) sm8750_contract_refresh(&c);
+            if (!baldurMode || baldurUcsi) sm8750_contract_refresh(&c);
             sm8750_port_publish(f.bytes, f.size);
         }
         return;
@@ -596,6 +604,50 @@ static void charge(uint64_t now) {
     telemetry(clock);
 }
 
+static void standardCharge(uint64_t now) {
+    Session &s = session;
+    PbmState &b = s.battery;
+    BaldurStandardCharge &sc = s.standard;
+    const uint64_t clock = now - asleep;
+    if (b.last_set_done != s.setDone) {
+        s.setDone = b.last_set_done;
+        const PbmSet &w = b.last_set;
+        const bool ours = sc.inFlight && w.tag == 0x100u + unsigned(sc.pending.kind) &&
+            w.opcode == sc.pending.opcode && w.property == sc.pending.property && w.value == sc.pending.value;
+        if (ours) sc.ack(b.last_set_result, clock);
+        s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
+    }
+    if (sc.inFlight || b.queued || b.set_in_flight ||
+        b.cycles_done == s.decided || b.cycles_done < s.decideAfter) return;
+    s.decided = b.cycles_done;
+    auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
+    StandardFacts sf = {};
+    sf.online = has(PbmUsbOnline) && b.value[PbmUsbOnline] != 0;
+    sf.capacityKnown = has(PbmCapacity) && b.value[PbmCapacity] >= 0 && b.value[PbmCapacity] <= 10000;
+    sf.capacity = sf.capacityKnown ? uint32_t(b.value[PbmCapacity]) : 0;
+    sf.fccKnown = has(PbmChargeLimit) && b.value[PbmChargeLimit] >= 0;
+    sf.fccUA = sf.fccKnown ? uint32_t(b.value[PbmChargeLimit]) : 0;
+    sf.fccMaxKnown = has(PbmChargeLimitMax) && b.value[PbmChargeLimitMax] > 0;
+    sf.fccMaxUA = sf.fccMaxKnown ? uint32_t(b.value[PbmChargeLimitMax]) : 0;
+    sf.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+    sf.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+    sf.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+    const StandardWrite w = sc.decide(sf, clock);
+    if (w.valid) {
+        if (pagani_bm_set(&b, w.opcode, w.property, w.value, 0x100u + unsigned(w.kind)))
+            sc.ack(-1, clock);
+    }
+    number("ChargeLimitPercent", sf.limit);
+    flag("ChargeLimitHeld", sc.held);
+    flag("InputSuspended", sc.inputSuspended);
+    if (sc.lastOpcode) {
+        number("StandardLastWriteOpcode", sc.lastOpcode);
+        number("StandardLastWriteProperty", sc.lastProperty);
+        number("StandardLastWriteValue", sc.lastValue);
+        number("StandardLastWriteResult", uint32_t(sc.lastResult));
+    }
+}
+
 static void pump(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
@@ -640,23 +692,24 @@ static void pump(uint64_t now) {
         }
         if (slow) s.slowRefresh = now + 60000;
     }
-    if (!baldurMode && now >= s.contractRefresh) {
+    const bool useUcsi = !baldurMode || baldurUcsi;
+    if (useUcsi && now >= s.contractRefresh) {
         sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
     }
     /* One UCSI transport timeout quarantines the contract until the link is
      * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
      * while it keeps failing. */
-    if (!baldurMode && c.quarantined) {
+    if (useUcsi && c.quarantined) {
         if (!relinkAt) {
             relinkMs = relinkMs ? (relinkMs * 2 < 480000 ? relinkMs * 2 : 480000) : 30000;
             relinkAt = now + relinkMs;
         }
         if (now >= relinkAt) {
             sm8750_contract_link(&c, true);
-            c.connector = BALDUR_UCSI_CONNECTOR;
+            c.connector = baldurMode ? baldurUcsiConnector : BALDUR_UCSI_CONNECTOR;
             ++relinks; relinkAt = 0;
         }
-    } else if (!baldurMode && sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
+    } else if (useUcsi && sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
     if (now >= s.deadline) {
         if (s.readingPdos) s.readingPdos = false;
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
@@ -664,7 +717,8 @@ static void pump(uint64_t now) {
     // Decide first, so what is published is what was decided on this cycle.
     const bool completed = b.cycles_done != s.completed;
     s.completed = b.cycles_done;
-    if (!baldurMode) charge(now);
+    if (baldurMode) standardCharge(now);
+    else charge(now);
     if (completed) sample(now);
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
      * agreeing connector-status replies. Keep the battery owner serialized. */
@@ -678,7 +732,7 @@ static void pump(uint64_t now) {
             s.readingPdos = true; s.deadline = now + 1000;
         }
     }
-    if (!baldurMode && !s.readingPdos && (!verify || s.attemptedPdos)) {
+    if (useUcsi && !s.readingPdos && (!verify || s.attemptedPdos)) {
         unsigned n = sm8750_contract_next(&c, now, bytes);
         if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
     }
@@ -864,9 +918,9 @@ static void worker(void *, wait_result_t) {
                 if (c.poll_ms) c.poll_ms += slept;
                 if (c.notify_ms) c.notify_ms += slept;
                 if (c.reset_ms) c.reset_ms += slept;
-                if (ready && c.quarantined) {
+                if (ready && (!baldurMode || baldurUcsi) && c.quarantined) {
                     sm8750_contract_link(&c, true);
-                    c.connector = BALDUR_UCSI_CONNECTOR;
+                    c.connector = baldurMode ? baldurUcsiConnector : BALDUR_UCSI_CONNECTOR;
                 }
                 session.refresh = 0;
                 session.slowRefresh = 0;
@@ -885,6 +939,12 @@ static bool start(IOService *service) {
     uint32_t events = baldurMode ? 0u : 1u;
     PE_parse_boot_argn("baldur-port-events", &events, sizeof(events));
     portEvents = events != 0;
+    uint32_t ucsi = 1u;
+    PE_parse_boot_argn("baldur-ucsi", &ucsi, sizeof(ucsi));
+    baldurUcsi = ucsi != 0;
+    uint32_t ucsiConn = BALDUR_UCSI_CONNECTOR;
+    PE_parse_boot_argn("baldur-ucsi-connector", &ucsiConn, sizeof(ucsiConn));
+    if (ucsiConn >= 1u && ucsiConn <= 127u) baldurUcsiConnector = uint8_t(ucsiConn);
     PE_parse_boot_argn("baldur-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;
     runtime.service = service;

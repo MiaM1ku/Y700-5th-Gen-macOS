@@ -1,5 +1,26 @@
 # 更新日志 (Changelog)
 
+## [v0.2.9] - 2026-12-26
+
+> 整合社区实机验证工具链（PR #2），并修复活动监视器系统 CPU 统计恒为 `0.0%`、在 `baldurMode` 下启用标准 UCSI 观测与 `qcom_battmgr` 充电上限/旁路直供（Issue #3）。内核与 `BaldurPower` 改动已通过宿主测试与镜像打包校验，**尚待实机验证**；启动异常时重启即自动回退 Android。
+
+### 修复与增强（Issue #3）
+- **恢复活动监视器 / `top` 系统 CPU 统计 (`XNU MACH_DEV`)**：从 `config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch` 的 `MACH_DEV` 中移除 `config_skip_precise_user_kernel_time`，恢复精确用户态/内核态计时，`top` 与活动监视器不再恒显示 `0.0% sys`。
+- **`baldurMode` 标准 `qcom_battmgr` 充电上限 / 旁路直供 (`BaldurPower` / `BaldurStandardCharge`)**：在 `no_vendor = 1` 的联想 SM8850 `PMIC_RTR_SOCCP_APPS` 路径下新增纯标准充电控制状态机，仅使用标准 Qualcomm 属性（`PbmPropChargeControlLimit` `0x31/10` 与 `PbmPropUsbInputLimit` `0x33/5`，零 Oplus 私有写操作）：
+  - 支持 `baldur-charge-limit`（55–100%，5% 迟滞，到达上限后将电池充电电流设为 0 uA 实现插电旁路直供，并同步更新 `AppleSmartBattery` 充电状态）；
+  - 支持 root 权限 `baldur-input-suspend`；
+  - 拔电、驱动卸载或关机时自动恢复默认充电电流上限。
+- **`baldurMode` 启用标准 UCSI PPM 观测 (`BaldurPower`)**：允许 `SM8750_CONTRACT_OWNER` (`0x800b`) 在 `baldurMode` 下初始化并刷新 UCSI 连接器状态、`SourcePDOs`、`ActiveRDO` 与合约电压/电流（默认开启，可用 `baldur-ucsi=0` 关闭或 `baldur-ucsi-connector=1|2` 指定端口）。如部分 PD 充电器在 UCSI 初始化后仍停留在 5V/3A，可通过新暴露的 `SourcePDOs` / `ActiveRDO` 遥测继续排查。
+
+### 社区工具与文档（PR #2）
+- **Wi-Fi AWDL 修复升级至 v1.1 (`tools/baldur-wifi-awdl-fix.sh`, `tools/baldur-wifi-awdl-smart.sh`)**：保持 `awdl0 down` 时默认开启 `machdep.sm8750_wifi_ps=1` 兼顾满速与待机省电，并新增动态共存守护脚本。
+- **UEFI 图形双系统启动菜单 & 脱离电脑冷启动 USB-C OTG 修复 (`tools/baldur-boot-gui/`)**：新增 `BaldurBootGui.efi`（已改为通用 Android 文案）与 KernelSU `tries=1` 自动预置模块。
+- **三档电源/刷新率联动与压测套件 (`tools/baldur-power-policy/`)**：插电 165 Hz / 离电 120 Hz / 低电量锁频联动及 CPU/GPU 压测工具。
+- **TCC 授权避坑与 Status Trio 硬件功耗遥测补丁 (`tools/baldur-tcc-statustrio/`)**：提供无密码弹窗 TCC 授权脚本（已加固 SQL 转义）及 Status Trio 功耗遥测补丁。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.8] - 2026-12-25
 
 > 修复 v0.2.7 的 USB OTG 失效。已在 16 GB 机型上确认可正常开机、OTG 可用；12 GB 镜像使用相同的内核与组件，尚未实机启动。microSD 读卡仍待实机验证。

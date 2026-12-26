@@ -21,7 +21,8 @@ UniXNU 4e9ef649):
 - Drop lock_stats, config_iotrace, and config_memory_microstackshot
   from PERF_DBG_DEV, proc_ref_debug from KERNEL_DEV, and
   importance_trace from MACH_DEV.
-- Enable config_skip_precise_user_kernel_time in MACH_DEV.
+- Keep precise user/kernel time enabled in MACH_DEV so Activity Monitor
+  and top report system CPU usage accurately.
 
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
 index 7055fe2..ac6d2de 100644
@@ -62,7 +63,7 @@ index 7055fe2..ac6d2de 100644
  #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
  #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
 -#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
-+#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting config_task_suspend_stats ]
  #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
  #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
  #  SCHED_RELEASE =  [ SCHED_BASE ]
