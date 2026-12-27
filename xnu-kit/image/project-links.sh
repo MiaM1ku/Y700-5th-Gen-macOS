@@ -43,3 +43,10 @@ done < "$jobs"
 bt=/Library/Preferences/com.apple.MobileBluetooth.debug
 /usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements &&
     /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
+# AirDrop's 6-digit pairing codes are off by default unless the user set a preference:
+# with them on, macOS 27 drops _airdrop._tcp for same-Apple-Account peers and relies on
+# Apple's server device registration list, which non-SEP tablets cannot join (status 6001).
+airdrop=/Library/Preferences/com.apple.Sharing
+/usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||
+    { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false &&
+        printf 'project-links: %s PINPairingAirDrop=false\n' "$airdrop"; }

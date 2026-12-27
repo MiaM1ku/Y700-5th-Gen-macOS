@@ -85,8 +85,8 @@ static void testVscAndRxFramerAcrossSessions()
       0x04, 0x0e, 0x04, 0x01, 0x1a, 0xfc, 0x00,
       0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
       0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x02, 0x99,
-      0x04, 0x0e, 0x04, 0x01, 0xd0, 0xfd, 0x01,
-      0x04, 0x0e, 0x04, 0x01, 0x2e, 0xfc, 0x01,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x05, 0x00,
+      0x04, 0x0e, 0x06, 0x01, 0x2e, 0xfc, 0x01, 0x00, 0x00,
   };
   assert(toHost == expectedVsc);
 
@@ -345,12 +345,13 @@ static void testHfpScoVscRoutingAndFraming()
   std::vector<uint8_t> toHost;
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.empty());
-  assert(toHost.size() == 7u * 7u);
+  assert(toHost.size() == 7u * 9u);
   for (size_t i = 0; i < 7u; ++i) {
-    const uint8_t *ev = toHost.data() + i * 7u;
-    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
+    const uint8_t *ev = toHost.data() + i * 9u;
+    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x06 && ev[3] == 0x01);
     assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
     assert(ev[6] == 0x01u);  // Unknown HCI Command
+    assert(ev[7] == (liveUnknowns[i].plen ? 0x11u : 0u) && ev[8] == ev[7]);
   }
 
   // 1b. Broadcom subopcode VSCs 0xfce2 and 0xfe6e must return 16-byte status=0x00 echoing params[0]
@@ -955,6 +956,23 @@ static void testSrsAtomicScanTranslation()
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
   assert(!shim.leScanActive && !shim.txPending());
+
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042, which leaves the parameters as 0x2041 set them -> its own reply.
+  for (const bool on : {true, false}) {
+    toCtrl.clear();
+    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u);
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+    rxOut.clear();
+    shim.drainRx([&](const uint8_t *p, size_t n) {
+      rxOut.insert(rxOut.end(), p, p + n);
+      return n;
+    });
+    assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
+    assert(shim.leScanActive == on && !shim.txPending());
+  }
 }
 
 static void testExtAdvSetRandDeferredReplay()
