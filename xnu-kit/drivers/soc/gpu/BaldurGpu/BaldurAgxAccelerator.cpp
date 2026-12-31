@@ -210,7 +210,7 @@ extern "C" {
 bool opd2515_gpu_agx_up(void);
 bool opd2515_gpu_wait_if_recovering(uint32_t maxMs);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
-int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+int baldur_gpu_wait_until(uint32_t fence, uint64_t deadline);
 IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
 }
 
@@ -251,24 +251,12 @@ baldur_gpu_platform_function(const OSSymbol * functionName,
 		}
 		const uint32_t fence = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
 		const uint64_t deadlineAbs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
-		uint32_t waitMs = 2000u;
-		if (deadlineAbs != 0) {
-			const uint64_t now = mach_absolute_time();
-			if (now >= deadlineAbs) {
-				waitMs = 1u;
-			} else {
-				uint64_t remNs = 0;
-				absolutetime_to_nanoseconds(deadlineAbs - now, &remNs);
-				const uint64_t remMs = (remNs + 999999ull) / 1000000ull;
-				waitMs = remMs > 2000ull ? 2000u : (remMs < 1ull ? 1u : static_cast<uint32_t>(remMs));
-			}
-		}
-		// Let opd2515_gpu_wait() block across transient hang recovery instead of short-circuiting.
-		if (opd2515_gpu_wait(fence, waitMs) == 0) {
-			*static_cast<IOReturn *>(param3) = kIOReturnSuccess;
-		} else {
-			*static_cast<IOReturn *>(param3) = opd2515_gpu_agx_up() ? kIOReturnTimeout : kIOReturnNotResponding;
-		}
+		// Keep Baldur's existing 2 s safety bound even if the display supplies no deadline.
+		uint64_t limit = 0;
+		clock_interval_to_deadline(2000u, NSEC_PER_MSEC, &limit);
+		const int rc = baldur_gpu_wait_until(fence, deadlineAbs && deadlineAbs < limit ? deadlineAbs : limit);
+		*static_cast<IOReturn *>(param3) = rc == 0 ? kIOReturnSuccess :
+		    (rc == -2 ? kIOReturnTimeout : kIOReturnNotResponding);
 		*result = kIOReturnSuccess;
 		return true;
 	}
