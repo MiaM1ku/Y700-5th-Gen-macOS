@@ -804,6 +804,21 @@ typedef enum {
     kBaldurTouchLockRestore,
 } BaldurTouchLockAction;
 
+// The power key has already darkened the panel and muted touch. Give rapid
+// re-wakes a chance to cancel the additional WindowServer sleep request.
+// Never defer the PIN itself, a native password lock or an unknown policy.
+static inline unsigned baldur_display_sleep_delay_ms(bool touchLockPending,
+                                                      BaldurNativeScreenLockState policy,
+                                                      bool newlyArmed) {
+    if (touchLockPending && policy == kBaldurNativeScreenLockOff) return 8000u;
+    return newlyArmed ? 250u : 0u;
+}
+
+static inline bool baldur_display_sleep_still_due(uint64_t scheduled, uint64_t current,
+                                                  bool panelOff, bool displayAsleep) {
+    return scheduled == current && panelOff && !displayAsleep;
+}
+
 // loginwindow can post screenIsLocked / screenIsUnlocked even with screenLock off.
 // These events decide which UI is in front. They cannot satisfy a pending challenge.
 static inline BaldurTouchLockAction baldur_touch_lock_action(const BaldurLockArbitrationInput *in,

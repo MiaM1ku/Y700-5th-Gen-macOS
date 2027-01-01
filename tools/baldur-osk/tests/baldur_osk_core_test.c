@@ -343,6 +343,22 @@ static void testScreenLockSyncAndArbitration(void) {
     assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
 }
 
+static void testPowerKeyDisplaySleep(void) {
+    // The challenge must already be active before deferring display sleep.
+    assert(baldur_display_sleep_delay_ms(true, kBaldurNativeScreenLockOff, true) == 8000u);
+    assert(baldur_display_sleep_delay_ms(true, kBaldurNativeScreenLockOff, false) == 8000u);
+    assert(baldur_display_sleep_delay_ms(false, kBaldurNativeScreenLockOff, false) == 0u);
+    assert(baldur_display_sleep_delay_ms(false, kBaldurNativeScreenLockOn, false) == 0u);
+    assert(baldur_display_sleep_delay_ms(true, kBaldurNativeScreenLockOn, true) == 250u);
+    assert(baldur_display_sleep_delay_ms(true, kBaldurNativeScreenLockUnknown, true) == 250u);
+    assert(baldur_display_sleep_still_due(1, 1, true, false));
+    assert(!baldur_display_sleep_still_due(1, 1, false, false));
+    assert(!baldur_display_sleep_still_due(1, 1, true, true));
+    // Off -> on -> off: the first request cannot shorten the second interval.
+    assert(!baldur_display_sleep_still_due(1, 3, true, false));
+    assert(baldur_display_sleep_still_due(3, 3, true, false));
+}
+
 static void testTouchLockSurvivesSessionNotifications(void) {
     BaldurLockArbitrationInput in = {
         .touchUnlockEnabled = true,
@@ -390,6 +406,7 @@ int main(void) {
     testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
     testScreenLockSyncAndArbitration();
+    testPowerKeyDisplaySleep();
     testTouchLockSurvivesSessionNotifications();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;

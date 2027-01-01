@@ -1428,6 +1428,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BOOL _tapDrag;
 
     uint32_t _lastPowerShort;
+    uint64_t _displaySleepGeneration;
     BOOL _pwrInitDone;
     BOOL _screenOff;                    // baldur-screen-off as last followed
     NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
@@ -2803,17 +2804,23 @@ static BOOL baldurRestartMenuEnabled(void) {
                                                                             reason:@"follow the power key"];
     }
     if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
-    BOOL lock = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
-    // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
+    BOOL armed = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
+    unsigned delayMs = baldur_display_sleep_delay_ms(_lockScreen.locked, _nativeScreenLockState, armed);
+    uint64_t generation = ++_displaySleepGeneration;
+    oskLog("baldur-osk: display sleep scheduled in %u ms", delayMs);
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         BaldurOskApp *s = weakSelf;
-        if (s && s->_screenOff) [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
+        if (!s || !baldur_display_sleep_still_due(generation, s->_displaySleepGeneration,
+                                                  s->_screenOff, s->_displayAsleep)) return;
+        oskLog("baldur-osk: requesting display sleep");
+        [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
     });
 }
 
 - (void)screenTurnedOn {
     oskLog("baldur-osk: screen on");
+    ++_displaySleepGeneration;
     _sleepCheckAt = 0;
     if (_screenOffActivity) {
         [[NSProcessInfo processInfo] endActivity:_screenOffActivity];

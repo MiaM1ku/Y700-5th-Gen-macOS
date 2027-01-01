@@ -1797,7 +1797,8 @@ typedef struct {
     if (!_win) return;
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     if (!scr) return;
-    [_win setFrame:scr.frame display:YES];
+    if (NSEqualRects(_win.frame, scr.frame)) return;
+    [_win setFrame:scr.frame display:NO];
     [self layoutSubviewsForBounds:_win.contentView.bounds];
 }
 
@@ -1816,10 +1817,10 @@ typedef struct {
 - (void)restoreAfterWake {
     if (!_win) return;
     [self relayoutForScreenChange];
-    // A fade started just before display sleep may not have completed.
-    _win.alphaValue = 1.0;
-    [NSApp activateIgnoringOtherApps:YES];
-    [_win makeKeyAndOrderFront:nil];
+    if (_win.isVisible && _win.isKeyWindow) return;
+    if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+    if (_win.isVisible) [_win makeKeyWindow];
+    else [_win makeKeyAndOrderFront:nil];
 }
 
 - (void)unlockSuccess {
@@ -1982,6 +1983,7 @@ typedef struct {
                                                  backing:NSBackingStoreBuffered
                                                    defer:NO];
     _win.opaque = YES;
+    _win.animationBehavior = NSWindowAnimationBehaviorNone;
     _win.backgroundColor = [NSColor blackColor];
     _win.hasShadow = NO;
     _win.hidesOnDeactivate = NO;
@@ -2068,13 +2070,11 @@ typedef struct {
     [self applyActiveModeVisibility];
     [self updateClockAndLockout];
 
-    _win.alphaValue = 0.0;
+    // Present an opaque challenge immediately. A fade interrupted by display
+    // sleep can otherwise resume on the first visible frames after wake.
+    _win.alphaValue = 1.0;
     [NSApp activateIgnoringOtherApps:YES];
     [_win makeKeyAndOrderFront:nil];
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.16;
-        self->_win.animator.alphaValue = 1.0;
-    } completionHandler:nil];
 
     [_clockTimer invalidate];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
