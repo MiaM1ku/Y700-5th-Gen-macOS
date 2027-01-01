@@ -146,6 +146,14 @@ clang -DHOST_PREVIEW -O2 baldur_boot_gui.c -o host_preview
 python3 render_assets.py --medium ./NotoSansSC-Medium.otf --bold ./NotoSansSC-Bold.otf
 ```
 
+也可通过 `--theme nebula-dark` 切换内置的**液态星云玻璃暗夜居中主题**（纯程序化渲染，无需外部壁纸，通用无槽位硬编码文案；可加 `--preview-dir ./previews` 同步导出三种状态 PNG 预览）：
+
+```bash
+python3 render_assets.py --theme nebula-dark --preview-dir ./previews
+```
+
+如需自定义自动启动倒计时秒数（1–8 秒，默认 8 秒），编译 `baldur_boot_gui.c` 时传入 `-DCOUNTDOWN_SECONDS=4` 即可。重新生成 `menu_assets.h` / `menu_assets.rgb` 后务必重新编译 `BaldurBootGui.efi` 使其内联坐标保持同步。
+
 在仓库根目录运行偏好存储测试。测试用内存模拟 ESP 和 SPMI，覆盖只读卷、标记文件、方向与系统组合、写前检查和写后回读。
 
 ```bash

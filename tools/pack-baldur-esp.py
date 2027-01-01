@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -156,9 +157,21 @@ def main() -> None:
         for driver in (buttons_efi, picker_efi):
             if not driver.is_file() or driver.stat().st_size == 0:
                 raise SystemExit(f"Missing or empty boot driver: {driver} (use --without boot-gui for UniXNU)")
-        # Match deploy_picker.sh's RGB888 layout check before building either RAM variant.
-        if not picker_assets.is_file() or picker_assets.stat().st_size != 24_206_562:
-            raise SystemExit(f"Missing or invalid menu assets: {picker_assets}")
+        # Match deploy_picker.sh's RGB888 layout check against menu_assets.h before building either RAM variant.
+        picker_header = gui_dir / "src/menu_assets.h"
+        expected_assets_size = 24_206_562
+        if picker_header.is_file():
+            m = re.search(
+                r"moving_tip\s*=\s*\{\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*\}",
+                picker_header.read_text(encoding="ascii"),
+            )
+            if not m:
+                raise SystemExit(f"Invalid menu assets header (moving_tip missing): {picker_header}")
+            expected_assets_size = int(m.group(1)) + 3 * int(m.group(2)) * int(m.group(3))
+        if not picker_assets.is_file() or picker_assets.stat().st_size != expected_assets_size:
+            raise SystemExit(
+                f"Missing or invalid menu assets: {picker_assets} (expected {expected_assets_size} B)"
+            )
 
     meta = json.loads(disk_json.read_text(encoding="utf-8"))
     vols = {v["name"]: v for v in meta["main"]["volumes"]}

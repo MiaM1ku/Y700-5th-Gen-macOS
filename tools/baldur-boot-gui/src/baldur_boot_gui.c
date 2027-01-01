@@ -29,7 +29,9 @@
 #include <stddef.h>
 
 /* ===================== Configuration ===================== */
+#ifndef COUNTDOWN_SECONDS
 #define COUNTDOWN_SECONDS  8
+#endif
 #define TICK_MS            50
 #define COUNTDOWN_TICKS    ((COUNTDOWN_SECONDS) * 1000 / (TICK_MS))
 

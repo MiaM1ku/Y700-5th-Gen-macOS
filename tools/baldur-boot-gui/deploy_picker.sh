@@ -273,10 +273,22 @@ ANDROID
 deploy_picker() (
   local mode=$1 stage tmp guard_hash
   local module_dir="$SCRIPT_DIR/ksu_module/dualboot_bootmenu"
-  local efi="$SCRIPT_DIR/BaldurBootGui.efi" assets="$SCRIPT_DIR/src/menu_assets.rgb"
+  local efi="$SCRIPT_DIR/BaldurBootGui.efi" assets="$SCRIPT_DIR/src/menu_assets.rgb" header="$SCRIPT_DIR/src/menu_assets.h"
   if [[ $ACTION == install ]]; then
     [[ -s $efi && -s $assets ]] || { echo "Missing EFI or RGB assets" >&2; exit 1; }
-    [[ $(wc -c < "$assets") -eq 24206562 ]] || { echo "Invalid menu_assets.rgb size" >&2; exit 1; }
+    local expected_size=24206562
+    if [[ -r $header ]]; then
+      expected_size=$(python3 - "$header" <<'PY'
+import pathlib, re, sys
+m = re.search(r"moving_tip\s*=\s*\{\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*\}",
+              pathlib.Path(sys.argv[1]).read_text(encoding="ascii"))
+if not m:
+    raise SystemExit("Invalid menu_assets.h: moving_tip not found")
+print(int(m.group(1)) + 3 * int(m.group(2)) * int(m.group(3)))
+PY
+      ) || exit 1
+    fi
+    [[ $(wc -c < "$assets") -eq $expected_size ]] || { echo "Invalid menu_assets.rgb size (expected $expected_size)" >&2; exit 1; }
   fi
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
