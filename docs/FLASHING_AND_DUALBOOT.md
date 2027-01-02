@@ -167,6 +167,8 @@ adb push identity/IDENTITY.BIN /data/local/tmp/baldur-identity.new
 
 以后升级继续使用同一个 `identity/IDENTITY.BIN`，仍然先 `ensure` 再推送暂存。即使主机副本丢失，只要旧 ESP 的身份有效，更新脚本也会保留原身份。**此流程要求 `boot_b` 使用包含运行时身份注入的 UEFI；不读取 `IDENTITY.BIN` 的旧预编译 UEFI 会忽略该文件并保留构建占位值。**
 
+> **断代迁移警告**：从“旧预编译 UEFI、ESP 上没有 `IDENTITY.BIN`”的安装首次切到本流程属于断代更新。旧 ADT 中是构建占位身份，首次生成的随机 ECID、序列号、MLB 与网络地址会改变 `IOPlatformUUID` 及其派生的系统认证状态；实测可能导致系统钥匙串、软件 SecureToken、蓝牙配对或 Apple 登录状态失效，表现为系统身份认证失败或反复要求重新登录。已有旧安装迁移时，建议先备份个人文件，再整体重刷并重新初始化 macOS 系统盘，而不是只替换 ESP 或 `boot_b`。本流程生效后的后续 ESP 更新会原样保留 `IDENTITY.BIN`，不再发生第二次身份断代。
+
 手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。
 
 1. 脚本检查当前系统运行在 A，预检 B 槽固件，确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度。校验、写入和回读使用同一份私有压缩包。
