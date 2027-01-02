@@ -27,7 +27,7 @@
 namespace sm8750wifi {
 
 // The mapped windows. kWinCfg is the endpoint's 1 MiB configuration window, which is read only after iATU region 0 is enabled.
-enum Win : unsigned { kWinGcc, kWinTlmm, kWinTcsr, kWinParf, kWinPhy, kWinDbi, kWinAtu, kWinCfg, kWinCount };
+enum Win : unsigned { kWinGcc, kWinTlmm, kWinTcsr, kWinParf, kWinPhy, kWinDbi, kWinAtu, kWinCfg, kWinManager, kWinCount };
 
 enum Step : int {
   kStepRailsRead = 201, kStepRailVote = 202, kStepRailsCheck = 203, kStepPerst = 204, kStepWlanEn = 205,
@@ -451,6 +451,28 @@ inline bool wifiOffPins(const Hw &hw)
       return false;
   }
   return true;
+}
+
+struct PcieManagerState {
+  bool clocked = false;   // both of its clocks are voted; without them nothing of it is accessed
+  uint32_t power = 0, mask = 0;
+  bool ok() const { return clocked && power == kManagerOverride && mask == kManagerOverride; }
+};
+
+// The state manager beside the PCIe links counts as awake until it gets a program, and nobody here gives it one: the chip then
+// never sleeps as a whole. Vendor pci-msm.c pcie_init overrides its power state before it knows a link, in this order.
+inline PcieManagerState pcieManagerOverride(const Hw &hw)
+{
+  using namespace detail;
+  PcieManagerState s;
+  if (!hw.read || !hw.write) return s;
+  s.clocked = (rd(hw, kWinGcc, kGccVote10) & kVote10Rscc) == kVote10Rscc;
+  if (!s.clocked) return s;
+  wr(hw, kWinManager, kManagerPower, kManagerOverride, "PCIe state manager PWR_CTRL: override");
+  wr(hw, kWinManager, kManagerPowerMask, kManagerOverride, "PCIe state manager PWR_CTRL_MASK: override");
+  s.power = rd(hw, kWinManager, kManagerPower);
+  s.mask = rd(hw, kWinManager, kManagerPowerMask);
+  return s;
 }
 
 // ---- level 2 ----------------------------------------------------------------------------------------------------------------

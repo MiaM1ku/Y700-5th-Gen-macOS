@@ -97,6 +97,13 @@ constexpr uint32_t kGccPcie0AuxRcg = 0x6b094, kGccPcie0PhyAuxRcg = 0x6b0ac, kGcc
 constexpr uint32_t kGdscPwrOn = 1u << 31, kGdscSwCollapse = 1u << 0, kCbcrClkOff = 1u << 31, kCbcrHwCtl = 1u << 1, kBcrAssert = 1u << 0;
 constexpr uint32_t kCbcrForceMemCore = 1u << 14, kCbcrForcePeriph = 1u << 13;
 
+// ---- PCIe state manager (SM8850; vendor pci-msm.c pcie_init and its parameter pcie_sm_regs=0x1D07000,0x1040,0x1048,0x3000,0x1) ----
+// Base + PWR_CTRL and PWR_CTRL_MASK of the one link. No other register of the block is accessed.
+constexpr uint64_t kPcieManager = 0x01d08000;
+constexpr uint32_t kManagerPower = 0x40, kManagerPowerMask = 0x48, kManagerOverride = 1;
+// Its clocks, GCC_PCIE_RSCC_CFG_AHB_CLK and GCC_PCIE_RSCC_XO_CLK: gcc-kaanapali.c keeps both votes set for good.
+constexpr uint32_t kVote10Rscc = 1u << 20 | 1u << 21;
+
 // ---- TCSR clock references (SM8850 tcsrcc-kaanapali.c + baldur-live-fdt.dts clock-controller@1fd5044, bit 0) ----
 constexpr uint64_t kTcsrPcie0ClkRef = 0x01fd5044;
 
