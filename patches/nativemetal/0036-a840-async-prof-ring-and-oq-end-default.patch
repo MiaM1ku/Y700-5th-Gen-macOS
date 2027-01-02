@@ -1,0 +1,856 @@
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -79,22 +79,24 @@
+     }
+ }
+ 
+-// Baldur 0031: experimental barrier mode for A8XX emit_oq_end() (NM_A840_OQ_END_MODE, read once):
+-//   0 (safe default): CP_WAIT_FOR_IDLE + CP_BARRIER(1) (legacy / Mesa emit_counter_barrier<A8XX>)
++// Baldur 0031 + 0036: barrier mode for A8XX emit_oq_end() (NM_A840_OQ_END_MODE, read once):
++//   2 (default, promoted in 0036 after TB323FU silicon validation: 187/187 + 512-draw OQ stress
++//      mismatches=0, 1.74x faster): omit both CP_WAIT_FOR_IDLE and CP_BARRIER(1) (rely on epilogue
++//      emit_oq_wait_rb_done_gen8() and need_wfi in emit_oq_begin() on within-pass slot reuse)
+ //   1: CP_BARRIER(1) only (omit CP_WAIT_FOR_IDLE)
+-//   2: omit both CP_WAIT_FOR_IDLE and CP_BARRIER(1) (rely on epilogue emit_oq_wait_rb_done_gen8()
+-//      and need_wfi in emit_oq_begin() on within-pass slot reuse)
+-// Any other value falls back to 0. A7XX is unchanged.
++//   0: CP_WAIT_FOR_IDLE + CP_BARRIER(1) (legacy / Mesa emit_counter_barrier<A8XX>)
++// Any unrecognized value falls back to default (2). A7XX is unchanged.
+ [[maybe_unused]] uint32_t a840_oq_end_mode() {
+     if constexpr (!nm::kPm4Gen8) {
+         return 0u;
+     } else {
+         static const uint32_t sMode = []() -> uint32_t {
+             const char *env = std::getenv("NM_A840_OQ_END_MODE");
+-            if (!env || env[0] == '\0') return 0u;
++            if (!env || env[0] == '\0') return 2u;
++            if (env[0] == '0' && env[1] == '\0') return 0u;
+             if (env[0] == '1' && env[1] == '\0') return 1u;
+             if (env[0] == '2' && env[1] == '\0') return 2u;
+-            return 0u;
++            return 2u;
+         }();
+         return sMode;
+     }
+@@ -5241,9 +5243,9 @@
+     if constexpr (nm::kPm4Gen8) {
+         // gen8 counter barrier after the closing ZPASS_DONE (Mesa tu_query_pool.cc
+         // emit_counter_barrier<A8XX>, called from emit_occlusion_query_pause):
+-        //   mode 0 (default): WFI + CP_BARRIER(1)
++        //   mode 2 (default): none (rely on epilogue RB_DONE_TS + need_wfi on slot reuse)
+         //   mode 1:           CP_BARRIER(1) only
+-        //   mode 2:           none (rely on epilogue RB_DONE_TS + need_wfi on slot reuse)
++        //   mode 0:           WFI + CP_BARRIER(1) (legacy override)
+         const uint32_t oq_mode = a840_oq_end_mode();
+         if (oq_mode == 0u) {
+             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -665,6 +665,166 @@
+     fs_stats: u32,
+ }
+ 
++/// Baldur 0036 (Rank 5): 8-slot asynchronous timestamp BO ring for `NATIVE_METAL_PROFILE_PASSES=1`.
++const PROF_RING_SLOTS: usize = 8;
++const PROF_TS_SLOTS_PER_BO: usize = 2048;
++#[allow(dead_code)]
++const PROF_BO_BYTES: u64 = (PROF_TS_SLOTS_PER_BO as u64) * 8; // 16 KiB
++
++struct PendingProfileCapture {
++    fence_value: u64,
++    submit_id: u64,
++    entries: Vec<NmPm4PassProfileEntry>,
++    total_slots: u32,
++    b_start: u32,
++    b_end: u32,
++}
++
++#[derive(Default)]
++struct ProfRingSlot {
++    /// Lazily allocated 16 KiB OwnedCoherent timestamp BO: `(as_generation, token, gpu_va, cpu_ptr)`.
++    bo: Option<(u64, NmResourceToken, u64, usize)>,
++    /// True while a commit thread holds this slot between Phase 1 acquire and Phase 3 commit/drop.
++    in_phase2: bool,
++    /// Submitted GPU batch awaiting fence retirement before reading back `bo`'s timestamps.
++    pending: Option<PendingProfileCapture>,
++}
++
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++fn profile_passes_enabled() -> bool {
++    static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *PROF_ENABLED.get_or_init(|| {
++        matches!(
++            std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(),
++            Ok(v) if !v.is_empty() && v != "0"
++        )
++    })
++}
++
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++fn sync_profile_passes_enabled() -> bool {
++    static SYNC_PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *SYNC_PROF_ENABLED.get_or_init(|| {
++        matches!(
++            std::env::var("NATIVE_METAL_SYNC_PROFILE_PASSES").as_deref(),
++            Ok(v) if !v.is_empty() && v != "0"
++        )
++    })
++}
++
++fn format_prof_report(
++    submit_id: u64,
++    fence_value: u64,
++    ts_cpu: usize,
++    entries: &[NmPm4PassProfileEntry],
++    total_slots: u32,
++    b_start: u32,
++    b_end: u32,
++) -> Option<String> {
++    if ts_cpu == 0 {
++        return None;
++    }
++    let ts = unsafe { core::slice::from_raw_parts(ts_cpu as *const u64, PROF_TS_SLOTS_PER_BO) };
++    let to_us = |st: u32, en: u32| -> f64 {
++        if (st as usize) < PROF_TS_SLOTS_PER_BO
++            && (en as usize) < PROF_TS_SLOTS_PER_BO
++            && ts[en as usize] >= ts[st as usize]
++        {
++            (ts[en as usize] - ts[st as usize]) as f64 / 19.2
++        } else {
++            0.0
++        }
++    };
++    let total_us = to_us(b_start, b_end);
++    let (mut sum_gmem, mut sum_sys, mut sum_cs, mut total_draws, mut total_bar) =
++        (0.0f64, 0.0f64, 0.0f64, 0u32, 0u32);
++    for e in entries {
++        let us = to_us(e.ts_start_slot, e.ts_end_slot);
++        total_bar += e.barriers_before;
++        match e.kind {
++            1 => {
++                sum_gmem += us;
++                total_draws += e.draws as u32;
++            }
++            2 => {
++                sum_sys += us;
++                total_draws += e.draws as u32;
++            }
++            3 => {
++                sum_cs += us;
++            }
++            _ => {}
++        }
++    }
++    let sum_passes = sum_gmem + sum_sys + sum_cs;
++    let mut report = String::with_capacity(2048);
++    use std::fmt::Write as _;
++    let _ = writeln!(
++        report,
++        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
++        std::process::id(),
++        submit_id,
++        fence_value,
++        total_us / 1000.0,
++        sum_gmem / 1000.0,
++        sum_sys / 1000.0,
++        sum_cs / 1000.0,
++        (total_us - sum_passes) / 1000.0,
++        entries.len(),
++        total_slots,
++        total_draws,
++        total_bar
++    );
++    for (idx, e) in entries.iter().enumerate() {
++        let us = to_us(e.ts_start_slot, e.ts_end_slot);
++        if us >= 100.0 || entries.len() <= 30 {
++            let kind_s = match e.kind {
++                1 => match e.flags & 3 {
++                    3 => "GMEM+VSC+LRZ",
++                    1 => "GMEM+VSC",
++                    2 => "GMEM+LRZ",
++                    _ => "GMEM",
++                },
++                2 => {
++                    if (e.flags & 2) != 0 {
++                        "SYS+LRZ"
++                    } else {
++                        "SYSMEM"
++                    }
++                }
++                3 => "COMPUTE",
++                // W12 G26 (NATIVE_METAL_PROFILE_PASSES_EXT=1): c0 column = NM_CMD opcode
++                4 => "BLIT",
++                5 => "CS_IND",
++                _ => "OTHER",
++            };
++            let _ = writeln!(
++                report,
++                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{} ds=f{} bar={} fs={:08x} -> {:7.1} us",
++                idx,
++                kind_s,
++                e.width,
++                e.height,
++                e.mrt,
++                e.tiles,
++                e.draws,
++                e.c0_fmt,
++                e.ds_fmt,
++                e.barriers_before,
++                e.fs_stats,
++                us
++            );
++        }
++    }
++    Some(report)
++}
++
++fn flush_prof_reports(reports: Vec<String>) {
++    for report in reports {
++        eprintln!("{}", report);
++    }
++}
++
+ struct DeviceInner {
+     backend: XnuAdrenoBackend<ActiveTransport>,
+     registry: ResourceRegistry,
+@@ -720,9 +880,14 @@
+     /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
+     lrz_commit_pins: u32,
+     pending_lrz_bo_frees: Vec<NmResourceToken>,
+-    /// NM-P1 (rank 7): lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware
+-    /// CP timestamps: `(as_generation, token, gpu_va, cpu_ptr)`. Gen8 only, opt-in.
+-    profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
++    /// Baldur 0036 (Rank 5): 8-slot asynchronous timestamp BO ring for `NATIVE_METAL_PROFILE_PASSES=1`
++    /// hardware CP timestamps (Gen8 only, opt-in; `NATIVE_METAL_SYNC_PROFILE_PASSES=1` restores sync wait).
++    profile_ts_ring: [ProfRingSlot; PROF_RING_SLOTS],
++    /// Round-robin cursor for `profile_ts_ring` slot acquisition.
++    #[allow(dead_code)]
++    profile_ts_next_slot: usize,
++    /// Completed profiler reports formatted under lock and printed after releasing `d.inner`.
++    completed_prof_reports: Vec<String>,
+     /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
+     /// `(as_generation, token, gpu_va, size_bytes)`.
+     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
+@@ -908,6 +1073,12 @@
+ 
+ impl Drop for DeviceInner {
+     fn drop(&mut self) {
++        for idx in 0..PROF_RING_SLOTS {
++            self.profile_ts_ring[idx].pending = None;
++            if let Some((_, tok, _, _)) = self.profile_ts_ring[idx].bo.take() {
++                let _ = self.backend.free_bo(tok);
++            }
++        }
+         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
+             let _ = self.backend.free_bo(tok);
+         }
+@@ -1126,10 +1297,155 @@
+         self.last_completed_fence = self.last_completed_fence.max(fence_value);
+         self.retired_fence
+             .fetch_max(self.last_completed_fence, Ordering::Release);
++        self.drain_completed_profile_slots();
+         self.finish_retired_tokens(all_retired);
+         self.drain_retired_fence_bo_frees(false);
+     }
+ 
++    #[allow(dead_code)]
++    fn has_free_profile_slot(&self) -> bool {
++        self.profile_ts_ring
++            .iter()
++            .any(|s| !s.in_phase2 && s.pending.is_none())
++    }
++
++    #[allow(dead_code)]
++    fn oldest_pending_profile_fence(&self) -> Option<u64> {
++        self.profile_ts_ring
++            .iter()
++            .filter_map(|s| s.pending.as_ref().map(|p| p.fence_value))
++            .min()
++    }
++
++    fn max_pending_profile_fence(&self) -> Option<u64> {
++        self.profile_ts_ring
++            .iter()
++            .filter_map(|s| s.pending.as_ref().map(|p| p.fence_value))
++            .max()
++    }
++
++    fn drain_completed_profile_slots(&mut self) {
++        let max_fence = self.last_completed_fence;
++        let mut ready: [(u64, u64, usize); PROF_RING_SLOTS] = [(0, 0, 0); PROF_RING_SLOTS];
++        let mut ready_len = 0usize;
++        for idx in 0..PROF_RING_SLOTS {
++            if let Some(ref pend) = self.profile_ts_ring[idx].pending {
++                if pend.fence_value <= max_fence {
++                    ready[ready_len] = (pend.fence_value, pend.submit_id, idx);
++                    ready_len += 1;
++                }
++            }
++        }
++        if ready_len == 0 {
++            return;
++        }
++        ready[..ready_len].sort_unstable_by_key(|&(fv, sid, _)| (fv, sid));
++        for &(_, _, idx) in &ready[..ready_len] {
++            let Some(pend) = self.profile_ts_ring[idx].pending.take() else {
++                continue;
++            };
++            if let Some((_, ptok, _, ts_cpu)) = self.profile_ts_ring[idx].bo {
++                let _ = self.backend.make_cpu_visible(ptok);
++                if let Some(report) = format_prof_report(
++                    pend.submit_id,
++                    pend.fence_value,
++                    ts_cpu,
++                    &pend.entries,
++                    pend.total_slots,
++                    pend.b_start,
++                    pend.b_end,
++                ) {
++                    self.completed_prof_reports.push(report);
++                }
++            }
++        }
++    }
++
++    fn take_completed_prof_reports(&mut self) -> Vec<String> {
++        if self.completed_prof_reports.is_empty() {
++            Vec::new()
++        } else {
++            core::mem::take(&mut self.completed_prof_reports)
++        }
++    }
++
++    #[allow(dead_code)]
++    fn acquire_profile_ring_slot(
++        &mut self,
++        as_gen: u64,
++        round_robin: bool,
++    ) -> Option<(usize, NmResourceToken, u64, usize)> {
++        self.drain_completed_profile_slots();
++        let start = if round_robin {
++            self.profile_ts_next_slot
++        } else {
++            0
++        };
++        let mut chosen: Option<usize> = None;
++        for off in 0..PROF_RING_SLOTS {
++            let idx = (start + off) % PROF_RING_SLOTS;
++            let s = &self.profile_ts_ring[idx];
++            if !s.in_phase2 && s.pending.is_none() {
++                chosen = Some(idx);
++                break;
++            }
++        }
++        let idx = chosen?;
++        let need_alloc = match self.profile_ts_ring[idx].bo {
++            Some((saved_gen, _, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => false,
++            _ => true,
++        };
++        if need_alloc {
++            if let Some((_, old_tok, _, _)) = self.profile_ts_ring[idx].bo.take() {
++                if self.backend.free_bo(old_tok).is_err() {
++                    self.queue_failed_bo_free(old_tok);
++                }
++            }
++            let req = ResourceAllocRequest {
++                kind: ResourceKind::Buffer as u16,
++                size_bytes: PROF_BO_BYTES,
++                align_bytes: 4096,
++                layout: ImageLayout::Linear as u16,
++                pixel_format: 0,
++                width: PROF_BO_BYTES as u32,
++                height: 1,
++                stride_bytes: PROF_BO_BYTES as u32,
++                visibility: NmVisibilityContract {
++                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                    cpu_access_mask: 3,
++                    gpu_access_mask: 3,
++                    capability_flags: 0,
++                },
++                external_handle: None,
++            };
++            let desc = self.backend.allocate_or_import(&req).ok()?;
++            let (ptr, _len) = match self.backend.bo_cpu_ptr(desc.token) {
++                Some(p) if !p.0.is_null() && p.1 >= PROF_BO_BYTES as usize => p,
++                _ => {
++                    let _ = self.backend.free_bo(desc.token);
++                    return None;
++                }
++            };
++            unsafe {
++                core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize);
++            }
++            let _ = self.backend.make_gpu_visible(desc.token);
++            self.profile_ts_ring[idx].bo = Some((as_gen, desc.token, desc.gpu_addr.va, ptr as usize));
++        } else if let Some((_, tok, _, ptr)) = self.profile_ts_ring[idx].bo {
++            // Slot is idle (not in_phase2, no pending fence); clear stale timestamps before reuse.
++            unsafe {
++                core::ptr::write_bytes(ptr as *mut u8, 0, PROF_BO_BYTES as usize);
++            }
++            let _ = self.backend.make_gpu_visible(tok);
++        }
++        let (_, tok, va, cpu) = self.profile_ts_ring[idx].bo?;
++        self.profile_ts_ring[idx].in_phase2 = true;
++        if round_robin {
++            self.profile_ts_next_slot = (idx + 1) % PROF_RING_SLOTS;
++        }
++        Some((idx, tok, va, cpu))
++    }
++
+     fn drain_retired_fence_bo_frees(&mut self, force_all: bool) {
+         while let Some(&(retire_fence, _)) = self.pending_fence_bo_frees.front() {
+             if !force_all && retire_fence > self.last_completed_fence {
+@@ -1154,6 +1470,9 @@
+             // STUT-N1: fences abandoned by the reset never retire; drop their
+             // pending attributions instead of leaking or timing them.
+             self.gpu_class_pending.clear();
++            for slot in &mut self.profile_ts_ring {
++                slot.pending = None;
++            }
+             self.retired_fence.store(0, Ordering::Release);
+             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
+             self.finish_retired_tokens(retired);
+@@ -1427,7 +1746,9 @@
+             root_dirty_byte_range: metal_plan::FxHashMap::default(),
+             managed_roots_phase3: metal_plan::FxHashSet::default(),
+             lrz_scratch_bo: None,
+-            profile_ts_bo: None,
++            profile_ts_ring: core::array::from_fn(|_| ProfRingSlot::default()),
++            profile_ts_next_slot: 0,
++            completed_prof_reports: Vec::new(),
+             lrz_last_used: None,
+             lrz_commit_pins: 0,
+             pending_lrz_bo_frees: Vec::new(),
+@@ -1494,13 +1815,31 @@
+ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+     let _ = guard_ffi(|| {
+         if !dev.is_null() {
+-            {
++            // Baldur 0036: wait for any in-flight async profiler ring captures and flush their
++            // reports before dropping `DeviceInner` (which frees all ring BOs).
++            let max_prof_fence = {
++                let d = unsafe { &*dev };
++                if let Ok(g) = d.inner.lock() {
++                    g.max_pending_profile_fence()
++                } else {
++                    None
++                }
++            };
++            if let Some(wf) = max_prof_fence {
++                let _ = nm_v2_wait_fence(dev, wf, 5_000_000_000);
++            }
++            let prof_reports = {
+                 let d = unsafe { &*dev };
+                 if let Ok(mut g) = d.inner.lock() {
++                    g.drain_completed_profile_slots();
+                     d.drain_pending_destroys(&mut g);
+                     d.drain_pending_cpu_writes(&mut g);
++                    g.take_completed_prof_reports()
++                } else {
++                    Vec::new()
+                 }
+-            }
++            };
++            flush_prof_reports(prof_reports);
+             unsafe {
+                 drop(Box::from_raw(dev));
+             }
+@@ -2058,9 +2397,20 @@
+         g.drain_pending_lrz_bo_frees();
+         g.drain_retired_fence_bo_frees(false);
+         if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
+-            if let Some((_, tok, _, _)) = g.profile_ts_bo.take() {
+-                if g.backend.free_bo(tok).is_err() {
+-                    g.queue_failed_bo_free(tok);
++            g.drain_completed_profile_slots();
++            for idx in 0..PROF_RING_SLOTS {
++                let free_tok = {
++                    let slot = &mut g.profile_ts_ring[idx];
++                    if !slot.in_phase2 && slot.pending.is_none() {
++                        slot.bo.take().map(|(_, tok, _, _)| tok)
++                    } else {
++                        None
++                    }
++                };
++                if let Some(tok) = free_tok {
++                    if g.backend.free_bo(tok).is_err() {
++                        g.queue_failed_bo_free(tok);
++                    }
+                 }
+             }
+             if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+@@ -2070,9 +2420,12 @@
+                 g.lrz_last_used = None;
+             }
+         }
++        let prof_reports = g.take_completed_prof_reports();
+         if let Ok(mut bp) = d.batch_pools.lock() {
+             bp.plan_pool = Vec::new();
+         }
++        drop(g);
++        flush_prof_reports(prof_reports);
+         NM_V2_OK
+     })
+ }
+@@ -9403,11 +9756,33 @@
+             as_gen: 0,
+         };
+ 
++        // Baldur 0036 (Rank 5): before Phase 1 locks `d.inner`, opportunistically retire finished
++        // async profiler ring slots; wait ONLY on the oldest pending slot if all 8 ring slots are
++        // occupied (ring wraparound). Zero overhead when `NATIVE_METAL_PROFILE_PASSES` is unset.
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        if profile_passes_enabled() && native_metal_schema::is_gen8_adreno_chip(d.chip_id) {
++            let (wait_fence, pre_reports) = if let Ok(mut g) = d.inner.lock() {
++                g.poll_status_page_retire();
++                let wf = if !g.has_free_profile_slot() {
++                    g.oldest_pending_profile_fence()
++                } else {
++                    None
++                };
++                (wf, g.take_completed_prof_reports())
++            } else {
++                (None, Vec::new())
++            };
++            flush_prof_reports(pre_reports);
++            if let Some(wf) = wait_fence {
++                let _ = nm_v2_wait_fence(dev, wf, 5_000_000_000);
++            }
++        }
++
+         // Phase 1 (locked): drain queued CPU writes / deferred destroys, resolve registry/hazards/
+         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
+         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok) = {
++        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_slot_idx) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 d.checkin_plan(taken_plan);
+                 d.checkin_wire_buf(wire_buf_pre);
+@@ -9736,72 +10111,39 @@
+                     border_bytes = sz;
+                 }
+             }
+-            // NM-P1 (rank 7): pass-profiler timestamp BO (gen8, NATIVE_METAL_PROFILE_PASSES=1,
+-            // default off). Simplified from PR #71 ff59e20: arm on every pass-bearing batch
+-            // while enabled (no sampling/trigger files); macOS live route only.
++            // Baldur 0036 (Rank 5): acquire an idle slot from the 8-slot pass-profiler timestamp BO
++            // ring (gen8, NATIVE_METAL_PROFILE_PASSES=1, default off).
++            #[allow(unused_mut)]
+             let mut prof_va = 0u64;
++            #[allow(unused_mut)]
+             let mut prof_cpu = 0usize;
++            #[allow(unused_mut)]
+             let mut prof_tok: Option<NmResourceToken> = None;
++            #[allow(unused_mut)]
++            let mut prof_slot_idx: Option<usize> = None;
+             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+             {
+-                static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-                let prof_on = *PROF_ENABLED.get_or_init(|| {
+-                    matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+-                });
++                let prof_on = profile_passes_enabled();
+                 let has_work = (prepared.telemetry.gmem_pass_count
+                     + prepared.telemetry.sysmem_pass_count)
+                     >= 1;
+                 if prof_on && has_work && native_metal_schema::is_gen8_adreno_chip(d.chip_id) {
+-                    let need_prof_alloc = match g.profile_ts_bo {
+-                        Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
+-                            prof_va = va;
+-                            prof_cpu = ptr;
+-                            prof_tok = Some(tok);
+-                            false
+-                        }
+-                        _ => true,
+-                    };
+-                    if need_prof_alloc {
+-                        if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
+-                            let _ = g.backend.free_bo(old_tok);
+-                        }
+-                        const PROF_BO_BYTES: u64 = 16 * 1024;
+-                        let req = ResourceAllocRequest {
+-                            kind: ResourceKind::Buffer as u16,
+-                            size_bytes: PROF_BO_BYTES,
+-                            align_bytes: 4096,
+-                            layout: ImageLayout::Linear as u16,
+-                            pixel_format: 0,
+-                            width: PROF_BO_BYTES as u32,
+-                            height: 1,
+-                            stride_bytes: PROF_BO_BYTES as u32,
+-                            visibility: NmVisibilityContract {
+-                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+-                                cpu_access_mask: 3,
+-                                gpu_access_mask: 3,
+-                                capability_flags: 0,
+-                            },
+-                            external_handle: None,
+-                        };
+-                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
+-                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+-                                if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
+-                                    unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
+-                                    let _ = g.backend.make_gpu_visible(desc.token);
+-                                    prof_va = desc.gpu_addr.va;
+-                                    prof_cpu = ptr as usize;
+-                                    prof_tok = Some(desc.token);
+-                                    g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
+-                                }
+-                            }
+-                        }
++                    g.poll_status_page_retire();
++                    let round_robin = !sync_profile_passes_enabled();
++                    if let Some((slot_idx, tok, va, cpu)) =
++                        g.acquire_profile_ring_slot(as_gen, round_robin)
++                    {
++                        prof_slot_idx = Some(slot_idx);
++                        prof_tok = Some(tok);
++                        prof_va = va;
++                        prof_cpu = cpu;
+                     }
+                 }
+             }
+             if lrz_va != 0 {
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+-            (as_gen, prepared, wire_buf_pre, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes, prof_va, prof_cpu, prof_tok)
++            (as_gen, prepared, wire_buf_pre, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes, prof_va, prof_cpu, prof_tok, prof_slot_idx)
+         };
+         // STUT-N1: finalize this submit's class from the prepared (final-mode)
+         // telemetry counts + the plan-time features. Pure; no GPU work added.
+@@ -9844,6 +10186,37 @@
+             inner: &d.inner,
+             active: lrz_scratch_va != 0,
+         };
++        struct ProfSlotPin<'a> {
++            inner: &'a std::sync::Mutex<DeviceInner>,
++            slot_idx: Option<usize>,
++        }
++        impl ProfSlotPin<'_> {
++            fn disarm_locked(&mut self, g: &mut DeviceInner) -> Option<usize> {
++                if let Some(idx) = self.slot_idx.take() {
++                    if idx < PROF_RING_SLOTS {
++                        g.profile_ts_ring[idx].in_phase2 = false;
++                    }
++                    Some(idx)
++                } else {
++                    None
++                }
++            }
++        }
++        impl Drop for ProfSlotPin<'_> {
++            fn drop(&mut self) {
++                if let Some(idx) = self.slot_idx.take() {
++                    if let Ok(mut g) = self.inner.lock() {
++                        if idx < PROF_RING_SLOTS {
++                            g.profile_ts_ring[idx].in_phase2 = false;
++                        }
++                    }
++                }
++            }
++        }
++        let mut prof_slot_pin = ProfSlotPin {
++            inner: &d.inner,
++            slot_idx: prof_slot_idx,
++        };
+         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+         let _ = (
+             lrz_scratch_va,
+@@ -10809,87 +11182,66 @@
+         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+         let prof_submit_id = g.telemetry.submit_count;
+-        let _ = (prof_ts_va, prof_ts_cpu, prof_submit_id);
+-        // NM-P1 (rank 7): report captured pass timings (opt-in path only; the fence wait is
+-        // bounded and only runs when NATIVE_METAL_PROFILE_PASSES armed this batch).
++        let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id);
++        // Baldur 0036 (Rank 5): 8-slot asynchronous timestamp BO ring for NATIVE_METAL_PROFILE_PASSES=1.
++        // Enqueue the capture onto its acquired ring slot and return immediately without blocking on
++        // GPU completion; completed slots are drained and printed as fences retire (or on ring wrap /
++        // device shutdown). Set NATIVE_METAL_SYNC_PROFILE_PASSES=1 to restore synchronous wait readback.
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-        if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+-            if let Some(ptok) = prof_ts_tok {
+-                drop(g);
+-                let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
+-                if let Ok(mut g2) = d.inner.lock() {
+-                    let _ = g2.backend.make_cpu_visible(ptok);
+-                    if prof_ts_cpu != 0 {
+-                        let ts = unsafe { core::slice::from_raw_parts(prof_ts_cpu as *const u64, 2048) };
+-                        let to_us = |st: u32, en: u32| -> f64 {
+-                            if (st as usize) < 2048 && (en as usize) < 2048 && ts[en as usize] >= ts[st as usize] {
+-                                (ts[en as usize] - ts[st as usize]) as f64 / 19.2
+-                            } else {
+-                                0.0
+-                            }
+-                        };
+-                        let total_us = to_us(b_start, b_end);
+-                        let (mut sum_gmem, mut sum_sys, mut sum_cs, mut total_draws, mut total_bar) =
+-                            (0.0f64, 0.0f64, 0.0f64, 0u32, 0u32);
+-                        for e in &entries {
+-                            let us = to_us(e.ts_start_slot, e.ts_end_slot);
+-                            total_bar += e.barriers_before;
+-                            match e.kind {
+-                                1 => { sum_gmem += us; total_draws += e.draws as u32; }
+-                                2 => { sum_sys += us; total_draws += e.draws as u32; }
+-                                3 => { sum_cs += us; }
+-                                _ => {}
+-                            }
+-                        }
+-                        let sum_passes = sum_gmem + sum_sys + sum_cs;
+-                        let mut report = String::with_capacity(2048);
+-                        use std::fmt::Write as _;
+-                        let _ = writeln!(
+-                            report,
+-                            "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
+-                            std::process::id(),
++        {
++            let disarmed_slot = prof_slot_pin.disarm_locked(&mut g);
++            if let (Some((entries, total_slots, b_start, b_end)), Some(slot_idx), Some(ptok)) =
++                (prof_captured, disarmed_slot, prof_ts_tok)
++            {
++                if sync_profile_passes_enabled() {
++                    // Keep slot pinned during the synchronous wait so no concurrent thread reuses it.
++                    g.profile_ts_ring[slot_idx].in_phase2 = true;
++                    prof_slot_pin.slot_idx = Some(slot_idx);
++                    let mut reports = g.take_completed_prof_reports();
++                    drop(g);
++                    let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
++                    if let Ok(mut g2) = d.inner.lock() {
++                        let _ = g2.backend.make_cpu_visible(ptok);
++                        if let Some(report) = format_prof_report(
+                             prof_submit_id,
+                             fence.value,
+-                            total_us / 1000.0,
+-                            sum_gmem / 1000.0,
+-                            sum_sys / 1000.0,
+-                            sum_cs / 1000.0,
+-                            (total_us - sum_passes) / 1000.0,
+-                            entries.len(),
++                            prof_ts_cpu,
++                            &entries,
+                             total_slots,
+-                            total_draws,
+-                            total_bar
+-                        );
+-                        for (idx, e) in entries.iter().enumerate() {
+-                            let us = to_us(e.ts_start_slot, e.ts_end_slot);
+-                            if us >= 100.0 || entries.len() <= 30 {
+-                                let kind_s = match e.kind {
+-                                    1 => match e.flags & 3 {
+-                                        3 => "GMEM+VSC+LRZ",
+-                                        1 => "GMEM+VSC",
+-                                        2 => "GMEM+LRZ",
+-                                        _ => "GMEM",
+-                                    },
+-                                    2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
+-                                    3 => "COMPUTE",
+-                                    // W12 G26 (NATIVE_METAL_PROFILE_PASSES_EXT=1): c0 column = NM_CMD opcode
+-                                    4 => "BLIT",
+-                                    5 => "CS_IND",
+-                                    _ => "OTHER",
+-                                };
+-                                let _ = writeln!(
+-                                    report,
+-                                    "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{} ds=f{} bar={} fs={:08x} -> {:7.1} us",
+-                                    idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
+-                                    e.c0_fmt, e.ds_fmt, e.barriers_before, e.fs_stats, us
+-                                );
+-                            }
++                            b_start,
++                            b_end,
++                        ) {
++                            reports.push(report);
+                         }
+-                        eprintln!("{}", report);
++                        let _ = prof_slot_pin.disarm_locked(&mut g2);
++                        reports.extend(g2.take_completed_prof_reports());
++                    }
++                    flush_prof_reports(reports);
++                    return NM_V2_OK;
++                } else {
++                    g.profile_ts_ring[slot_idx].pending = Some(PendingProfileCapture {
++                        fence_value: fence.value,
++                        submit_id: prof_submit_id,
++                        entries,
++                        total_slots,
++                        b_start,
++                        b_end,
++                    });
++                    if g.last_completed_fence >= fence.value {
++                        g.drain_completed_profile_slots();
+                     }
+                 }
+-                return NM_V2_OK;
+             }
++            let reports = g.take_completed_prof_reports();
++            drop(g);
++            flush_prof_reports(reports);
++        }
++        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        {
++            let _ = prof_slot_pin.disarm_locked(&mut g);
++            let reports = g.take_completed_prof_reports();
++            drop(g);
++            flush_prof_reports(reports);
+         }
+         NM_V2_OK
+     })
+@@ -11027,6 +11379,9 @@
+                                 g.retire_completed_fences_up_to(fence_value, fence);
+                                 g.last_completed_fence = g.last_completed_fence.max(fence_value);
+                                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
++                                let prof_reports = g.take_completed_prof_reports();
++                                drop(g);
++                                flush_prof_reports(prof_reports);
+                             }
+                             return NM_V2_ERR_HANG;
+                         }
+@@ -11047,6 +11402,9 @@
+                 };
+                 if g.last_completed_fence >= fence_value && g.backend.poll_status().is_ok() {
+                     d.retired_fence.store(g.last_completed_fence, Ordering::Release);
++                    let prof_reports = g.take_completed_prof_reports();
++                    drop(g);
++                    flush_prof_reports(prof_reports);
+                     return NM_V2_OK;
+                 }
+                 let poll_err = g.backend.poll_status().is_err();
+@@ -11067,11 +11425,17 @@
+                 if poll_err {
+                     g.sync_registry_generation();
+                     d.retired_fence.store(0, Ordering::Release);
++                    let prof_reports = g.take_completed_prof_reports();
++                    drop(g);
++                    flush_prof_reports(prof_reports);
+                     return NM_V2_ERR_FAULT;
+                 }
+                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
+                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
++                let prof_reports = g.take_completed_prof_reports();
++                drop(g);
++                flush_prof_reports(prof_reports);
+                 return NM_V2_OK;
+             }
+             // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,
+@@ -11099,6 +11463,9 @@
+                         g.last_completed_fence = g.last_completed_fence.max(fence.value);
+                         g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                         g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
++                        let prof_reports = g.take_completed_prof_reports();
++                        drop(g);
++                        flush_prof_reports(prof_reports);
+                         return NM_V2_OK;
+                     }
+                     Ok(false) => {
+@@ -11174,6 +11541,9 @@
+             g.last_completed_fence = g.last_completed_fence.max(fence.value);
+             g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+             g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
++            let prof_reports = g.take_completed_prof_reports();
++            drop(g);
++            flush_prof_reports(prof_reports);
+             NM_V2_OK
+         }
+     })

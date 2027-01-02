@@ -1,0 +1,416 @@
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -724,6 +724,11 @@
+     bool pipe_all_color_writes_skipped = false;
+     bool has_depth_plane = true;
+     bool ds_is_s8_only = false;
++    // Baldur 0034: Mesa Turnip tu_lrz_track_stencil_tag_state (tu_lrz.cc:1244-1287) state.
++    bool has_stencil_plane = false;
++    bool stencil_tag_has_depth_dep_write = false;
++    bool stencil_tag_incompatible = false;
++    uint8_t stencil_tag_write_mask = 0u;
+     // Dedup cache for emitted GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / RB_LRZ_CNTL / DEPTH_PLANE_CNTL:
+     bool last_regs_valid = false;
+     uint32_t last_gras_lrz_cntl = 0u;
+@@ -736,6 +741,10 @@
+     bool keep_for_next_pass = false;
+ };
+ 
++// Baldur 0034: A840 Turnip stencil-tag LRZ carveout + accurate MRT blend/write-mask check.
++// Always false on A7XX; default ON on Gen8 unless NATIVE_METAL_DISABLE_A840_LRZ_STENCIL_TAG=1.
++bool a840_lrz_stencil_tag_enabled();
++
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    uint32_t lrz_scratch_bytes,
+                                    const NmRenderPassBeginPayload &rp,
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -106,6 +106,22 @@
+ // cleared by the hardware generic clear, and Clear aspects that stayed on the A2D clear while the word was on.
+ std::atomic<uint64_t> g_pm4_generic_clear_hw{0};
+ std::atomic<uint64_t> g_pm4_generic_clear_fallback{0};
++
++// Baldur 0034: A840 Turnip stencil-tag LRZ carveout (Mesa tu_lrz.cc:1244-1287) + accurate MRT
++// blend/write-mask evaluation (Mesa tu_pipeline.cc:3248-3293). Always false on A7XX; default ON
++// on Gen8 unless NATIVE_METAL_DISABLE_A840_LRZ_STENCIL_TAG=1.
++bool a840_lrz_stencil_tag_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NATIVE_METAL_DISABLE_A840_LRZ_STENCIL_TAG");
++            return !(env && env[0] != '\0' && env[0] != '0');
++        }();
++        return enabled;
++    }
++}
++
+ namespace {
+ 
+ // W5 G27, with the partial-rect part of G05 (UniXNU/NativeMetal 76d563d0 generic_clear_rect_aligned,
+@@ -4304,6 +4320,11 @@
+     lrz_out.active = true;
+     lrz_out.valid = true;
+     lrz_out.dirty = true;
++    lrz_out.has_stencil_plane =
++        (ds.pixel_format == NM_FMT_STENCIL8) ||
++        (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) ||
++        (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
++        ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+     lrz_out.last_regs_valid = false;
+     return NM_EMIT_OK;
+ }
+@@ -4326,12 +4347,17 @@
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+ 
++    const bool use_a840_stencil_tag = nm::kPm4Gen8 && a840_lrz_stencil_tag_enabled();
++
+     // Decode stencil state once for both LRZ and DEPTH_PLANE_CNTL (EARLY_Z_LATE_Z) checks.
+     bool f_on_dfail = false;
+     bool b_on_dfail = false;
+     bool sten_may_kill = false;
+     bool sten_dep_depth = false;
+     bool sten_writes = false;
++    bool sten_written_based_on_depth = false;
++    bool sten_is_uniform_tag = false;
++    uint8_t sten_tag_wrmask = 0u;
+     if (sten) {
+         const bool front_valid = (ds.stencil_front_word & (1u << 16)) != 0u;
+         const bool back_valid = (ds.stencil_back_word & (1u << 16)) != 0u;
+@@ -4355,12 +4381,46 @@
+         const uint32_t b_wrmask = (ds.stencil_read_write_mask >> 24) & 0xFFu;
+ 
+         sten_may_kill = (f_func != FUNC_ALWAYS || b_func != FUNC_ALWAYS);
+-        f_on_dfail = (f_wrmask != 0u) && (f_fail != STENCIL_KEEP || f_zfail != STENCIL_KEEP);
+-        b_on_dfail = (b_wrmask != 0u) && (b_fail != STENCIL_KEEP || b_zfail != STENCIL_KEEP);
+-        sten_dep_depth = ((f_wrmask != 0u) && (f_zpass != f_zfail)) ||
+-                         ((b_wrmask != 0u) && (b_zpass != b_zfail));
+-        sten_writes = ((f_wrmask != 0u) && (f_fail != STENCIL_KEEP || f_zpass != STENCIL_KEEP || f_zfail != STENCIL_KEEP)) ||
+-                      ((b_wrmask != 0u) && (b_fail != STENCIL_KEEP || b_zpass != STENCIL_KEEP || b_zfail != STENCIL_KEEP));
++        if (use_a840_stencil_tag) {
++            // Exact Mesa tu6_stencil_written_on_depth_fail & tu6_stencil_written_based_on_depth_test
++            // (tu_cmd_buffer.cc:8238-8335) + tu_lrz_track_stencil_tag_state (tu_lrz.cc:1269-1273).
++            auto face_on_dfail = [](enum adreno_compare_func fn, enum adreno_stencil_op fail_op,
++                                    enum adreno_stencil_op zfail_op) -> bool {
++                if (fn == FUNC_ALWAYS) return zfail_op != STENCIL_KEEP;
++                if (fn == FUNC_NEVER) return fail_op != STENCIL_KEEP;
++                return fail_op != STENCIL_KEEP || zfail_op != STENCIL_KEEP;
++            };
++            auto face_based_on_depth = [](enum adreno_compare_func fn, enum adreno_stencil_op fail_op,
++                                          enum adreno_stencil_op zpass_op,
++                                          enum adreno_stencil_op zfail_op) -> bool {
++                if (fn == FUNC_ALWAYS) return zfail_op != STENCIL_KEEP || zpass_op != STENCIL_KEEP;
++                if (fn == FUNC_NEVER) return fail_op != STENCIL_KEEP;
++                return fail_op != STENCIL_KEEP || zpass_op != STENCIL_KEEP || zfail_op != STENCIL_KEEP;
++            };
++            const bool f_any = (f_wrmask != 0u) &&
++                (f_fail != STENCIL_KEEP || f_zpass != STENCIL_KEEP || f_zfail != STENCIL_KEEP);
++            const bool b_any = (b_wrmask != 0u) &&
++                (b_fail != STENCIL_KEEP || b_zpass != STENCIL_KEEP || b_zfail != STENCIL_KEEP);
++            f_on_dfail = f_any && face_on_dfail(f_func, f_fail, f_zfail);
++            b_on_dfail = b_any && face_on_dfail(b_func, b_fail, b_zfail);
++            sten_written_based_on_depth =
++                (f_any && face_based_on_depth(f_func, f_fail, f_zpass, f_zfail)) ||
++                (b_any && face_based_on_depth(b_func, b_fail, b_zpass, b_zfail));
++            sten_writes = f_any || b_any;
++            sten_is_uniform_tag =
++                (f_func == FUNC_ALWAYS) && (b_func == FUNC_ALWAYS) &&
++                (f_zpass == STENCIL_REPLACE) && (b_zpass == STENCIL_REPLACE) &&
++                (f_zfail == STENCIL_KEEP) && (b_zfail == STENCIL_KEEP) &&
++                (f_wrmask != 0u) && (f_wrmask == b_wrmask);
++            sten_tag_wrmask = static_cast<uint8_t>(f_wrmask);
++        } else {
++            f_on_dfail = (f_wrmask != 0u) && (f_fail != STENCIL_KEEP || f_zfail != STENCIL_KEEP);
++            b_on_dfail = (b_wrmask != 0u) && (b_fail != STENCIL_KEEP || b_zfail != STENCIL_KEEP);
++            sten_dep_depth = ((f_wrmask != 0u) && (f_zpass != f_zfail)) ||
++                             ((b_wrmask != 0u) && (b_zpass != b_zfail));
++            sten_writes = ((f_wrmask != 0u) && (f_fail != STENCIL_KEEP || f_zpass != STENCIL_KEEP || f_zfail != STENCIL_KEEP)) ||
++                          ((b_wrmask != 0u) && (b_fail != STENCIL_KEEP || b_zpass != STENCIL_KEEP || b_zfail != STENCIL_KEEP));
++        }
+     }
+ 
+     uint32_t cntl_val = 0u;
+@@ -4451,9 +4511,13 @@
+             // In SYSMEM direct rendering (RM6_DIRECT_RENDER, no binning pass), draws execute strictly
+             // in-order, so stencil tagging (FUNC_ALWAYS, ZFAIL=KEEP, ZPASS=REPLACE) never retroactively
+             // alters earlier draws' depth (cf. Mesa tu_lrz.cc:1111 & tu_lrz_track_stencil_tag_state).
+-            // In a GMEM binning pass the VS draws run ahead of the tiles, so that argument fails:
+-            // the strict binning guard applies there (NM-P4, PR #71 rank 3).
+-            if ((sDisableLrzV126 || lrz.is_gmem_binning) && sten_dep_depth) {
++            // In a GMEM binning pass the VS draws run ahead of the tiles: on A840 when
++            // a840_lrz_stencil_tag_enabled() is active, Turnip's tu_lrz_track_stencil_tag_state
++            // (below, running for both sten=true and sten=false draws) preserves LRZ writes across
++            // uniform stencil-tagging draws while still disabling LRZ writes on any non-tag or mixed
++            // depth writer. Legacy A7XX / opt-out keeps the unconditional binning guard here.
++            if ((!use_a840_stencil_tag || sDisableLrzV126) &&
++                (sDisableLrzV126 || lrz.is_gmem_binning) && sten_dep_depth) {
+                 lrz.disable_write_for_rp = true;
+             }
+         }
+@@ -4477,6 +4541,35 @@
+             lrz.color_written_with_z_test = true;
+         }
+ 
++        // Baldur 0034: Mesa Turnip tu_lrz_track_stencil_tag_state (tu_lrz.cc:1244-1287, 1545).
++        // Runs for every draw (both sten=true and sten=false) so mixed tag + non-tag depth
++        // writers disable LRZ writes for the rest of the pass, while uniform G-buffer stencil
++        // tagging (FUNC_ALWAYS, ZFAIL=KEEP, ZPASS=REPLACE, matching write_mask) keeps LRZ writes.
++        if (use_a840_stencil_tag && !sDisableLrzV126 && lrz.is_gmem_binning &&
++            !lrz.disable_write_for_rp && lrz.has_stencil_plane) {
++            const bool depth_may_write = z_write && (ds.depth_compare_func != NM_COMPARE_NEVER);
++            if (!sten_written_based_on_depth) {
++                if (depth_may_write) {
++                    lrz.stencil_tag_incompatible = true;
++                    if (lrz.stencil_tag_has_depth_dep_write) {
++                        lrz.disable_write_for_rp = true;
++                    }
++                }
++            } else {
++                lrz.stencil_tag_has_depth_dep_write = true;
++                if (!sten_is_uniform_tag) {
++                    lrz.stencil_tag_incompatible = true;
++                } else if (lrz.stencil_tag_write_mask == 0u) {
++                    lrz.stencil_tag_write_mask = sten_tag_wrmask;
++                } else if (lrz.stencil_tag_write_mask != sten_tag_wrmask) {
++                    lrz.stencil_tag_incompatible = true;
++                }
++                if (lrz.stencil_tag_incompatible) {
++                    lrz.disable_write_for_rp = true;
++                }
++            }
++        }
++
+         if (disable_lrz) {
+             lrz.valid = false;
+         }
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1343,6 +1343,114 @@
+         }
+         return mask;
+     };
++    // Baldur 0034: exact active RGBA channel bitmask for a renderable pixel format, matching
++    // Mesa Turnip tu6_calc_blend_lrz (tu_pipeline.cc:3286-3289, MASK(nr_components)).
++    // Prevents 1-ch (R*), 2-ch (RG*), and 3-ch (RG11B10_FLOAT / B5G6R5 / RGB9E5 / BGR10_XR)
++    // G-buffer MRTs whose write_mask covers all format channels from falsely tripping
++    // pipe_blend_reads_or_partial.
++    auto pixel_format_channel_mask = [](uint16_t fmt) -> uint8_t {
++        switch (fmt) {
++            case NM_FMT_NONE:
++                return 0x0u;
++            case NM_FMT_A8_UNORM:
++                return 0x8u;
++            case NM_FMT_R8_UNORM:
++            case NM_FMT_R8_UNORM_SRGB:
++            case NM_FMT_R8_SNORM:
++            case NM_FMT_R8_UINT:
++            case NM_FMT_R8_SINT:
++            case NM_FMT_R16_UNORM:
++            case NM_FMT_R16_SNORM:
++            case NM_FMT_R16_UINT:
++            case NM_FMT_R16_SINT:
++            case NM_FMT_R16_FLOAT:
++            case NM_FMT_R32_UINT:
++            case NM_FMT_R32_SINT:
++            case NM_FMT_R32_FLOAT:
++                return 0x1u;
++            case NM_FMT_RG8_UNORM:
++            case NM_FMT_RG8_UNORM_SRGB:
++            case NM_FMT_RG8_SNORM:
++            case NM_FMT_RG8_UINT:
++            case NM_FMT_RG8_SINT:
++            case NM_FMT_RG16_UNORM:
++            case NM_FMT_RG16_SNORM:
++            case NM_FMT_RG16_UINT:
++            case NM_FMT_RG16_SINT:
++            case NM_FMT_RG16_FLOAT:
++            case NM_FMT_RG32_UINT:
++            case NM_FMT_RG32_SINT:
++            case NM_FMT_RG32_FLOAT:
++                return 0x3u;
++            case NM_FMT_B5G6R5_UNORM:
++            case NM_FMT_RG11B10_FLOAT:
++            case NM_FMT_RGB9E5_FLOAT:
++            case NM_FMT_BGR10_XR_UNORM:
++            case NM_FMT_BGR10_XR_SRGB:
++                return 0x7u;
++            default:
++                return 0xFu;
++        }
++    };
++    // Baldur 0034: scan all pipelines bound in a pass span to find which pass color attachments
++    // are actually written by at least one pipeline (non-zero effective write mask and valid FS
++    // output regid/const alias). Unwritten bound MRT slots (e.g., unused G-buffer slots in a
++    // 7-MRT pass) are never modified by any draw, so excluding them from lrz.pass_colors never
++    // breaks LRZ soundness while preventing false pipe_blend_reads_or_partial triggers.
++    auto scan_pass_written_color_mask = [&](uint32_t span_begin, uint32_t span_end,
++                                            uint32_t bound_colors) -> uint32_t {
++        if (bound_colors == 0u) return 0u;
++        uint32_t pass_written = 0u;
++        for (uint32_t j = span_begin + 1u; j < span_end; ++j) {
++            const NmCommandRecord &jc = commands[j];
++            if (jc.opcode != NM_CMD_BIND_RENDER_PIPELINE ||
++                jc.payload_bytes < sizeof(NmRenderPipelinePayload) ||
++                static_cast<uint64_t>(jc.payload_offset) + jc.payload_bytes > hdr.payload_bytes) {
++                continue;
++            }
++            const uint8_t *pptr = batch_bytes + hdr.payload_offset + jc.payload_offset;
++            NmRenderPipelinePayload jpl{};
++            std::memcpy(&jpl, pptr, sizeof(jpl));
++            const uint32_t off_mrt = static_cast<uint32_t>(sizeof(NmRenderPipelinePayload));
++            const uint32_t off_link = off_mrt + static_cast<uint32_t>(sizeof(NmRenderPipelineMrtExtPayload));
++            const uint32_t off_ext2 = off_link + static_cast<uint32_t>(sizeof(NmRenderPipelineLinkageExtPayload));
++            uint32_t out_const_mask = 0u;
++            if (jc.payload_bytes >= off_ext2 + sizeof(NmRenderPipelineExt2Payload)) {
++                NmRenderPipelineExt2Payload jext2{};
++                std::memcpy(&jext2, pptr + off_ext2, sizeof(jext2));
++                out_const_mask = jext2.reserved0;
++            }
++            bool used_mrt_ext = false;
++            if (jc.payload_bytes >= off_link) {
++                NmRenderPipelineMrtExtPayload jmrt{};
++                std::memcpy(&jmrt, pptr + off_mrt, sizeof(jmrt));
++                if (jmrt.mrt_count > 0u) {
++                    used_mrt_ext = true;
++                    const uint32_t mc = std::min<uint32_t>(jmrt.mrt_count, 8u);
++                    for (uint32_t mi = 0u; mi < mc; ++mi) {
++                        if ((bound_colors & (1u << mi)) == 0u) continue;
++                        const auto &m = jmrt.mrts[mi];
++                        if (m.pixel_format == NM_FMT_NONE) continue;
++                        const bool fs_outputs =
++                            (m.ps_output_regid != 0xFCu) || (((out_const_mask >> (mi * 4u)) & 0xFu) != 0u);
++                        if (!fs_outputs) continue;
++                        const uint8_t eff_wm =
++                            static_cast<uint8_t>((m.color_write_mask & 0xFu) & pixel_format_channel_mask(m.pixel_format));
++                        if (eff_wm != 0u) pass_written |= (1u << mi);
++                    }
++                }
++            }
++            if (!used_mrt_ext && (bound_colors & 1u) != 0u && jpl.mrt0_format != NM_FMT_NONE) {
++                const bool fs_outputs =
++                    ((jpl.ps_output_regid & 0xFFu) != 0xFCu) || ((out_const_mask & 0xFu) != 0u);
++                const uint8_t eff_wm =
++                    static_cast<uint8_t>((jpl.color_write_mask & 0xFu) &
++                                         pixel_format_channel_mask(static_cast<uint16_t>(jpl.mrt0_format)));
++                if (fs_outputs && eff_wm != 0u) pass_written |= 1u;
++            }
++        }
++        return pass_written;
++    };
+     struct PassInnerState {
+         bool pipe_bound = false;
+         uint32_t cull_mode = NM_CULL_NONE;
+@@ -1963,6 +2071,7 @@
+                         ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
+                     pstate.lrz.has_depth_plane = pstate.has_depth_plane;
+                     pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
++                    pstate.lrz.has_stencil_plane = pstate.has_stencil_plane;
+                     pstate.lrz.last_z_mode_valid = true;
+                     pstate.lrz.last_z_mode = static_cast<uint32_t>(
+                         (pstate.ds_is_s8_only || pstate.lrz.pipe_force_late_z ||
+@@ -1974,26 +2083,74 @@
+                     }
+                     if (pstate.lrz.active) {
+                         bool blend_or_partial = reads_fb;   // a shader that reads the picture lets it show through too
++                        if (nm::kPm4Gen8 && nm::pm4::a840_lrz_stencil_tag_enabled() &&
++                            ext2_ptr && (ext2_ptr->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_ENABLE) != 0u) {
++                            const uint32_t lop =
++                                (ext2_ptr->ext2_flags & NM_EXT2_FLAG_LOGIC_OP_MASK) >> NM_EXT2_FLAG_LOGIC_OP_SHIFT;
++                            // Clear(0), Copy(3), CopyInverted(12), Set(15) do not read dst; all others do.
++                            if (lop != 0u && lop != 3u && lop != 12u && lop != 15u) {
++                                blend_or_partial = true;
++                            }
++                        }
+                         uint32_t written = 0u;              // colour attachments the pipeline writes
++                        const bool a840_mrt_mask_fix = nm::kPm4Gen8 && nm::pm4::a840_lrz_stencil_tag_enabled();
++                        const uint32_t out_const_mask = ext2_ptr ? ext2_ptr->reserved0 : 0u;
+                         if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
+                             const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
+                             for (uint32_t mi = 0u; mi < mc; ++mi) {
++                                // Mesa tu_pipeline.cc:3258,3278: skip MRT slots unbound/unused in the pass.
++                                if (a840_mrt_mask_fix && pstate.lrz.is_gmem_binning &&
++                                    (pstate.lrz.pass_colors & (1u << mi)) == 0u) {
++                                    continue;
++                                }
+                                 const auto &m = mrt_ext_ptr->mrts[mi];
+                                 if (m.pixel_format == NM_FMT_NONE) continue;
+-                                const uint8_t wm = m.color_write_mask & 0xFu;
+-                                if (wm != 0u) {
+-                                    written |= 1u << mi;
+-                                    if (m.blend_enable != 0u || wm != 0xFu) {
+-                                        blend_or_partial = true;
++                                if (a840_mrt_mask_fix) {
++                                    const bool fs_outputs =
++                                        (m.ps_output_regid != 0xFCu) ||
++                                        (((out_const_mask >> (mi * 4u)) & 0xFu) != 0u);
++                                    if (!fs_outputs) continue;
++                                    const uint8_t fmt_mask = pixel_format_channel_mask(m.pixel_format);
++                                    const uint8_t eff_wm = static_cast<uint8_t>((m.color_write_mask & 0xFu) & fmt_mask);
++                                    if (eff_wm != 0u) {
++                                        written |= 1u << mi;
++                                        if (m.blend_enable != 0u || eff_wm != fmt_mask) {
++                                            blend_or_partial = true;
++                                        }
++                                    }
++                                } else {
++                                    const uint8_t wm = m.color_write_mask & 0xFu;
++                                    if (wm != 0u) {
++                                        written |= 1u << mi;
++                                        if (m.blend_enable != 0u || wm != 0xFu) {
++                                            blend_or_partial = true;
++                                        }
+                                     }
+                                 }
+                             }
+                         } else if (rp_pl.mrt0_format != NM_FMT_NONE) {
+-                            const uint32_t wm = rp_pl.color_write_mask & 0xFu;
+-                            if (wm != 0u) {
+-                                written = 1u;
+-                                if (rp_pl.blend_enable != 0u || wm != 0xFu) {
+-                                    blend_or_partial = true;
++                            if (a840_mrt_mask_fix) {
++                                if (!pstate.lrz.is_gmem_binning || (pstate.lrz.pass_colors & 1u) != 0u) {
++                                    const bool fs_outputs =
++                                        ((rp_pl.ps_output_regid & 0xFFu) != 0xFCu) || ((out_const_mask & 0xFu) != 0u);
++                                    const uint8_t fmt_mask =
++                                        pixel_format_channel_mask(static_cast<uint16_t>(rp_pl.mrt0_format));
++                                    const uint8_t eff_wm =
++                                        static_cast<uint8_t>((rp_pl.color_write_mask & 0xFu) & fmt_mask);
++                                    if (fs_outputs && eff_wm != 0u) {
++                                        written = 1u;
++                                        if (rp_pl.blend_enable != 0u || eff_wm != fmt_mask) {
++                                            blend_or_partial = true;
++                                        }
++                                    }
++                                }
++                            } else {
++                                const uint32_t wm = rp_pl.color_write_mask & 0xFu;
++                                if (wm != 0u) {
++                                    written = 1u;
++                                    if (rp_pl.blend_enable != 0u || wm != 0xFu) {
++                                        blend_or_partial = true;
++                                    }
+                                 }
+                             }
+                         }
+@@ -4827,9 +4984,18 @@
+                                     bin_pstate.lrz.dirty = true;
+                                     bin_pstate.lrz.is_gmem_binning = true;
+                                     bin_pstate.lrz.disable_write_for_rp = false;
++                                    bin_pstate.lrz.has_stencil_plane = bin_pstate.has_stencil_plane;
+                                     bin_pstate.lrz.prev_dir = gmem_lrz_init_prev_dir;
++                                    uint32_t bound_pass_colors = 0u;
+                                     for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
+-                                        if (rp.colors[i].pixel_format != NM_FMT_NONE) bin_pstate.lrz.pass_colors |= 1u << i;
++                                        if (rp.colors[i].pixel_format != NM_FMT_NONE) bound_pass_colors |= 1u << i;
++                                    }
++                                    if (nm::kPm4Gen8 && nm::pm4::a840_lrz_stencil_tag_enabled()) {
++                                        const uint32_t pass_written = scan_pass_written_color_mask(
++                                            fused_spans[si].first, fused_spans[si].second, bound_pass_colors);
++                                        bin_pstate.lrz.pass_colors = bound_pass_colors & pass_written;
++                                    } else {
++                                        bin_pstate.lrz.pass_colors = bound_pass_colors;
+                                     }
+                                 }
+                                 for (uint32_t j = fused_spans[si].first + 1u; bst == NM_EMIT_OK && j < fused_spans[si].second; ++j) {

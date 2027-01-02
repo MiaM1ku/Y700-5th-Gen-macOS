@@ -1,0 +1,464 @@
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -298,6 +298,25 @@
+         if constexpr (!nm::kPm4Gen8) dirty_domains_ |= domains;
+         else (void)domains;
+     }
++    // Baldur 0033: A840 lightweight CS->CS barrier + UAV-aware NM_DIRTY_UCHE_WRITE tracking.
++    // Always false on A7XX, A830, FastSync-off, or NATIVE_METAL_DISABLE_A840_CS_LIGHT_BARRIER=1.
++    [[nodiscard]] bool a840_cs_light_barrier_active() const;
++    void set_a840_next_cs_writes_uav(bool writes) {
++        if constexpr (nm::kPm4Gen8) a840_next_cs_writes_uav_ = writes;
++        else (void)writes;
++    }
++    void set_a840_pass_writes_uav(bool writes) {
++        if constexpr (nm::kPm4Gen8) a840_pass_writes_uav_ = writes;
++        else (void)writes;
++    }
++    void mark_a840_image_write_dirty() {
++        if constexpr (nm::kPm4Gen8) {
++            if (a840_cs_light_barrier_active()) {
++                dirty_domains_ |= NM_DIRTY_IMAGE_WRITE;
++                a840_cs_dirty_ubwc_image_ = true;
++            }
++        }
++    }
+     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
+     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
+     // W12 G11 (UniXNU/NativeMetal c546e5d6 "WFI dedup", BSD-2-Clause-Patent): true when the last
+@@ -320,7 +339,11 @@
+     // in sysmem_3d.cpp; A7XX and NM_A840_FASTSYNC=0 keep the pre-P3 streams byte-identical.
+     [[nodiscard]] bool a840_fastsync_active() const;
+     [[nodiscard]] bool is_pure_uche_dirty() const {
+-        return !nm::kPm4Gen8 && dirty_domains_ == NM_DIRTY_UCHE_WRITE;
++        if constexpr (nm::kPm4Gen8) {
++            return a840_cs_light_barrier_active() &&
++                   (dirty_domains_ == NM_DIRTY_UCHE_WRITE || dirty_domains_ == 0u);
++        }
++        return dirty_domains_ == NM_DIRTY_UCHE_WRITE;
+     }
+     // FastSync on the Adreno 840: the caches that packets emitted since their last clean may have written
+     // (the per-domain model of UniXNU/NativeMetal pull request 69, after Turnip's tu_cache_state). A barrier
+@@ -487,6 +510,9 @@
+     bool seg_had_cp_reg_to_mem_ = false;
+     bool seg_had_lrz_flush_ = false;
+     uint32_t dirty_domains_ = NM_DIRTY_ALL;
++    bool a840_next_cs_writes_uav_ = true;
++    bool a840_pass_writes_uav_ = true;
++    bool a840_cs_dirty_ubwc_image_ = false;
+     uint32_t current_segment_ib2_dwords_ = 0;
+     uint32_t active_pass_id_ = 0;
+     bool pass_unsplittable_ = false;
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -131,23 +131,56 @@
+     return enabled;
+ }
+ 
++// Baldur 0033: A840 lightweight Compute->Compute barrier (WFI + CP_CCHE_INVALIDATE, matching
++// Mesa Turnip tu_cmd_buffer.cc:489-497 for CHIP >= A7XX) and UAV-aware NM_DIRTY_UCHE_WRITE
++// tracking on compute dispatches and graphics draws. Default ON on A840; opt-out via
++// NATIVE_METAL_DISABLE_A840_CS_LIGHT_BARRIER=1.
++bool a840_cs_light_barrier_enabled() {
++    static const bool enabled = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_CS_LIGHT_BARRIER");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return enabled;
++}
++
+ namespace {
+ 
+-// The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and buffers
+-// or images through UCHE; a compute dispatch writes through UCHE; the cache events themselves write nothing.
+-// Every other packet (blits, resolves, indirect buffers, CP memory writes, events not listed) counts for all
+-// domains.
+-uint32_t a840_pkt7_dirty_domains(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
++// The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and
++// (when the pass writes UAVs/SSBOs/storage images) buffers or images through UCHE; a compute dispatch
++// writes through UCHE when it has writable UAV/SSBO/image relocs (or untracked relocs); the cache
++// events themselves write nothing. Every other packet (blits, resolves, indirect buffers, CP memory
++// writes, events not listed) counts for all domains.
++uint32_t a840_pkt7_dirty_domains(enum adreno_pm4_type3_packets opcode,
++                                 const uint32_t *payload,
++                                 uint32_t count,
++                                 bool light_active,
++                                 bool draw_writes_uav,
++                                 bool cs_writes_uav) {
+     switch (opcode) {
+         case CP_DRAW_INDX_OFFSET:
+         case CP_DRAW_INDIRECT:
+         case CP_DRAW_INDX_INDIRECT:
+         case CP_DRAW_INDIRECT_MULTI:
+         case CP_DRAW_AUTO:
++            if (light_active && !draw_writes_uav) {
++                return IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH;
++            }
+             return IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_UCHE_WRITE;
+         case CP_EXEC_CS:
+         case CP_EXEC_CS_INDIRECT:
++            if (light_active && !cs_writes_uav) {
++                return 0u;
++            }
+             return IbWriter::NM_DIRTY_UCHE_WRITE;
++        case CP_LOAD_STATE6:
++        case CP_LOAD_STATE6_GEOM:
++        case CP_LOAD_STATE6_FRAG:
++        case CP_CCHE_INVALIDATE:
++        case CP_REG_TO_MEM:
++            if (light_active) {
++                return 0u;
++            }
++            return IbWriter::NM_DIRTY_ALL;
+         case CP_EVENT_WRITE7:
+             if (count == 0u) return IbWriter::NM_DIRTY_ALL;
+             switch ((payload[0] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT) {
+@@ -272,6 +305,7 @@
+     hw_3d_init_emitted_ = false;
+     seg_had_cp_reg_to_mem_ = false;
+     seg_had_lrz_flush_ = false;
++    a840_cs_dirty_ubwc_image_ = false;
+     reset_barrier_state();
+     current_segment_ib2_dwords_ = 0;
+     seg_bo_index_.reset();
+@@ -826,9 +860,21 @@
+             case CP_WAIT_MEM_WRITES:
+             case CP_WAIT_FOR_ME:
+                 break;
++            case CP_LOAD_STATE6:
++            case CP_LOAD_STATE6_GEOM:
++            case CP_LOAD_STATE6_FRAG:
++            case CP_CCHE_INVALIDATE:
++            case CP_REG_TO_MEM:
++                if (!a840_cs_light_barrier_active()) {
++                    reset_barrier_state();
++                    dirty_domains_ |= IbWriter::NM_DIRTY_ALL;
++                }
++                break;
+             default:
+                 reset_barrier_state();
+-                dirty_domains_ |= a840_pkt7_dirty_domains(opcode, payload, count);
++                dirty_domains_ |= a840_pkt7_dirty_domains(
++                    opcode, payload, count, a840_cs_light_barrier_active(),
++                    a840_pass_writes_uav_, a840_next_cs_writes_uav_);
+                 break;
+         }
+ #else
+@@ -1130,7 +1176,9 @@
+         ((resource_hints & 16u) == 0u || sDisableCacheCleanOnly) &&
+         ((((resource_hints & 1u) == 0u) &&
+           (((resource_hints & 4u) != 0u) ||
+-           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
++           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf) ||
++           (a840_cs_light_barrier_active() && dst_stages == NM_STAGE_COMPUTE &&
++            !is_explicit_untracked && !a840_cs_dirty_ubwc_image_))) ||
+          (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
+     if (cs_to_cs_buf) {
+         if (barrier_wfi_done_ && barrier_cche_invalidated_) {
+@@ -1368,6 +1416,7 @@
+     if (want_uche_clean) {
+         barrier_uche_flushed_ = true;
+         dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
++        a840_cs_dirty_ubwc_image_ = false;
+         // Clean-only: no UCHE invalidate ran, so CP_MEM writeback is not yet proven visible
+         // to a later UCHE reader; keep the bit (the did_clean reset below re-arms the
+         // invalidate for the next barrier that needs it).
+@@ -1484,6 +1533,14 @@
+ #endif
+ }
+ 
++bool IbWriter::a840_cs_light_barrier_active() const {
++#if NM_PM4_GEN8
++    return a840_fastsync_active() && a840_cs_light_barrier_enabled();
++#else
++    return false;
++#endif
++}
++
+ NmEmitStatus IbWriter::emit_a840_sysmem_pre_ds_clear_sync() {
+ #if NM_PM4_GEN8
+     // A2D clears write depth/stencil through CCU color, not CCU depth. If a preceding sysmem
+@@ -1602,7 +1659,37 @@
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+-    if (nm::kPm4Gen8 || fast_sync_disabled()) {
++#if NM_PM4_GEN8
++    if (!a840_cs_light_barrier_active()) {
++        return emit_a740_barrier(true, true, true);
++    }
++    // Baldur 0033 (Mesa Turnip tu_cmd_buffer.cc:489-497, CHIP >= A7XX):
++    // Compute->Compute on A840 shares L2 UCHE coherently across SP/TP; emit WFI +
++    // CP_CCHE_INVALIDATE only while preserving dirty_domains_ (including NM_DIRTY_UCHE_WRITE)
++    // so any later graphics/readback/host-sync/end-of-CB boundary flushes dirty UAV writes.
++    if (barrier_wfi_done_ && barrier_cche_invalidated_) {
++        g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++        return NM_EMIT_OK;
++    }
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++    if (!barrier_wfi_done_) {
++        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        barrier_wfi_done_ = true;
++    }
++    if (!barrier_cche_invalidated_) {
++        NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        barrier_cche_invalidated_ = true;
++    }
++    g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++    return NM_EMIT_OK;
++#else
++    if (fast_sync_disabled()) {
+         return emit_a740_barrier(true, true, true);
+     }
+     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
+@@ -1656,6 +1743,7 @@
+         barrier_cche_invalidated_ = true;
+     }
+     return NM_EMIT_OK;
++#endif
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1274,6 +1274,15 @@
+         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    auto cmd_relocs_write_uav = [&](uint32_t idx) -> bool {
++        const auto rspan = relocs_by_cmd[idx];
++        for (const auto &rel : rspan) {
++            if ((rel.access_flags & 2u) != 0u) {
++                return true;
++            }
++        }
++        return false;
++    };
+     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
+         const auto rspan = relocs_by_cmd[idx];
+         for (const auto &rel : rspan) {
+@@ -1285,13 +1294,18 @@
+         }
+         return false;
+     };
++    bool cs_bl_tracked[8]{};
++    bool cs_bl_writes_uav[8]{};
++    bool cs_bl_writes_ubwc[8]{};
+     auto next_work_is_direct_compute = [&](uint32_t from_ci) -> bool {
+         for (uint32_t j = from_ci + 1u; j < hdr.command_count; ++j) {
+             const NmCommandRecord &nc = commands[j];
+             switch (nc.opcode) {
+                 case NM_CMD_NOP:
+                 case NM_CMD_BIND_COMPUTE_PIPELINE:
++                    continue;
+                 case NM_CMD_SET_COMPUTE_BINDLESS:
++                    if (cs_cmd_touches_ubwc(j)) return false;
+                     continue;
+                 case NM_CMD_SET_SHADER_UBO:
+                 case NM_CMD_SET_GRAPHICS_CONSTANTS:
+@@ -1394,6 +1408,7 @@
+         bool fbd_sysmem = false;
+         bool fbd_pass_any = false;
+         bool pipe_reads_fb = false;
++        bool has_uav_writes = true;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+         uint64_t oq_scratch_va = 0ULL;
+@@ -2266,6 +2281,10 @@
+                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint64_t bl_va = c.inline_args[1];
++                if (cmd_relocs_write_uav(idx)) {
++                    pstate.has_uav_writes = true;
++                    if (!record_only) dst_writer.set_a840_pass_writes_uav(true);
++                }
+                 if (pstate.binning_only && slot == 1u) return NM_EMIT_OK;
+                 if (slot < 8u && pstate.last_bl_valid[slot] && pstate.last_bl_va[slot] == bl_va) {
+                     if (!record_only) {
+@@ -2671,6 +2690,7 @@
+                 // inline_args[3..4]: visibilityResultBuffer VA & byte length (0 when unused).
+                 const bool raster_order_feedback = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK) != 0ULL;
+                 const bool oq_vis_accum = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE) != 0ULL;
++                const bool pass_has_uav_writes = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES) != 0ULL;
+                 const uint64_t oq_vis_va = cmd.inline_args[3];
+                 const uint64_t oq_vis_bytes = cmd.inline_args[4];
+                 cur_pass_oq = PassOqState{};
+@@ -5754,6 +5774,8 @@
+                          has_sep_stencil);
+                     cur_pass_state.color_count = rp.color_count;
+                     cur_pass_state.color_mask = pass_color_mask(rp);
++                    cur_pass_state.has_uav_writes = pass_has_uav_writes;
++                    writer.set_a840_pass_writes_uav(cur_pass_state.has_uav_writes);
+ #if NM_PM4_GEN8
+                     // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
+                     if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
+@@ -5895,6 +5917,7 @@
+                 }
+                 st = writer.end_pass(pass_id);
+                 if (st != NM_EMIT_OK) return st;
++                writer.set_a840_pass_writes_uav(true);
+                 if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
+                     static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
+                     auto &pe = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)];
+@@ -5924,14 +5947,19 @@
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+-                if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
+-                    static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size() &&
+-                    (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
+-                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+-                     cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+-                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
+-                    auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
+-                    if (d < 65535u) d++;
++                if (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
++                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                    cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                    if (cmd_relocs_write_uav(ci)) {
++                        cur_pass_state.has_uav_writes = true;
++                        writer.set_a840_pass_writes_uav(true);
++                    }
++                    if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
++                        static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
++                        auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
++                        if (d < 65535u) d++;
++                    }
+                 }
+                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                 if (st != NM_EMIT_OK) return st;
+@@ -5941,6 +5969,11 @@
+             case NM_CMD_SET_COMPUTE_BINDLESS: {
+                 const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
+                 const uint64_t bl_va = cmd.inline_args[1];
++                if (slot < 8u) {
++                    cs_bl_tracked[slot] = !relocs_by_cmd[ci].empty();
++                    cs_bl_writes_uav[slot] = cmd_relocs_write_uav(ci);
++                    cs_bl_writes_ubwc[slot] = cs_cmd_touches_ubwc(ci);
++                }
+                 st = writer.ensure_budget(8, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                 if (st != NM_EMIT_OK) return st;
+                 st = attach_cmd_refs();
+@@ -6210,8 +6243,21 @@
+                     st = emit_prof_ts(writer, prof_cs_start);
+                     if (st != NM_EMIT_OK) return st;
+                 }
++                bool any_bl_tracked = false;
++                bool any_bl_writes_uav = false;
++                bool any_bl_writes_ubwc = false;
++                for (uint32_t s = 0u; s < 8u; ++s) {
++                    any_bl_tracked |= cs_bl_tracked[s];
++                    any_bl_writes_uav |= cs_bl_writes_uav[s];
++                    any_bl_writes_ubwc |= cs_bl_writes_ubwc[s];
++                }
++                const bool has_tracked_cs_relocs = !relocs_by_cmd[ci].empty() || any_bl_tracked;
++                const bool cs_writes_uav = !has_tracked_cs_relocs || cmd_relocs_write_uav(ci) || any_bl_writes_uav;
++                const bool cs_writes_ubwc = cs_cmd_touches_ubwc(ci) || any_bl_writes_ubwc;
+                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
++                writer.set_a840_next_cs_writes_uav(cs_writes_uav);
+                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
++                writer.set_a840_next_cs_writes_uav(true);
+                 if (st != NM_EMIT_OK) return st;
+                 if (t_prof.armed && prof_cs_start != UINT32_MAX && t_prof.entries.size() < 512u) {
+                     uint32_t prof_cs_end = UINT32_MAX;
+@@ -6228,6 +6274,9 @@
+                     t_prof.cur_barriers = 0u;
+                     t_prof.entries.push_back(pe);
+                 }
++                if (cs_writes_ubwc) {
++                    writer.mark_a840_image_write_dirty();
++                }
+                 if (cs_cmd_touches_ubwc(ci)) {
+                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
+                 }
+@@ -6453,6 +6502,17 @@
+                     (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                     break;
+                 }
++                bool any_bl_tracked = false;
++                bool any_bl_writes_uav = false;
++                bool any_bl_writes_ubwc = false;
++                for (uint32_t s = 0u; s < 8u; ++s) {
++                    any_bl_tracked |= cs_bl_tracked[s];
++                    any_bl_writes_uav |= cs_bl_writes_uav[s];
++                    any_bl_writes_ubwc |= cs_bl_writes_ubwc[s];
++                }
++                const bool has_tracked_cs_relocs = !relocs_by_cmd[ci].empty() || any_bl_tracked;
++                const bool cs_writes_uav = !has_tracked_cs_relocs || cmd_relocs_write_uav(ci) || any_bl_writes_uav;
++                const bool cs_writes_ubwc = cs_cmd_touches_ubwc(ci) || any_bl_writes_ubwc;
+                 const uint32_t exec_ind[4] = {
+                     0u,
+                     static_cast<uint32_t>(indirect_va & 0xFFFFFFFFu),
+@@ -6461,8 +6521,13 @@
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1u) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1u),
+                 };
++                writer.set_a840_next_cs_writes_uav(cs_writes_uav);
+                 st = writer.emit_pkt7(CP_EXEC_CS_INDIRECT, exec_ind, 4);
++                writer.set_a840_next_cs_writes_uav(true);
+                 if (st != NM_EMIT_OK) return st;
++                if (cs_writes_ubwc) {
++                    writer.mark_a840_image_write_dirty();
++                }
+                 if (cs_cmd_touches_ubwc(ci)) {
+                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
+                 }
+@@ -8110,10 +8175,15 @@
+                 const uint32_t res_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                 st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                 if (st != NM_EMIT_OK) return st;
++                const bool a840_cs_stage_safe =
++                    !nm::kPm4Gen8 ||
++                    (dst_stages == 0u ||
++                     (dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
+                 if (!sDisableCsUcheLookahead &&
+                     !writer.in_pass() &&
+                     (res_hints & 2u) == 0u &&
+                     (sDisableCacheCleanOnly || (res_hints & 16u) == 0u) &&
++                    a840_cs_stage_safe &&
+                     writer.is_pure_uche_dirty() &&
+                     next_work_is_direct_compute(ci)) {
+                     st = writer.emit_a740_uche_coherent_barrier();
+@@ -8233,8 +8303,17 @@
+                 if (st != NM_EMIT_OK) return st;
+                 st = attach_cmd_refs();
+                 if (st != NM_EMIT_OK) return st;
++                const uint32_t sig_f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
++                const uint32_t sig_f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
++                const bool a840_sig_cs_safe =
++                    !nm::kPm4Gen8 ||
++                    ((sig_f_hints & 2u) == 0u &&
++                     (sDisableCacheCleanOnly || (sig_f_hints & 16u) == 0u) &&
++                     (sig_f_dst == 0u ||
++                      (sig_f_dst & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u));
+                 if (!sDisableCsUcheLookahead &&
+                     event_va == 0ULL &&
++                    a840_sig_cs_safe &&
+                     writer.is_pure_uche_dirty() &&
+                     next_work_is_direct_compute(ci)) {
+                     st = writer.emit_a740_uche_coherent_barrier();
+@@ -8295,8 +8374,17 @@
+                 if (st != NM_EMIT_OK) return st;
+                 st = attach_cmd_refs();
+                 if (st != NM_EMIT_OK) return st;
++                const uint32_t wait_f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
++                const uint32_t wait_f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
++                const bool a840_wait_cs_safe =
++                    !nm::kPm4Gen8 ||
++                    ((wait_f_hints & 2u) == 0u &&
++                     (sDisableCacheCleanOnly || (wait_f_hints & 16u) == 0u) &&
++                     (wait_f_dst == 0u ||
++                      (wait_f_dst & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u));
+                 if (event_va == 0ULL &&
+                     !sDisableCsUcheLookahead &&
++                    a840_wait_cs_safe &&
+                     writer.is_pure_uche_dirty() &&
+                     next_work_is_direct_compute(ci)) {
+                     st = writer.emit_a740_uche_coherent_barrier();
