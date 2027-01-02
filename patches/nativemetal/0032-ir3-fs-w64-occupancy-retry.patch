@@ -1,0 +1,263 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -191,6 +191,124 @@
+     return num_defs > (limit / num_blocks);
+ }
+ 
++// Effective vec4 register footprint for occupancy math.
++// On A7XX/A8XX with mergedregs=true, Mesa ir3.c:94-99,609-614 folds 16-bit half registers
++// into info->max_reg (max >> 3) and leaves info->max_half_reg == -1.
++inline constexpr uint32_t ir3_effective_reg_footprint(int32_t max_full_reg,
++                                                      int32_t max_half_reg,
++                                                      bool merged_regs) noexcept {
++    const uint32_t full = (max_full_reg >= 0) ? static_cast<uint32_t>(max_full_reg + 1) : 0u;
++    if (merged_regs) {
++        return full;
++    }
++    const uint32_t half = (max_half_reg >= 0) ? static_cast<uint32_t>(max_half_reg + 1) : 0u;
++    return full + half;
++}
++
++// Register-dependent wave occupancy matching Mesa ir3_get_reg_dependent_max_waves (ir3.c:327-342),
++// clamped to the hardware max_waves limit.
++inline constexpr uint32_t ir3_reg_dependent_waves(uint32_t reg_size_vec4,
++                                                  uint32_t max_waves_hw,
++                                                  uint32_t wave_granularity,
++                                                  bool has_fs_wave_pair_mode,
++                                                  bool is_fragment,
++                                                  uint32_t reg_count,
++                                                  bool double_threadsize) noexcept {
++    if (reg_count == 0u) return max_waves_hw;
++    const uint32_t denom = reg_count * (double_threadsize ? 2u : 1u);
++    if (denom == 0u) return max_waves_hw;
++    uint32_t pairs = reg_size_vec4 / denom;
++    if (is_fragment && has_fs_wave_pair_mode && pairs > 1u) {
++        pairs &= ~1u; // ROUND_DOWN_TO(pairs, 2)
++    }
++    const uint32_t step = wave_granularity ? wave_granularity : 1u;
++    const uint32_t waves = pairs * step;
++    return (waves < max_waves_hw) ? waves : max_waves_hw;
++}
++
++struct Ir3W64OccRetryPlan {
++    bool eligible = false;
++    uint32_t target_waves = 0u;
++    uint32_t min_wave_gain = 0u;
++    uint32_t max_dwords = 0u;
++    bool try_sink_retry = false;
++};
++
++// Baldur 0032: shared occupancy-retry eligibility & budget policy for W64-OCC-RETRY.
++// Compute keeps exact W4 G23 behavior on all chips; Fragment enables A840-only wave-pair cliff
++// recovery (full_regs 33..48 -> 4 waves, 22..32 -> 8 waves, 17..21 -> 12 waves, target 16 waves)
++// plus a post-finalize NIR sink retry for loop-free or still-constrained shaders.
++inline constexpr Ir3W64OccRetryPlan ir3_plan_w64_occ_retry(AirStage stage,
++                                                           uint32_t chip_id,
++                                                           bool air_wave_on,
++                                                           bool fs_occ_retry_on,
++                                                           uint32_t reg_size_vec4,
++                                                           uint32_t max_waves_hw,
++                                                           uint32_t wave_granularity,
++                                                           bool has_fs_wave_pair_mode,
++                                                           bool merged_regs,
++                                                           bool double_threadsize,
++                                                           int32_t max_full_reg,
++                                                           int32_t max_half_reg,
++                                                           uint32_t cur_waves,
++                                                           uint32_t pvtmem_size,
++                                                           uint32_t cur_sizedwords) noexcept {
++    Ir3W64OccRetryPlan plan{};
++    if (!air_wave_on || double_threadsize) return plan;
++
++    const uint32_t wave_step = wave_granularity ? wave_granularity : 1u;
++    const uint32_t target = max_waves_hw / 2u;
++    const uint32_t pairs_at_target = target / wave_step;
++    const uint32_t regs_at_target = pairs_at_target ? (reg_size_vec4 / pairs_at_target) : 0u;
++    const uint32_t cur_regs = ir3_effective_reg_footprint(max_full_reg, max_half_reg, merged_regs);
++
++    auto capped_dwords = [](uint32_t base, uint32_t denom) noexcept -> uint32_t {
++        const uint64_t lim = static_cast<uint64_t>(base) + static_cast<uint64_t>(base / denom) + 32ull;
++        return (lim > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(lim);
++    };
++
++    if (stage == AirStage::Compute) {
++        if (pvtmem_size != 0u || max_full_reg < 0 || !regs_at_target) return plan;
++        if (cur_waves < target && cur_regs > regs_at_target && cur_regs <= 2u * regs_at_target) {
++            plan.eligible = true;
++            plan.target_waves = target;
++            plan.min_wave_gain = wave_step;
++            plan.max_dwords = capped_dwords(cur_sizedwords, 10u);
++            plan.try_sink_retry = false;
++        }
++        return plan;
++    }
++
++    if (stage == AirStage::Fragment) {
++        if (chip_id != NM_AIR_CHIP_ADRENO_840 || !fs_occ_retry_on) return plan;
++        if (cur_regs == 0u || !regs_at_target) return plan;
++        if (pvtmem_size > 0u) {
++            plan.eligible = true;
++            plan.target_waves = target;
++            plan.min_wave_gain = wave_step;
++            plan.max_dwords = capped_dwords(cur_sizedwords, 5u);
++            plan.try_sink_retry = true;
++            return plan;
++        }
++        // On A840 with has_fs_wave_pair_mode=true, ir3_ra_calc_target_full_pressure expands
++        // any FS with 33..48 live vec4 regs up to 48 (4 waves). Cover the entire 17..48 range.
++        const uint32_t double_target_regs = 2u * regs_at_target;
++        const uint32_t max_eligible_regs =
++            (has_fs_wave_pair_mode && double_target_regs < 48u) ? 48u : double_target_regs;
++        if (cur_waves < target && cur_regs > regs_at_target && cur_regs <= max_eligible_regs) {
++            const bool at_4wave_cliff = (cur_waves <= 2u * wave_step);
++            plan.eligible = true;
++            plan.target_waves = target;
++            plan.min_wave_gain = wave_step;
++            plan.max_dwords = capped_dwords(cur_sizedwords, at_4wave_cliff ? 5u : 10u);
++            plan.try_sink_retry = true;
++        }
++        return plan;
++    }
++
++    return plan;
++}
++
+ // When a program counts as large, that is, may need more than 100 MB (LargeCompileGate, shared_compile.hpp): from this many
+ // bytes of bitcode on (reading it takes 69 MB and more; the 49 largest functions of the system's libraries, nothing else lies
+ // near it), or from this many NIR instructions on, as the front end hands it over, or after optimization and loop unrolling.
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -756,6 +756,13 @@
+             put_lstr(buf, "baldur-ssbo-spec-off");
+         }
+     }
++    // Baldur 0032: isolate A840 disk shader cache entries for FS W64 occupancy retry
++    // (invalidates pre-0032 A840 cache entries and prevents A/B opt-out collisions).
++    if (chip_id == NM_AIR_CHIP_ADRENO_840) {
++        const char *fsOccOff = std::getenv("NATIVE_METAL_DISABLE_FS_OCC_RETRY");
++        const bool fsOccDisabled = (fsOccOff && fsOccOff[0] != '\0' && fsOccOff[0] != '0');
++        put_lstr(buf, fsOccDisabled ? "baldur-fs-occ-retry-off" : "baldur-fs-occ-retry-v1");
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -974,6 +974,17 @@
+     return on;
+ }
+ 
++// Baldur 0032: extend W64 occupancy retry to A840 Fragment Shaders (33..48 4-wave cliff and
++// 17..32 8/12-wave tiers, plus post-finalize NIR sink retry). Default ON; opt-out:
++// NATIVE_METAL_DISABLE_FS_OCC_RETRY=1 (also disabled when NATIVE_METAL_DISABLE_AIR_WAVE=1).
++bool fs_occ_retry_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FS_OCC_RETRY");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return on;
++}
++
+ // W4 G24: compute workgroup launch order (Z-first / tile height). Off: NATIVE_METAL_DISABLE_CS_TPG=1 (nm-cs-tpg=0).
+ bool air_cs_tpg_enabled() {
+     static const bool on = []() {
+@@ -1386,6 +1397,14 @@
+         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
++    // Baldur 0032: retain post-finalize NIR for loop-free A840 Fragment Shaders so W64-FS-OCC-SINK
++    // can retry with late UBO/copy/const sinking if RA lands in the 4-wave cliff or spills.
++    nir_shader *fs_occ_sink_nir =
++        (!pre_licm_nir && entry.stage == AirStage::Fragment &&
++         chip_id == NM_AIR_CHIP_ADRENO_840 && air_wave_enabled() && fs_occ_retry_enabled())
++            ? nir_shader_clone(nullptr, nir)
++            : nullptr;
++    PreLicmGuard fs_occ_sink_guard{fs_occ_sink_nir};
+ 
+     // ir3_shader_from_nir takes ownership of `nir`!
+     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+@@ -1496,36 +1515,57 @@
+         mark_nonuniform_bindless_accesses(c);
+         return c;
+     };
++    uint32_t tried_licm_mask = 0u;
++    auto try_licm_mode = [&](NmLicmMode mode, const char *label, unsigned min_wave_gain,
++                             uint32_t max_dwords = UINT32_MAX) -> bool {
++        const uint32_t bit = 1u << static_cast<uint32_t>(mode);
++        if ((tried_licm_mask & bit) != 0u) return false;
++        tried_licm_mask |= bit;
++        return adopt_candidate(licm_variant(mode), label, min_wave_gain, max_dwords);
++    };
+     if (pre_licm_nir) {
+         auto needs_licm_fb = [&]() -> bool {
+             return v->pvtmem_size > 0u || nm_waves(v) <= 2u * wave_step;
+         };
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::EfuSpec), "LICM-FALLBACK(efu-spec)", wave_step);
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::DomOnly), "LICM-FALLBACK(dom-only)", wave_step);
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
+-    }
+-
+-    // W4 G23: W64 compute occupancy retry (upstream W8-OCC-RETRY "w64 cs boost" method). A spill-free
+-    // single-threadsize compute shader below half of the SP's wave slots, whose register footprint is
+-    // within 2x of the footprint that would reach that target, is recompiled with the lighter LICM
+-    // modes (EFU-chain-only, dominating-only, none). A candidate is kept when it adds at least one wave
+-    // step with no private memory and at most +10% (+32 dwords) instructions. Every bound comes from
+-    // the compiler's fd_dev_info / reg_size_vec4 at runtime; on the A840 (a8xx_gen2 at our pin:
+-    // reg_size_vec4 128, wave_granularity 2, max_waves 32) that is target 16 waves, footprint 16 regs,
+-    // eligible footprints 17..32. Upstream's A750 numbers (max_reg 12..23, W128 6 -> 8 waves) are not used.
+-    if (pre_licm_nir && air_wave_enabled() && entry.stage == AirStage::Compute && v->pvtmem_size == 0u &&
+-        !v->info.double_threadsize && v->info.max_reg >= 0) {
+-        const unsigned target = compiler->info->max_waves / 2u;
+-        const unsigned pairs_at_target = target / wave_step;
+-        const unsigned regs_at_target = pairs_at_target ? compiler->reg_size_vec4 / pairs_at_target : 0u;
+-        const unsigned cur_regs = static_cast<unsigned>(v->info.max_reg + 1);
+-        if (regs_at_target && nm_waves(v) < target && cur_regs > regs_at_target &&
+-            cur_regs <= 2u * regs_at_target) {
+-            const uint32_t max_dwords = v->info.sizedwords + v->info.sizedwords / 10u + 32u;
++        if (needs_licm_fb()) try_licm_mode(NmLicmMode::EfuSpec, "LICM-FALLBACK(efu-spec)", wave_step);
++        if (needs_licm_fb()) try_licm_mode(NmLicmMode::DomOnly, "LICM-FALLBACK(dom-only)", wave_step);
++        if (needs_licm_fb()) try_licm_mode(NmLicmMode::None, "LICM-FALLBACK(no-licm)", wave_step);
++    }
++
++    // W4 G23 + Baldur 0032: W64 occupancy retry for Compute (all chips) and Fragment (A840).
++    // On A840 (reg_size_vec4=128, wave_granularity=2, max_waves=32, has_fs_wave_pair_mode=true,
++    // mergedregs=true where half regs fold into max_reg and max_half_reg==-1 per Mesa ir3.c:94-99),
++    // FS wave pairing rounds pairs down to even counts: full_regs 33..48 lands at 4 waves (12.5%),
++    // 22..32 at 8 waves (25%), 17..21 at 12 waves (37.5%), and <=16 at 16 waves (50%).
++    // Retry lighter LICM modes (skipping any already tested above) and, for A840 FS still below
++    // target or spilling, try a post-finalize NIR sink candidate (const/copy/UBO load sinking).
++    const Ir3W64OccRetryPlan occ_plan = ir3_plan_w64_occ_retry(
++        entry.stage, chip_id, air_wave_enabled(), fs_occ_retry_enabled(),
++        compiler->reg_size_vec4, compiler->info->max_waves, wave_step,
++        compiler->info->props.has_fs_wave_pair_mode, v->mergedregs, v->info.double_threadsize,
++        v->info.max_reg, v->info.max_half_reg, nm_waves(v), v->pvtmem_size, v->info.sizedwords);
++    if (occ_plan.eligible) {
++        const char *occ_label = (entry.stage == AirStage::Fragment) ? "W64-FS-OCC-RETRY" : "W64-OCC-RETRY";
++        if (pre_licm_nir) {
+             const NmLicmMode modes[3] = {NmLicmMode::EfuSpec, NmLicmMode::DomOnly, NmLicmMode::None};
+             for (NmLicmMode m : modes) {
+-                if (nm_waves(v) >= target) break;
+-                adopt_candidate(licm_variant(m), "W64-OCC-RETRY", wave_step, max_dwords);
++                if (v->pvtmem_size == 0u && nm_waves(v) >= occ_plan.target_waves) break;
++                try_licm_mode(m, occ_label, occ_plan.min_wave_gain, occ_plan.max_dwords);
++            }
++        }
++        if (occ_plan.try_sink_retry && (v->pvtmem_size > 0u || nm_waves(v) < occ_plan.target_waves)) {
++            nir_shader *sink_base = pre_licm_nir ? pre_licm_nir : fs_occ_sink_nir;
++            if (sink_base) {
++                nir_shader *cand = nir_shader_clone(nullptr, sink_base);
++                const bool sunk = nir_opt_sink(
++                    cand, static_cast<nir_move_options>(
++                              nir_move_const_undef | nir_move_copies | nir_move_load_ubo));
++                if (sunk) {
++                    mark_nonuniform_bindless_accesses(cand);
++                    adopt_candidate(cand, "W64-FS-OCC-SINK", occ_plan.min_wave_gain, occ_plan.max_dwords);
++                } else {
++                    ralloc_free(cand);
++                }
+             }
+         }
+     }

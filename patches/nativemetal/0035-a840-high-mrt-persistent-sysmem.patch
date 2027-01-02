@@ -1,0 +1,94 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -259,6 +259,33 @@
+     return on && (a840_small_pass_pixels() != 0ULL || a840_sysmem_first_mode() != 0u);
+ }
+ 
++// Baldur 0035: A840 high-MRT (>= 5) persistent LOAD/STORE passes pay massive per-tile
++// GMEM load + store DRAM roundtrip traffic (measured 1.30x-1.51x slower in GMEM+VSC than
++// SYSMEM on matched 201..850 draw buckets in 1828x1108 mrt=7). Exclude them from GMEM+VSC
++// so they render directly in SYSMEM. Initial CLEAR+STORE G-buffer passes (load_action != LOAD)
++// and transient/memoryless passes stay eligible for GMEM+VSC+LRZ. Default ON on A840;
++// opt-out via NATIVE_METAL_DISABLE_A840_HIGH_MRT_SYSMEM=1. A7XX and A830 are unchanged.
++bool a840_high_mrt_sysmem_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_HIGH_MRT_SYSMEM");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return on;
++}
++
++uint32_t a840_count_persistent_load_store_colors(const NmRenderPassBeginPayload &rp) {
++    uint32_t count = 0u;
++    const uint32_t n = rp.color_count < 8u ? rp.color_count : 8u;
++    for (uint32_t k = 0u; k < n; ++k) {
++        const auto &att = rp.colors[k];
++        if (att.pixel_format == NM_FMT_NONE || att.va == 0ULL) continue;
++        if (att.load_action == NM_LOAD_ACTION_LOAD && att.store_action == NM_STORE_ACTION_STORE) {
++            ++count;
++        }
++    }
++    return count;
++}
++
+ // S16 K9 NMG-02 census (LOG ONLY; no demotion): how many render passes of the Adreno 840 carry no draw at all, split
+ // into "clear" (some attachment's load action is Clear: the pass only fills the target) and "empty" (nothing to clear
+ // either: load/store only), and how each one was rendered, GMEM or SYSMEM. For the GMEM ones the active tile count is
+@@ -3437,9 +3464,15 @@
+                                 // Prediction misses are safe: if the later stage still cannot bin the pass, its
+                                 // own pre-VSC demotion sends it to sysmem (high_tile_pre_vsc_demote /
+                                 // fallback_sysmem), never to an unculled multi-tile replay a rule here chose.
++                                const bool a840_high_mrt_persistent_ls =
++                                    limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                    a840_high_mrt_sysmem_enabled() &&
++                                    !has_transient_color && !has_memoryless_ds &&
++                                    a840_count_persistent_load_store_colors(rp) >= 5u;
+                                 NmA740VscPlan a840_vsc_probe{};
+                                 const bool a840_vsc_gmem_candidate =
+                                     limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                    !a840_high_mrt_persistent_ls &&
+                                     a840_vsc_enabled() && !hw_vsc_disabled() && vsc_gmem_tiled_1x_enabled() &&
+                                     limits.vsc_bo_va != 0ULL &&
+                                     limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+@@ -4950,9 +4983,27 @@
+                              (pass_draw_count >= 16u));
+                         const bool high_tile_pre_vsc_demote =
+                             base_high_tile_demote || a740_high_tile_color_demote;
++#if NM_PM4_GEN8
++                        const bool a840_high_mrt_post_demote =
++                            limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                            a840_high_mrt_sysmem_enabled() &&
++                            !sPreferGmemTiled1x &&
++                            a840_sysmem_first_mode() != 0u &&
++                            !is_fb_fetch_pass &&
++                            !has_general_midpass_barrier &&
++                            !raster_order_feedback &&
++                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                            gmem_active_tiles > 1u &&
++                            !post_has_transient_color &&
++                            !post_has_memoryless_ds &&
++                            a840_count_persistent_load_store_colors(rp) >= 5u &&
++                            can_fallback_to_sysmem(rp);
++#else
++                        constexpr bool a840_high_mrt_post_demote = false;
++#endif
+                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
+                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
+-                                          !fb_fetch_gmem_unsupported;
++                                          !fb_fetch_gmem_unsupported && !a840_high_mrt_post_demote;
+                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
+                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
+                         SegmentedBatch binning_body_batch{};
+@@ -5067,6 +5118,12 @@
+                             fallback_sysmem = true;
+                             batch_a840_fewdraw_sysmem += 1ULL;
+                         }
++                        else if (a840_high_mrt_post_demote) {
++                            // Baldur 0035: multi-tile high-MRT (>= 5) persistent LOAD/STORE pass
++                            // (including full-screen scissored 3D passes that bypassed unscissored
++                            // sysmem-first) demotes to SYSMEM to avoid N-tile 5..8-MRT load+store.
++                            fallback_sysmem = true;
++                        }
+                         else if (a840_learn_cost_demote && !is_fb_fetch_pass && !use_hw_vsc &&
+                                    can_fallback_to_sysmem(rp)) {
+                             // FPSPROG-2 phase 1: the cost model's non-fb clause. The pass
