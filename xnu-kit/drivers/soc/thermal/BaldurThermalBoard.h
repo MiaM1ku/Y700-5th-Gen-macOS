@@ -74,6 +74,19 @@ constexpr unsigned kRecoveryStepMs = 200;      // ceiling recovery: +1 OPP, +2 f
 constexpr unsigned kDropSteps = 2;             // OPPs one 100 ms sample takes away below the third knee
 constexpr int32_t kRecoveryHystDeciC = 20;     // 2.0 C hysteresis before raising junction ceiling
 
+// Smooth thermal sawtooth recovery dampening (opt-out: baldur-thermal-smooth=0).
+// Strictly preserves kHotDeciC (115 C), kFloorDeciC (105 C -> OPP 0), kCriticalDebounceDeciC (118 C x 3),
+// and kCriticalImmediateDeciC (122 C) without weakening any downward safety trip.
+constexpr uint64_t kSawtoothWindowMs = 6000u;           // window to detect repeated drop->rise sawtooth cycles
+constexpr unsigned kSawtoothTripCount = 2u;             // >= 2 drop episodes in window engages smooth settling
+constexpr unsigned kSmoothRecoveryStepMs = 400u;        // 2x recovery step interval while settling near knee
+constexpr int32_t kSmoothHystExtraDeciC = 20;           // +2.0 C extra hysteresis (4.0 C total) during oscillation
+constexpr int32_t kSmoothCoolClearDeciC = 150;          // 15.0 C below knee[0] clears oscillation latch
+constexpr int32_t kSmoothSlopeWarnDeciC = 35;           // +3.5 C / poll rapid heating holds recovery
+constexpr int32_t kSmoothNearKneeBandDeciC = 60;        // 6.0 C below knee[0] band where rising temp holds recovery
+constexpr int32_t kSmoothEquilibriumBandDeciC = 50;     // 5.0 C below knee[0] band capped near settled equilibrium
+constexpr unsigned kSmoothEquilibriumHeadroomOpps = 2u; // max climb above settled floor while near knee[0]
+
 // Board temperature ("quiet_therm", PMH0101 AMUX3_GPIO 0x14c) throttle gears, each cleared 2 C lower. Quiet is Android's default
 // user case 0 (/vendor/etc/thermal-engine_cpu_0.conf, from tb323fu-linux baldur-skin-thermal.dtsi): it holds the CPU at
 // 2.0 / 2.9 GHz from 43 C and at 1.0 / 1.75 GHz from 45 C, which a sustained desktop load reaches within minutes. tb323fu-linux's
@@ -123,6 +136,15 @@ constexpr uint64_t kPdp1Tx = 0x1a980000ULL;
 constexpr uint32_t kDoorbell = 0x104u;
 constexpr uint64_t kRxForbiddenBase = 0x17610000ULL;
 constexpr uint64_t kRxForbiddenEnd = 0x17630000ULL;
+
+// Verified SM8850 (kaanapali.dtsi) CPUCP SCMI QCOM Generic Extension (0x80 / MEMLAT) transport:
+//   /soc/sram@1d838000/scp-sram-section@0   -> TX shmem 0x1d838000 (0x200 B)
+//   /soc/sram@1d838000/scp-sram-section@200 -> RX shmem 0x1d838200 (0x200 B)
+//   /soc/mailbox@17620000 reg[1]            -> TX mailbox base 0x18830000 (reg[0]=0x17620000 is RX-only!)
+constexpr uint64_t kCpucpShmemTx = 0x1d838000ULL;
+constexpr uint64_t kCpucpShmemRx = 0x1d838200ULL;
+constexpr uint32_t kCpucpShmemBytes = 0x200u;
+constexpr uint64_t kCpucpMboxTx = 0x18830000ULL;
 }  // namespace sm8850
 }
 namespace sm8750thermal::adc {

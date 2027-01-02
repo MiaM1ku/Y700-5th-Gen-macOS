@@ -344,16 +344,53 @@ inline uint32_t junctionBudgetPermille(int32_t tempDeciC, unsigned profile)
 // within one sample while the die as a whole is cool, so a sample below the third knee takes at most kDropSteps OPPs (the next one
 // follows 100 ms later); from the third knee up the ceiling drops to the budget at once, and from 105 C to OPP 0. It climbs back
 // from >= 2.0 C below the knee, every kRecoveryStepMs, by more OPPs the further the die has cooled.
+// Under sustained oscillating load (>= kSawtoothTripCount drop episodes within kSawtoothWindowMs), smooth recovery dampening
+// widens recovery hysteresis, slows climb cadence, holds recovery on positive heating slope near knee[0], and settles around
+// the sustainable equilibrium floor until the die cools >= 15 C below knee[0] (opt-out: baldur-thermal-smooth=0).
 struct JunctionCeiling {
     unsigned level = 0;
     bool initialized = false;
     uint64_t lastRiseMs = 0;
+    bool smoothEnabled = true;
+    bool smoothActive = false;
+    bool wasDropping = false;
+    bool bootArgChecked = false;
+    int32_t prevTempDeciC = kTsensInvalidDeciC;
+    uint64_t lastDropMs = 0;
+    unsigned recentDrops = 0;
+    unsigned settledFloorLevel = 0;
+    unsigned smoothHeldTicks = 0;
+
+    void setSmoothEnabled(bool enabled)
+    {
+        smoothEnabled = enabled;
+        bootArgChecked = true;
+        if (!enabled) {
+            smoothActive = false;
+            recentDrops = 0u;
+        }
+    }
 
     void reset(const scmi::Domain &dom)
     {
         level = dom.count ? dom.count - 1u : 0u;
         initialized = dom.count > 0u;
         lastRiseMs = 0;
+        smoothActive = false;
+        wasDropping = false;
+        prevTempDeciC = kTsensInvalidDeciC;
+        lastDropMs = 0;
+        recentDrops = 0u;
+        settledFloorLevel = level;
+        smoothHeldTicks = 0u;
+#ifdef KERNEL
+        if (!bootArgChecked) {
+            uint32_t smoothArg = 1u;
+            (void)PE_parse_boot_argn("baldur-thermal-smooth", &smoothArg, sizeof(smoothArg));
+            smoothEnabled = (smoothArg != 0u);
+            bootArgChecked = true;
+        }
+#endif
     }
 
     unsigned update(const scmi::Domain &dom, int32_t tempDeciC, unsigned profile, uint64_t nowMs)
@@ -363,11 +400,15 @@ struct JunctionCeiling {
         if (!initialized || level > top) {
             level = top;
             initialized = true;
+            settledFloorLevel = top;
         }
         if (tempDeciC <= kTsensInvalidDeciC) return level;
 
+        const unsigned prof = knownProfile(profile);
+        const auto &knees = baldur::sm8850::kJunctionKnees[prof];
+        const int32_t k0 = knees[0];
         const uint32_t maxKhz = dom.levels[top].khz;
-        const uint32_t pmDown = junctionBudgetPermille(tempDeciC, profile);
+        const uint32_t pmDown = junctionBudgetPermille(tempDeciC, prof);
         unsigned wantDown = 0u;
         if (pmDown == 0u) {
             wantDown = 0u;
@@ -379,15 +420,51 @@ struct JunctionCeiling {
         }
 
         if (wantDown < level) {
-            const bool severe = tempDeciC >= baldur::sm8850::kJunctionKnees[knownProfile(profile)][2];
+            // Downward thermal safety trips are NEVER delayed or weakened by smoothing.
+            const bool severe = tempDeciC >= knees[2];
             const unsigned most = baldur::sm8850::kDropSteps;
             level = severe || level - wantDown <= most ? wantDown : level - most;
             lastRiseMs = nowMs;
+            if (smoothEnabled) {
+                if (!wasDropping) {
+                    if (lastDropMs && nowMs >= lastDropMs && (nowMs - lastDropMs) <= baldur::sm8850::kSawtoothWindowMs) {
+                        ++recentDrops;
+                    } else {
+                        recentDrops = 1u;
+                    }
+                    if (recentDrops >= baldur::sm8850::kSawtoothTripCount) smoothActive = true;
+                    wasDropping = true;
+                }
+                lastDropMs = nowMs;
+                if (recentDrops <= 1u) {
+                    settledFloorLevel = level;
+                } else {
+                    settledFloorLevel = (settledFloorLevel * 3u + level) / 4u;
+                }
+            }
+            prevTempDeciC = tempDeciC;
             return level;
         }
 
-        // Recovery uses +2.0 C hysteresis margin so ceiling never chatters around a knee.
-        const uint32_t pmUp = junctionBudgetPermille(tempDeciC + baldur::sm8850::kRecoveryHystDeciC, profile);
+        const int32_t tempDelta = (prevTempDeciC > kTsensInvalidDeciC) ? (tempDeciC - prevTempDeciC) : 0;
+        prevTempDeciC = tempDeciC;
+        if (tempDeciC < k0 || wantDown > level) wasDropping = false;
+
+        if (!smoothEnabled) {
+            smoothActive = false;
+        } else if (smoothActive) {
+            const bool cooledWell = (k0 - tempDeciC) >= baldur::sm8850::kSmoothCoolClearDeciC;
+            const bool longCalm = lastDropMs && nowMs >= lastDropMs + baldur::sm8850::kSawtoothWindowMs * 2u;
+            if (cooledWell || longCalm) {
+                smoothActive = false;
+                recentDrops = 0u;
+            }
+        }
+
+        // Recovery uses +2.0 C hysteresis margin (+4.0 C while settling from active sawtooth).
+        const int32_t hystDeciC =
+            baldur::sm8850::kRecoveryHystDeciC + (smoothActive ? baldur::sm8850::kSmoothHystExtraDeciC : 0);
+        const uint32_t pmUp = junctionBudgetPermille(tempDeciC + hystDeciC, prof);
         unsigned wantUp = top;
         if (pmUp == 0u) {
             wantUp = 0u;
@@ -396,11 +473,42 @@ struct JunctionCeiling {
             wantUp = scmi::fastestAtMost(dom, capKhz);
         }
 
-        if (wantUp > level && nowMs >= lastRiseMs + baldur::sm8850::kRecoveryStepMs) {
-            const int32_t headroom = baldur::sm8850::kJunctionKnees[knownProfile(profile)][0] - tempDeciC;
-            const unsigned steps = headroom >= 200 ? 4u : headroom >= 100 ? 2u : 1u;
+        if (smoothActive) {
+            // Track when extra hysteresis prevented a premature climb that legacy +2 C would have tried.
+            if (wantUp <= level) {
+                const uint32_t legacyPmUp = junctionBudgetPermille(tempDeciC + baldur::sm8850::kRecoveryHystDeciC, prof);
+                const unsigned legacyWantUp = legacyPmUp == 0u ? 0u
+                    : legacyPmUp >= 1000u ? top
+                    : scmi::fastestAtMost(dom, uint32_t((uint64_t(maxKhz) * legacyPmUp) / 1000u));
+                if (legacyWantUp > level) ++smoothHeldTicks;
+            }
+            // While actively oscillating near knee[0], hold ceiling when temperature is climbing or spiking
+            // rapidly, and bound climb near the settled equilibrium floor until genuinely cooled.
+            const bool nearKneeRising =
+                (tempDeciC >= k0 - baldur::sm8850::kSmoothNearKneeBandDeciC) && (tempDelta > 0);
+            const bool rapidHeating = tempDelta >= baldur::sm8850::kSmoothSlopeWarnDeciC;
+            if (wantUp > level && (nearKneeRising || rapidHeating)) {
+                ++smoothHeldTicks;
+                return level;
+            }
+            if (tempDeciC >= k0 - baldur::sm8850::kSmoothEquilibriumBandDeciC) {
+                const unsigned eqCap = settledFloorLevel + baldur::sm8850::kSmoothEquilibriumHeadroomOpps;
+                if (wantUp > eqCap) {
+                    wantUp = eqCap;
+                    if (wantUp <= level) ++smoothHeldTicks;
+                }
+            }
+        }
+
+        const unsigned stepMs = smoothActive ? baldur::sm8850::kSmoothRecoveryStepMs : baldur::sm8850::kRecoveryStepMs;
+        if (wantUp > level && nowMs >= lastRiseMs + stepMs) {
+            const int32_t headroom = k0 - tempDeciC;
+            unsigned steps = headroom >= 200 ? 4u : headroom >= 100 ? 2u : 1u;
+            if (smoothActive && headroom < baldur::sm8850::kSmoothCoolClearDeciC) steps = 1u;
             level = wantUp - level < steps ? wantUp : level + steps;
             lastRiseMs = nowMs;
+        } else if (smoothActive && wantUp > level) {
+            ++smoothHeldTicks;
         }
         return level;
     }

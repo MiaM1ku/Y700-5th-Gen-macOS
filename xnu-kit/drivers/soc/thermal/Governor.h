@@ -138,6 +138,14 @@ struct ThreadLoad {
   uint32_t pad;
 };
 
+// Scheduling QoS tier used to isolate background/utility daemons from interactive floors and
+// cross-cluster Prime assist while prioritizing UI/Compositor/Realtime threads.
+enum class ThreadClassTier : uint8_t {
+  IdleOrBg = 0,    // IDLE, BACKGROUND, UTILITY (e.g. mds_stores, mediaanalysisd)
+  Foreground = 1,  // NONUI, KERNEL
+  Interactive = 2, // REALTIME, UI, ABOVEUI (e.g. WindowServer, HID, foreground UI)
+};
+
 // One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
 struct CoreLoad {
   uint64_t slot;
@@ -149,9 +157,197 @@ struct CoreLoad {
   uint32_t rqFiUtil;       // single-writer (core csw): decaying per-CPU busy freq-invariant util (kUtilOne)
   uint32_t peak;           // kSlotOne units
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
+  uint8_t classTier;       // ThreadClassTier of active thread on this core
 };
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
+
+// Interactive P/E cross-cluster assist (Perf d==0 -> Prime d==1):
+// When Perf saturates (>= 70%) on an interactive/foreground thread, pre-warm Prime to an
+// efficient mid-cluster floor (~52% of Prime max, capped at 2.65 GHz and strictly subordinate
+// to thermalCapKhz). Strictly suppressed for BACKGROUND/UTILITY threads and opt-outable via
+// baldur-cpufreq-opt=0.
+constexpr uint32_t kCrossClusterAssistTriggerPermille = 700u;
+constexpr uint32_t kCrossClusterAssistFloorPermille = 520u;
+constexpr uint32_t kCrossClusterAssistMaxKhz = 2649600u;
+
+constexpr uint32_t crossClusterAssistKhz(unsigned targetDomain,
+                                         uint32_t perfInteractiveUtilPermille,
+                                         bool perfInteractiveEligible,
+                                         uint32_t primeMaxKhz,
+                                         uint32_t primeThermalCapKhz,
+                                         bool enabled = true)
+{
+  if (!enabled || targetDomain != 1u || !perfInteractiveEligible || !primeMaxKhz) return 0u;
+  if (perfInteractiveUtilPermille < kCrossClusterAssistTriggerPermille) return 0u;
+  uint32_t assist = uint32_t((uint64_t(primeMaxKhz) * kCrossClusterAssistFloorPermille) / 1000u);
+  if (assist > kCrossClusterAssistMaxKhz) assist = kCrossClusterAssistMaxKhz;
+  if (primeThermalCapKhz && assist > primeThermalCapKhz) assist = primeThermalCapKhz;
+  return assist;
+}
+
+// Differentiate isolated UI micro-bursts (half window, 40 ms) from sustained touch/scroll streams
+// (events arriving within sustainedDurationAbs promote to the full 80 ms window).
+// Opt-out via baldur-cpufreq-opt=0 (optEnabled=false) restores legacy fixed duration verbatim.
+constexpr uint64_t adaptiveInputBoostDurationAbs(uint64_t now, uint64_t lastBoostAbs,
+                                                 uint64_t sustainedDurationAbs, bool optEnabled = true)
+{
+  if (!sustainedDurationAbs) return 0u;
+  if (!optEnabled) return sustainedDurationAbs;
+  if (lastBoostAbs && now >= lastBoostAbs && (now - lastBoostAbs) <= sustainedDurationAbs) {
+    return sustainedDurationAbs;
+  }
+  const uint64_t micro = sustainedDurationAbs >> 1;
+  return micro ? micro : sustainedDurationAbs;
+}
+
+// Hysteresis & deadband DVFS churn dampener.
+// Eliminates +/-1 OPP steady-load ladder chatter and rapid rise->drop reversals on 28/29-OPP
+// SM8850 domains while preserving <= 500 us ramp-up on idle wakeups, saturation bursts (>= 80%),
+// interactive boosts, quantum expiries, and immediate thermal clamps.
+// Opt-out via baldur-cpufreq-opt=0 (enabled=false) restores legacy Governor.h transitions verbatim.
+constexpr unsigned kDampenDeadbandOpp = 1u;
+constexpr unsigned kDampenBurstJumpOpp = 2u;
+constexpr unsigned kDampenLargeDropOpp = 4u;
+constexpr unsigned kDampenDownConfirmHits = 2u;
+constexpr uint64_t kDampenSteadyDownHoldMult = 2u;
+constexpr uint64_t kDampenMicroDownHoldMult = 3u;
+constexpr uint64_t kDampenReversalDownHoldMult = 4u;
+constexpr uint64_t kDampenReversalUpHoldMult = 2u;
+
+struct DampenInput {
+  unsigned curLevel = 0;
+  unsigned rawTarget = 0;
+  unsigned topLevel = 0;
+  uint64_t now = 0;
+  uint64_t lastUpdate = 0;
+  uint64_t upRateLimitAbs = 0;
+  uint64_t downRateLimitAbs = 0;
+  bool isQuantum = false;
+  bool isSaturationBurst = false;
+  bool isInteractiveBoost = false;
+  bool enabled = true;
+};
+
+struct DampenResult {
+  unsigned targetLevel = 0;
+  bool suppressed = false;
+};
+
+struct DvfsDampener {
+  int8_t lastDir = 0;  // +1 last committed rise, -1 last committed drop, 0 none
+  uint8_t pendingDownHits = 0;
+  uint8_t pendingUpHits = 0;
+  uint64_t lastDownProbeStamp = 0;
+  uint64_t suppressedUps = 0;
+  uint64_t suppressedDowns = 0;
+
+  void reset()
+  {
+    lastDir = 0;
+    pendingDownHits = 0;
+    pendingUpHits = 0;
+    lastDownProbeStamp = 0;
+    suppressedUps = 0;
+    suppressedDowns = 0;
+  }
+
+  uint64_t totalSuppressed() const { return suppressedUps + suppressedDowns; }
+
+  DampenResult evaluate(const DampenInput &in)
+  {
+    if (!in.enabled || in.rawTarget == in.curLevel) {
+      if (in.rawTarget == in.curLevel) {
+        pendingDownHits = 0;
+        pendingUpHits = 0;
+      }
+      return {in.rawTarget, false};
+    }
+
+    const uint64_t dt = (in.lastUpdate && in.now >= in.lastUpdate) ? (in.now - in.lastUpdate) : UINT64_MAX;
+    const uint64_t downBase = in.downRateLimitAbs ? in.downRateLimitAbs : in.upRateLimitAbs;
+
+    if (in.rawTarget > in.curLevel) {
+      pendingDownHits = 0;
+      const unsigned rise = in.rawTarget - in.curLevel;
+      // On fine-grained 28/29-OPP SM8850 domains (120 MHz/step = ~3.3%), a genuine burst jump is >= 3 OPPs (~10%);
+      // on coarse 16-OPP legacy domains, >= 2 OPPs.
+      const unsigned burstJump = in.topLevel >= 20u ? (kDampenBurstJumpOpp + 1u) : kDampenBurstJumpOpp;
+      // Preserve immediate (<= upRateLimitAbs) ramp-up for idle wakes, quantum expiry,
+      // saturation bursts (>= 80% / top OPP), interactive boosts, and large demand jumps.
+      if (in.curLevel == 0u || in.isQuantum || in.isSaturationBurst || in.isInteractiveBoost ||
+          in.rawTarget >= in.topLevel || rise >= burstJump) {
+        return {in.rawTarget, false};
+      }
+      // Small +1..2 OPP micro-step while already active: apply hold & reversal hysteresis.
+      const uint64_t hold = (lastDir < 0) ? (downBase * kDampenReversalUpHoldMult) : downBase;
+      if (dt < hold) {
+        ++suppressedUps;
+        return {in.curLevel, true};
+      }
+      if (lastDir < 0 && dt < downBase * kDampenReversalDownHoldMult) {
+        if (++pendingUpHits < kDampenDownConfirmHits) {
+          ++suppressedUps;
+          return {in.curLevel, true};
+        }
+      }
+      return {in.rawTarget, false};
+    }
+
+    // Falling transition (rawTarget < curLevel).
+    pendingUpHits = 0;
+    const unsigned drop = in.curLevel - in.rawTarget;
+
+    // Full idle release (target == 0): allow promptly when dropping from >= OPP 2 so idle power
+    // is never regressed; only guard tiny 1 -> 0 chatter immediately after a 0 -> 1 rise.
+    if (in.rawTarget == 0u) {
+      if (in.curLevel == 1u && lastDir > 0 && dt < downBase * kDampenSteadyDownHoldMult) {
+        ++suppressedDowns;
+        return {in.curLevel, true};
+      }
+      return {0u, false};
+    }
+
+    // Large phase drop (>= 4 OPPs) follows normal downRateLimitAbs.
+    if (drop >= kDampenLargeDropOpp) return {in.rawTarget, false};
+
+    // Deadband micro-drop (-1 OPP) under active load: hold longer & require confirmation.
+    if (drop <= kDampenDeadbandOpp) {
+      const uint64_t hold = (lastDir > 0) ? (downBase * kDampenReversalDownHoldMult)
+                                          : (downBase * kDampenMicroDownHoldMult);
+      if (dt < hold) {
+        ++suppressedDowns;
+        return {in.curLevel, true};
+      }
+      if (!lastDownProbeStamp || in.now < lastDownProbeStamp || (in.now - lastDownProbeStamp) >= downBase) {
+        if (pendingDownHits < 255u) ++pendingDownHits;
+        lastDownProbeStamp = in.now;
+      }
+      if (pendingDownHits < kDampenDownConfirmHits) {
+        ++suppressedDowns;
+        return {in.curLevel, true};
+      }
+      return {in.rawTarget, false};
+    }
+
+    // Moderate partial drop (2..3 OPPs): apply reversal/steady hold to break oscillation.
+    const uint64_t hold = (lastDir > 0) ? (downBase * kDampenMicroDownHoldMult)
+                                        : (downBase * kDampenSteadyDownHoldMult);
+    if (dt < hold) {
+      ++suppressedDowns;
+      return {in.curLevel, true};
+    }
+    return {in.rawTarget, false};
+  }
+
+  void recordCommit(unsigned prevLevel, unsigned newLevel)
+  {
+    lastDir = (newLevel > prevLevel) ? int8_t(1) : (newLevel < prevLevel) ? int8_t(-1) : int8_t(0);
+    pendingDownHits = 0;
+    pendingUpHits = 0;
+    lastDownProbeStamp = 0;
+  }
+};
 
 class Tracker {
  public:
@@ -179,10 +375,15 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true,
+                     ThreadClassTier tier = ThreadClassTier::Foreground)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
+    const uint8_t activeTier = (!on || !floorEligible)
+                                   ? uint8_t(ThreadClassTier::IdleOrBg)
+                                   : uint8_t(tier == ThreadClassTier::IdleOrBg ? ThreadClassTier::Foreground : tier);
+    __atomic_store_n(&core.classTier, activeTier, __ATOMIC_RELAXED);
     const uint32_t scale =
         (maxKhz && curKhz) ? (curKhz >= maxKhz ? kUtilOne : uint32_t(uint64_t(kUtilOne) * curKhz / maxKhz))
                            : kUtilOne;
@@ -353,6 +554,51 @@ class Tracker {
       if (coreInteractiveFloorKhz(cpu, now)) return kInteractiveFloorKhz;
     }
     return 0u;
+  }
+
+  // Peak wall utilization (0..1000 permille) across actively running cores in `coreMask`.
+  uint32_t domainMaxWallUtilPermille(uint64_t coreMask, uint64_t now) const
+  {
+    uint32_t maxPm = 0u;
+    for (uint64_t m = coreMask; m; m &= m - 1) {
+      const unsigned cpu = unsigned(__builtin_ctzll(m));
+      if (cpu >= kCores) continue;
+      const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+      if (!(slot >> 11 & 1)) continue;
+      const uint64_t wStamp = base + (slot >> 12);
+      const uint32_t wUtil0 = uint32_t(slot & 2047u);
+      const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
+      const uint32_t wall = grow(wUtil0, kSlotOne, wf);
+      const uint32_t pm = uint32_t((uint64_t(wall) * 1000u) / kSlotOne);
+      if (pm > maxPm) maxPm = pm;
+    }
+    return maxPm > 1000u ? 1000u : maxPm;
+  }
+
+  // Peak wall utilization (0..1000 permille) across actively running floor-eligible
+  // (Foreground/Interactive) cores in `coreMask`. Background/Utility/Idle cores are strictly
+  // excluded so daemons (mds_stores, mediaanalysisd, coresymbolicationd) never trip Prime assist.
+  uint32_t domainInteractiveUtilPermille(uint64_t coreMask, uint64_t now, bool interactiveOnly = false) const
+  {
+    uint32_t maxPm = 0u;
+    for (uint64_t m = coreMask; m; m &= m - 1) {
+      const unsigned cpu = unsigned(__builtin_ctzll(m));
+      if (cpu >= kCores) continue;
+      const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+      if (!(slot >> 11 & 1)) continue;
+      const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
+      if (!(bSlot >> 11 & 1)) continue;
+      const uint8_t tier = __atomic_load_n(&cores[cpu].classTier, __ATOMIC_RELAXED);
+      if (tier == uint8_t(ThreadClassTier::IdleOrBg)) continue;
+      if (interactiveOnly && tier != uint8_t(ThreadClassTier::Interactive)) continue;
+      const uint64_t wStamp = base + (slot >> 12);
+      const uint32_t wUtil0 = uint32_t(slot & 2047u);
+      const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
+      const uint32_t wall = grow(wUtil0, kSlotOne, wf);
+      const uint32_t pm = uint32_t((uint64_t(wall) * 1000u) / kSlotOne);
+      if (pm > maxPm) maxPm = pm;
+    }
+    return maxPm > 1000u ? 1000u : maxPm;
   }
 
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),

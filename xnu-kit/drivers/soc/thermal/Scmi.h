@@ -14,6 +14,8 @@ constexpr uint32_t kStatusFree = 1u << 0, kStatusError = 1u << 1;
 constexpr unsigned kPayloadWords = (kShmemBytes - kPayload) / 4;   // 121
 
 constexpr uint8_t kProtocolPerf = 0x13;
+constexpr uint8_t kProtocolQcomGeneric = 0x80;
+constexpr uint32_t kQcomGenericVersion = 0x00010000u;
 enum : uint8_t {
   kVersion = 0x0,
   kAttributes = 0x1,
@@ -23,6 +25,13 @@ enum : uint8_t {
   kLevelSet = 0x7,
   kLevelGet = 0x8,
   kDescribeFastchannel = 0xb,
+};
+// Qualcomm Generic Vendor Extension Protocol (0x80) commands (linux qcom-generic-ext.c).
+enum : uint8_t {
+  kQcomSetParam = 0x10,
+  kQcomGetParam = 0x11,
+  kQcomStartActivity = 0x12,
+  kQcomStopActivity = 0x13,
 };
 // PROTOCOL_MESSAGE_ATTRIBUTES & PERF_DESCRIBE_FASTCHANNEL attributes
 constexpr uint32_t kMsgFastChannel = 1u << 0, kFcDoorbell = 1u << 0;
@@ -104,10 +113,11 @@ class Channel {
     return (bytes - kPayload) / 4u;
   }
 
-  // One command of protocol 0x13: in[0..inWords) out; on return *outWords (at most what it was) return words after the status in
-  // out. The SCMI status, or one of kErr*. A transport failure (busy, timeout, channel error, wrong answer) is sticky in
-  // lastError so the caller can stop using the channel.
-  int32_t call(uint8_t message, const uint32_t *in, unsigned inWords, uint32_t *out, unsigned *outWords)
+  // One command of an arbitrary SCMI protocol: in[0..inWords) out; on return *outWords (at most what it was) return
+  // words after the status in out. The SCMI status, or one of kErr*. A transport failure (busy, timeout, channel error,
+  // wrong answer) is sticky in lastError so the caller can stop using the channel.
+  int32_t callProtocol(uint8_t protocol, uint8_t message, const uint32_t *in, unsigned inWords, uint32_t *out,
+                       unsigned *outWords)
   {
     unsigned room = outWords ? *outWords : 0;
     if (outWords) *outWords = 0;
@@ -117,7 +127,7 @@ class Channel {
     const uint64_t start = io.nowUs(io.context);
     token_ = (token_ + 1u) & 0x3ffu;
     if (!token_) token_ = 1u;
-    const uint32_t h = header(message, kProtocolPerf, token_);
+    const uint32_t h = header(message, protocol, token_);
     int32_t result = 0;
     if (!waitFree(start, freeWaitUs, false)) {
       result = kErrBusy;
@@ -151,6 +161,12 @@ class Channel {
     if (result != 0) ++failures;
     if (result <= kErrBusy && result >= kErrWrongAnswer) lastError = result;
     return result;
+  }
+
+  // One command of protocol 0x13 (SCMI Performance). Preserves exact legacy behavior.
+  int32_t call(uint8_t message, const uint32_t *in, unsigned inWords, uint32_t *out, unsigned *outWords)
+  {
+    return callProtocol(kProtocolPerf, message, in, inWords, out, outWords);
   }
 
  private:
@@ -510,6 +526,95 @@ inline unsigned slowestAtLeast(const Domain &d, uint32_t khz)
   for (unsigned i = 0; i < d.count; ++i)
     if (d.levels[i].khz >= khz) return i;
   return d.count ? d.count - 1 : 0;
+}
+
+// ------------------------------------------------------------------------------------------------------------- QCOM vendor extension (0x80)
+// Wire header for ARM SCMI QCOM Generic Extension Protocol (protocol_id = 0x80):
+//   word 0: ext_id (0)
+//   word 1: algo_low  (lower 32 bits of 64-bit algorithm string, e.g. "MEMLAT")
+//   word 2: algo_high (upper 32 bits of 64-bit algorithm string)
+//   word 3: param_id
+//   word 4..: payload words (little-endian)
+constexpr unsigned kQcomExtHeaderWords = 4u;
+
+struct QcomExtHeader {
+  uint32_t extId;
+  uint32_t algoLow;
+  uint32_t algoHigh;
+  uint32_t paramId;
+};
+
+inline unsigned buildQcomExtRequest(uint64_t algoStr, uint32_t paramId,
+                                    const uint32_t *payload, unsigned payloadWords,
+                                    uint32_t *outWords, unsigned outCapacity)
+{
+  if (!outWords || outCapacity < kQcomExtHeaderWords + payloadWords) return 0u;
+  if (payloadWords && !payload) return 0u;
+  outWords[0] = 0u;
+  outWords[1] = uint32_t(algoStr & 0xffffffffULL);
+  outWords[2] = uint32_t(algoStr >> 32);
+  outWords[3] = paramId;
+  for (unsigned i = 0; i < payloadWords; ++i) outWords[kQcomExtHeaderWords + i] = payload[i];
+  return kQcomExtHeaderWords + payloadWords;
+}
+
+inline bool decodeQcomExtHeader(const uint32_t *words, unsigned count, QcomExtHeader &out)
+{
+  if (!words || count < kQcomExtHeaderWords) return false;
+  out = {words[0], words[1], words[2], words[3]};
+  return true;
+}
+
+inline int32_t queryQcomGenericVersion(Channel &ch, uint32_t &versionOut)
+{
+  uint32_t out[1]{};
+  unsigned n = 1;
+  versionOut = 0u;
+  const int32_t r = ch.callProtocol(kProtocolQcomGeneric, kVersion, nullptr, 0, out, &n);
+  if (r) return r;
+  if (n < 1) return kErrShort;
+  versionOut = out[0];
+  return 0;
+}
+
+inline int32_t qcomExtCall(Channel &ch, uint8_t cmdId, uint64_t algoStr, uint32_t paramId,
+                           const uint32_t *payload, unsigned payloadWords,
+                           uint32_t *resp, unsigned *respWords)
+{
+  uint32_t tx[kPayloadWords]{};
+  const unsigned limit = ch.maxPayloadWords();
+  const unsigned total = kQcomExtHeaderWords + payloadWords;
+  if (total > limit || total > kPayloadWords) return -2;
+  if (buildQcomExtRequest(algoStr, paramId, payload, payloadWords, tx, kPayloadWords) != total) return -2;
+  return ch.callProtocol(kProtocolQcomGeneric, cmdId, tx, total, resp, respWords);
+}
+
+inline int32_t qcomExtSetParam(Channel &ch, uint64_t algoStr, uint32_t paramId,
+                               const uint32_t *payload, unsigned payloadWords)
+{
+  unsigned n = 0;
+  return qcomExtCall(ch, kQcomSetParam, algoStr, paramId, payload, payloadWords, nullptr, &n);
+}
+
+inline int32_t qcomExtGetParam(Channel &ch, uint64_t algoStr, uint32_t paramId,
+                               const uint32_t *payload, unsigned payloadWords,
+                               uint32_t *resp, unsigned *respWords)
+{
+  return qcomExtCall(ch, kQcomGetParam, algoStr, paramId, payload, payloadWords, resp, respWords);
+}
+
+inline int32_t qcomExtStartActivity(Channel &ch, uint64_t algoStr, uint32_t paramId,
+                                    const uint32_t *payload = nullptr, unsigned payloadWords = 0)
+{
+  unsigned n = 0;
+  return qcomExtCall(ch, kQcomStartActivity, algoStr, paramId, payload, payloadWords, nullptr, &n);
+}
+
+inline int32_t qcomExtStopActivity(Channel &ch, uint64_t algoStr, uint32_t paramId,
+                                   const uint32_t *payload = nullptr, unsigned payloadWords = 0)
+{
+  unsigned n = 0;
+  return qcomExtCall(ch, kQcomStopActivity, algoStr, paramId, payload, payloadWords, nullptr, &n);
 }
 
 }  // namespace scmi
