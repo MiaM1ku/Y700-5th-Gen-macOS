@@ -265,10 +265,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
  // Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -12463,9 +12538,10 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
-     id _counterInfo;
-     NSMutableArray<NMV2ResidencySet *> *_residencySets;
-     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
+@@ -12541,6 +12541,7 @@
      __weak NMV2CommandBuffer *_lastSurfaceWriter; // ReadWait.h: the last one given a place in the order that writes a surface somebody may read (_queueCond)
  }
  - (NMV2TransientBO *)_takeQueueOqScratchBo;
@@ -276,7 +273,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
  - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
  - (void)_purgeQueueOqScratchIdle;
  @property(copy, nullable) NSString *label;
-@@ -22333,15 +22429,24 @@ - (void)dealloc {
+@@ -22428,15 +22429,24 @@
      [self _prioSyncUnregister:YES];   // WB U7 (no-op without the switch)
  }
  static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
@@ -306,7 +303,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
                  break;
              }
          }
-@@ -22352,12 +22457,15 @@ - (NMV2TransientBO *)_takeQueueOqScratchBo {
+@@ -22447,12 +22457,15 @@
      // Allocate outside queue lock; non-poolable so CB retirement returns it exclusively via
      // `_returnQueueOqScratchBo:` only after its GPU fence retires cleanly (never shared between
      // concurrently in-flight CBs, so a timed-out/quarantined CB can never poison a sibling CB).
@@ -323,7 +320,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
  - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo {
      if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
          return;
-@@ -23760,13 +23872,28 @@ - (BOOL)_sealCurrentBatchSegment {
+@@ -23859,13 +23872,28 @@
      _curBatchHasGpuBufferWrite = NO;
      return YES;
  }
@@ -356,7 +353,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
      if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
          return nil;
      }
-@@ -23774,6 +23901,9 @@ - (NMV2TransientBO *)_ensureOqScratchBo {
+@@ -23873,6 +23901,9 @@
      _oqScratchBo = bo;
      return bo;
  }
@@ -366,7 +363,7 @@ NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
  // #510 P1 #2/#3/#4/#5/#12: Atomic 3-phase command access recorder.
  // Phase 0: Reject faulted shadow roots or quarantined physical ranges.
  // Phase 1: Reject intra-command overlapping (shadow, direct) conflicts when either side writes.
-@@ -27440,7 +27626,12 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+@@ -27595,7 +27626,12 @@
                  return nil;
              }
          }
