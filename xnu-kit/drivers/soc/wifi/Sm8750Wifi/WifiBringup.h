@@ -273,6 +273,7 @@ constexpr uint32_t kGdscCfgOff = 0x4, kGdscPowerDownComplete = 1u << 15, kGdscPo
 
 struct PcieSleepState {
   bool parfPoweredDown = false;
+  bool memorySideOff = false;   // ddrss_sf_qtb reads CLK_OFF once every vote is withdrawn: the controller asks for nothing in memory
   bool votesCleared = false;
   bool clocksOff = false;
   bool gdscCollapsed = false;
@@ -304,7 +305,7 @@ inline bool gdscWaitOff(const Hw &hw, uint32_t gdsc)
 
 // Power down the SM8750 PCIe0 root complex and QMP PHY after WLAN_EN=0, PERST#=0, and SN4 withdrawal,
 // following Linux drivers/pci/controller/dwc/pcie-qcom.c (qcom_pcie_deinit_2_7_0) and gcc-sm8750.c.
-// Only this driver's PCIe0 vote bits (kGccVote8/kGccVote0) and collapse bits (kGccCollapse) are modified;
+// Only this driver's PCIe0 vote bits (kGccVote8/kGccVote0), collapse bits (kGccCollapse) and the controller's reset are modified;
 // GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (PCIE_RSCC) is never touched.
 inline PcieSleepState pciePowerDown(const Hw &hw)
 {
@@ -327,17 +328,30 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   const uint32_t prevVote18 = rd(hw, kWinGcc, kGccVote18) & kVote18Bits;
   const uint32_t prevMux = rd(hw, kWinGcc, kGccPcie0PipeMux);
   const bool cfgVote = (prevVote8 & (1u << kBranches[kCfgAhb].bit)) != 0;
-  if (gdscCfgOn(hw, kGccPcie0Gdsc) && cfgVote) {
-    setBits(hw, kWinParf, kParfPhyCtrl, kParfPhyTestPwrDown, "PARF PHY control: test power-down on");
-    s.parfPoweredDown = true;
-  }
-
   if ((prevMux & 3u) != kPipeMuxTcxo)
     wr(hw, kWinGcc, kGccPcie0PipeMux, (prevMux & ~3u) | kPipeMuxTcxo, "GCC pcie0 pipe mux: TCXO");
+  if (gdscCfgOn(hw, kGccPcie0Gdsc) && cfgVote) {
+    // While pipe and phy_aux run together the controller requests ddrss_sf_qtb, and it keeps the request when they stop: only its
+    // reset without them ends it. So the PHY's clocks go first, then the reset, then the rest.
+    clearBits(hw, kWinGcc, kGccVote8, 1u << kBranches[kPipe].bit, "GCC branch vote cleared (PCIe0 pipe)");
+    clearBits(hw, kWinGcc, kGccVote18, kVote18Bits, "GCC branch vote cleared (PCIe0 phy_aux)");
+    if (hw.vote_lock) hw.vote_lock(hw.ctx, 0);
+    // Linux pcie-qcom.c qcom_pcie_init_2_7_0: 1 ms asserted, 1 ms until the reset is complete.
+    setBits(hw, kWinGcc, kResets[kResetPcie0].bcr, kBcrAssert, "GCC pcie0 reset asserted");
+    hw.udelay(hw.ctx, 1000);
+    clearBits(hw, kWinGcc, kResets[kResetPcie0].bcr, kBcrAssert, "GCC pcie0 reset released");
+    hw.udelay(hw.ctx, 1000);   // qcom_pcie_init_2_7_0: wait for the reset to complete
+    setBits(hw, kWinParf, kParfPhyCtrl, kParfPhyTestPwrDown, "PARF PHY control: test power-down on");
+    s.parfPoweredDown = true;
+    s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
+    if (s.voteLock) return release(), s;
+  }
+
   if (prevVote8) clearBits(hw, kWinGcc, kGccVote8, kVote8Bits, "GCC branch votes VOTE_1 cleared (PCIe0)");
   if (prevVote0) clearBits(hw, kWinGcc, kGccVote0, kVote0Bits, "GCC branch votes VOTE cleared (PCIe0 NoC, rchng)");
   if (prevVote10) clearBits(hw, kWinGcc, kGccVote10, kVote10Bits, "GCC branch votes VOTE_2 cleared (PCIe0 qmip)");
-  if (prevVote18) clearBits(hw, kWinGcc, kGccVote18, kVote18Bits, "GCC branch votes VOTE_3 cleared (PCIe0 phy_aux)");
+  if (rd(hw, kWinGcc, kGccVote18) & kVote18Bits)
+    clearBits(hw, kWinGcc, kGccVote18, kVote18Bits, "GCC branch votes VOTE_3 cleared (PCIe0 phy_aux)");
   if (hw.vote_lock) hw.vote_lock(hw.ctx, 0);
 
   s.vote8After = rd(hw, kWinGcc, kGccVote8);
@@ -350,6 +364,7 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   // All PCIe0 branches in Linux drivers/clk/qcom/gcc-kaanapali.c are BRANCH_HALT_VOTED/SKIP; wait 10 us.
   if (prevVote8 || prevVote0 || prevVote10 || prevVote18) hw.udelay(hw.ctx, 10);
   s.clocksOff = true;
+  s.memorySideOff = branchOff(rd(hw, kWinGcc, kBranches[kDdrssSf].cbcr));
   release();   // the controller's clocks are off: its NoC path goes, then its power domain
 
   s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;

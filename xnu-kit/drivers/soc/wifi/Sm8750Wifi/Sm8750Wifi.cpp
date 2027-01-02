@@ -3370,9 +3370,9 @@ void stopRadio(const char *why)
     // with sm8750-wifi-release=1 the last owner withdraws the enables this driver added. The NoC vote goes inside the suspend.
     unsigned left = 0;
     const PcieSleepState pcieDown = pcieSuspendNow(*gPowerState, gPowerOptions, [&left] { left = wcnPutOwners(); }).down;
-    note("%s: WLAN_EN is low and PERST# asserted; PCIe0 down %u (gdsc %08x/%08x clkref %08x); the rails are given back "
+    note("%s: WLAN_EN is low and PERST# asserted; PCIe0 down %u (memory side off %u gdsc %08x/%08x clkref %08x); the rails are given back "
          "(owners left %#x) and the Wi-Fi path stays off until the next boot",
-         why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
+         why, pcieDown.ok(), pcieDown.memorySideOff, pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
   }
 }
 
@@ -6916,8 +6916,8 @@ void chipDown(PowerState &power, const Options &opt)
   }
   linkReset(gLink);
   gLinkRunning = false;
-  IOLog("Sm8750Wifi: pcie0 sleep: down %u gdsc %08x/%08x clkref %08x\n",
-        pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
+  IOLog("Sm8750Wifi: pcie0 sleep: down %u memory side off %u gdsc %08x/%08x clkref %08x\n",
+        pcieDown.ok(), pcieDown.memorySideOff, pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
   note("restart: the radio is powered down (WLAN_EN low, PERST# asserted%s; PCIe0 down %u gdsc %08x/%08x clkref %08x)",
        held ? "; the PCIe NoC's vote and the rails' owner bit given back" : "",
        pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
@@ -8457,8 +8457,8 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
           chipOn = false;
         } else {
           const PcieSleepState pcieDown = pcieDownNow();
-          IOLog("Sm8750Wifi: pcie0 sleep: down %u gdsc %08x/%08x clkref %08x\n",
-                pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
+          IOLog("Sm8750Wifi: pcie0 sleep: down %u memory side off %u gdsc %08x/%08x clkref %08x\n",
+                pcieDown.ok(), pcieDown.memorySideOff, pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
         }
         parked = true;
         note("restart: the radio is parked for system sleep %u: WLAN_EN low and PERST# asserted, the rails given back; the "
