@@ -2482,6 +2482,20 @@ volatile SharedStatLine *gStatLine = nullptr;
 volatile BaldurFencePage *gFencePage = nullptr;
 volatile uint32_t gStatSeq = 0;
 IOSimpleLock *gStatLock = nullptr;
+uint32_t gBeforeResetRetired = 0;
+
+static void beginFenceRecovery(IOSimpleLock *sl) {
+    const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(sl);
+    gBeforeResetRetired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+    (void)gRecovery.beginRecovery(&gApiUp);
+    IOSimpleLockUnlockEnableInterrupt(sl, ints);
+}
+
+// Called with gStatLock held. coreUp uses the live slot for its 0/1 self-test.
+static uint32_t visibleRetired(bool up) {
+    if (gRecovery.isRecovering()) return gBeforeResetRetired;
+    return (up && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
+}
 
 volatile uint32_t gIrqActive = 0, gIrqCount = 0, gIrqStatus = 0, gIrqMasked = 0, gSpuriousIrqStreak = 0;
 bool gIrqAttached = false;
@@ -2494,8 +2508,7 @@ void statPublish() {
 
     const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
     const bool effectivelyUp = gRecovery.statusEffectivelyUp(up);
-    const volatile uint32_t *fv = gFenceView;
-    const uint32_t retired = (effectivelyUp && fv) ? fv[kFenceOff / 4u] : 0u;
+    const uint32_t retired = visibleRetired(up);
     const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     const uint32_t lost = __atomic_load_n(&gRestartLost, __ATOMIC_ACQUIRE);
     const uint32_t back = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
@@ -2632,7 +2645,7 @@ void gpuIrqHandler(void *) {
     }
 }
 
-void coreIrqOn() {
+bool coreIrqOn() {
     gIrqCount = 0;
     gIrqStatus = 0;
     gIrqMasked = 0;
@@ -2647,6 +2660,7 @@ void coreIrqOn() {
             }
         }
     }
+    if (!__atomic_load_n(&gStatLock, __ATOMIC_ACQUIRE)) return false;
     W_G(RBBM_INT_CLEAR_CMD, 0xffffffffu);
     if (!gIrqAttached) {
         uint32_t rb = 0;
@@ -2661,6 +2675,7 @@ void coreIrqOn() {
     }
     __atomic_store_n(&gIrqActive, 1u, __ATOMIC_RELEASE);
     W_G(RBBM_INT_0_MASK, kIntRbDoneTs | kIntCacheFlushTs);
+    return true;
 }
 
 void coreIrqOff() {
@@ -3831,7 +3846,7 @@ bool coreUp(unsigned level, bool isRecovery = false) {
 
     if (stage5) {
         (void)coreHwClockGating();
-        coreIrqOn();
+        if (!coreIrqOn()) return false;
         coreFillPwrupList();
     }
 
@@ -3975,7 +3990,8 @@ bool gpuRecoverHang() {
     IOLockLock(gSubmitLock);
     const uint32_t savedLastFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
-    (void)gRecovery.beginRecovery(&gApiUp);
+    IOSimpleLock *sl = __atomic_load_n(&gStatLock, __ATOMIC_ACQUIRE);
+    beginFenceRecovery(sl);
     statPublish();
     thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
 
@@ -4066,9 +4082,11 @@ bool gpuRecoverHang() {
             gDcvsThermCnt      = 0u;
             gDcvsProfileGen    = opd2515_thermal_get_profile_gen();
         }
+        const IOInterruptState finishInts = IOSimpleLockLockDisableInterrupt(sl);
         const uint32_t done = __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gApiUp, true, __ATOMIC_RELEASE);
         gRecovery.endRecovery(/*reopenGate=*/true);
+        IOSimpleLockUnlockEnableInterrupt(sl, finishInts);
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gRecoveryDoneEvent));
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
@@ -4076,8 +4094,10 @@ bool gpuRecoverHang() {
         IOLog("OPD2515-GPU: >>> HANG RECOVERY OK (suspends=%u, fence=%u) <<<\n", done, savedLastFence);
         sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY OK (suspends=%u, fence=%u)\r\n", done, savedLastFence);
     } else {
+        const IOInterruptState finishInts = IOSimpleLockLockDisableInterrupt(sl);
         const uint32_t lost = __atomic_add_fetch(&gRestartLost, 1u, __ATOMIC_ACQ_REL);
         gRecovery.endRecovery(/*reopenGate=*/false);
+        IOSimpleLockUnlockEnableInterrupt(sl, finishInts);
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gRecoveryDoneEvent));
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
@@ -4657,13 +4677,16 @@ bool opd2515_gpu_agx_up(void) {
            gFenceView != nullptr;
 }
 
-bool waitIfRecovering(uint32_t maxMs = 3000u) {
-    if (!gRecovery.isRecovering()) return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
-    uint64_t deadline = 0ULL;
-    clock_interval_to_deadline(maxMs, NSEC_PER_MSEC, &deadline);
+static bool armBoundedWait(event_t event, uint64_t deadline) {
+    uint64_t slice = 0;
+    clock_interval_to_deadline(10u, NSEC_PER_MSEC, &slice);
+    return assert_wait_deadline(event, THREAD_UNINT, slice < deadline ? slice : deadline) == THREAD_WAITING;
+}
+
+static int waitRecoveryUntil(uint64_t deadline) {
     while (gRecovery.isRecovering()) {
-        if (mach_absolute_time() >= deadline) return false;
-        assert_wait_timeout(reinterpret_cast<event_t>(&gRecoveryDoneEvent), THREAD_UNINT, 10, NSEC_PER_MSEC);
+        if (mach_absolute_time() >= deadline) return -2;
+        if (!armBoundedWait(reinterpret_cast<event_t>(&gRecoveryDoneEvent), deadline)) return -2;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (!gRecovery.isRecovering()) {
             (void)clear_wait(current_thread(), THREAD_AWAKENED);
@@ -4671,7 +4694,14 @@ bool waitIfRecovering(uint32_t maxMs = 3000u) {
         }
         (void)thread_block(THREAD_CONTINUE_NULL);
     }
-    return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) ? 0 : -1;
+}
+
+bool waitIfRecovering(uint32_t maxMs = 3000u) {
+    if (!gRecovery.isRecovering()) return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
+    uint64_t deadline = 0ULL;
+    clock_interval_to_deadline(maxMs, NSEC_PER_MSEC, &deadline);
+    return waitRecoveryUntil(deadline) == 0;
 }
 
 bool opd2515_gpu_wait_if_recovering(uint32_t maxMs) {
@@ -5098,21 +5128,22 @@ bool opd2515_gpu_agx_done(uint32_t fence) {
            static_cast<int32_t>(fv[kFenceOff / 4u] - fence) >= 0;
 }
 
-int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
+int baldur_gpu_wait_until(uint32_t fence, uint64_t deadline) {
     const auto wakeDrain = []() {
         thread_wakeup(reinterpret_cast<event_t>(&gWaiterDrainEvent));
     };
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 
     for (;;) {
         if (gRecovery.isRecovering()) {
-            if (!waitIfRecovering(3000u)) return -1;
+            const int rc = waitRecoveryUntil(deadline);
+            if (rc) return rc;
         }
         baldur_gpu_recovery::WaiterScope waiter(&gRecovery, &gApiUp, wakeDrain);
         if (!waiter.entered) {
-            if (gRecovery.isRecovering()) continue;
-            return -1;
+            // The gate may already have reopened after the failed admission.
+            if (!gRecovery.isRecovering() && !__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return -1;
+            if (mach_absolute_time() >= deadline) return -2;
+            continue;
         }
         bool interruptedByRecovery = false;
         for (;;) {
@@ -5125,10 +5156,10 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
                 statPublish();
                 return 0;
             }
-            if (mach_absolute_time() > deadline) return -2;
-            assert_wait_timeout(reinterpret_cast<event_t>(&gFenceEvent), THREAD_UNINT, 10, NSEC_PER_MSEC);
+            if (mach_absolute_time() >= deadline) return -2;
+            if (!armBoundedWait(reinterpret_cast<event_t>(&gFenceEvent), deadline)) return -2;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            // Re-check both gApiUp and retired fence after assert_wait_timeout to eliminate lost-wakeup races.
+            // Re-check both conditions after arming the wait.
             if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
                 (void)clear_wait(current_thread(), THREAD_AWAKENED);
                 interruptedByRecovery = gRecovery.isRecovering();
@@ -5144,6 +5175,12 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
         // WaiterScope exits here, decrementing waiters() and waking gWaiterDrainEvent BEFORE waiting for recovery.
         if (!interruptedByRecovery) return -1;
     }
+}
+
+int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+    return baldur_gpu_wait_until(fence, deadline);
 }
 
 uint64_t opd2515_gpu_agx_ticks(void) {
@@ -5168,12 +5205,14 @@ void opd2515_gpu_agx_facts(uint32_t *chip, uint32_t *gmem_bytes, uint64_t *gmem_
 }
 
 void opd2515_gpu_agx_status(uint32_t *lost, uint32_t *back, uint32_t *issued, uint32_t *retired) {
-    const volatile uint32_t *fv = gFenceView;
-    const bool effectivelyUp = gRecovery.statusEffectivelyUp(__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE));
+    IOSimpleLock *sl = __atomic_load_n(&gStatLock, __ATOMIC_ACQUIRE);
+    IOInterruptState ints = 0;
+    if (sl) ints = IOSimpleLockLockDisableInterrupt(sl);
     if (lost) *lost = __atomic_load_n(&gRestartLost, __ATOMIC_ACQUIRE);
     if (back) *back = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
     if (issued) *issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
-    if (retired) *retired = (effectivelyUp && fv) ? fv[kFenceOff / 4u] : 0u;
+    if (retired) *retired = visibleRetired(__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE));
+    if (sl) IOSimpleLockUnlockEnableInterrupt(sl, ints);
 }
 
 void opd2515_gpu_agx_stat(void *line) {
@@ -5190,12 +5229,9 @@ void baldur_gpu_agx_fence_page(void *page) {
     BaldurFencePage *fp = static_cast<BaldurFencePage *>(page);
     fp->reserved = 0u;
     fp->version = kBaldurFencePageVersion;
-    fp->epoch = 1u;
-    fp->flags = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) ? 0u : kBaldurFenceFlagLost;
-    fp->retired = (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
-    __atomic_store_n(&fp->magic, kBaldurFencePageMagic, __ATOMIC_RELEASE);
     __atomic_store_n(&gFencePage, fp, __ATOMIC_RELEASE);
     statPublish();
+    __atomic_store_n(&fp->magic, kBaldurFencePageMagic, __ATOMIC_RELEASE);
 }
 
 void baldur_gpu_wake_dcvs(void) {
