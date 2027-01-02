@@ -1198,6 +1198,26 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-cx-vote-at-wake"
+paths = [
+  "kernel/patches/xnu-12377.121.6/series",
+  "kernel/patches/xnu-12377.121.6/local/baldur-vote-cx-for-the-storage-at-every-wake.patch",
+  "tests/kernel/test_cx_vote_at_wake.c",
+]
+run = '''
+P="$PWD/kernel/patches/xnu-12377.121.6"
+git init -q "$OUT/xnu"
+# The header as the whole series leaves it.
+while read -r p; do
+  grep -qs '^+++ b/osfmk/arm64/sm8750_rpmh\.h' "$P/$p" || continue
+  git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h "$P/$p"
+done < "$P/series"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_cx_vote_at_wake.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-pm-wake-cancel"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch",

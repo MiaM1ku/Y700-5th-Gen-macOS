@@ -1,0 +1,75 @@
+From 070464222635bca78fe4cec6d05d7cc28f1d06b3 Mon Sep 17 00:00:00 2001
+From: Simon Pham <8846657+simonpham@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:55:11 +0700
+Subject: [PATCH] baldur (SM8850): vote cx.lvl for the storage again at every
+ wake
+
+The sleep set takes cx.lvl to 0 and had no awake word for it. So the first
+sleep with the sleep set took away the level the boot chain left, and it
+never came back. The storage at 403 MHz needs NOM, and no driver here votes
+it.
+
+Linux votes RPMH_REGULATOR_LEVEL_NOM for the UFS host (kaanapali.dtsi). Hold
+the same level in the cache, as for xo.lvl: back at every wake, 0 asleep. Its
+index comes from the level list in cmd-db, as in rpmhpd.c.
+---
+ osfmk/arm64/sm8750_rpmh.h | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index 436ac3a..829957d 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -371,9 +371,12 @@ sm8750_soccp_dstate_name(uint32_t dstate)
+  * are the GPU's (the GX GDSC's power domains, sm8750.dtsi gxclkctl), voted by its driver. xo.lvl is the CXO clock's:
+  * Linux's clk-rpmh holds bi_tcxo on (3, clk-rpmh.c DEFINE_CLK_RPMH_ARC(bi_tcxo, "xo.lvl", 0x3, ...)) for its clock
+  * consumers while the CPUs run and lets it go before a suspend. Nothing here votes the clock, so the cache holds that
+- * vote: 3 at every wake, 0 asleep.
++ * vote: 3 at every wake, 0 asleep. cx.lvl is the storage's: Linux holds it at RPMH_REGULATOR_LEVEL_NOM for the UFS host at
++ * 403 MHz (kaanapali.dtsi ufshc required-opps). No driver here votes it, they all run on the word the boot chain left, so
++ * the cache holds that level: NOM at every wake, 0 asleep.
+  */
+ #define SM8750_RPMH_XO_ON            3u
++#define SM8750_RPMH_LEVEL_NOM        256u /* Linux include/dt-bindings/power/qcom-rpmpd.h RPMH_REGULATOR_LEVEL_NOM */
+ 
+ static inline bool
+ sm8750_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
+@@ -929,6 +932,28 @@ sm8750_cmddb_rd32(const void *blob, size_t off)
+ 	       ((uint32_t)sm8750_cmddb_rd16(blob, off + 2u) << 16);
+ }
+ 
++/*
++ * The index an ARC vote needs for LEVEL (Linux rpmhpd.c rpmhpd_update_level_mapping and rpmhpd_set_performance_state): the
++ * first entry of its cmd-db level list that is not below LEVEL, else the last one. Zeros after the first entry only pad the
++ * list. UINT32_MAX without a list.
++ */
++static inline uint32_t
++sm8750_cmddb_arc_index(const void *blob, size_t blob_bytes, size_t list_off, uint16_t len, uint32_t level)
++{
++	uint32_t last = UINT32_MAX;
++	for (uint32_t i = 0; i < len / 2u && sm8750_cmddb_word_in_bounds(list_off + i * 2u + 1u, blob_bytes); i++) {
++		const uint32_t l = sm8750_cmddb_rd16(blob, list_off + i * 2u);
++		if (i > 0u && l == 0u) {
++			break;
++		}
++		last = i;
++		if (l >= level) {
++			break;
++		}
++	}
++	return last;
++}
++
+ /*
+  * Parse cmd-db once at boot (Linux drivers/soc/qcom/cmd-db.c + drivers/interconnect/qcom/icc-rpmh.h):
+  * register all SLV_BCM VCDs/keepalive flags, seed keepalive BCMs (WAKE=1, SLEEP=0), and register
+@@ -1043,6 +1068,9 @@ sm8750_rpmh_seed_from_cmddb(struct sm8750_rpmh_cache *c, const void *blob, size_
+ 						e->sleep_val = 0u;
+ 						if (sm8750_rpmh_name_eq8(ent_id, "xo.lvl")) {
+ 							e->wake_val = SM8750_RPMH_XO_ON;
++						} else if (sm8750_rpmh_name_eq8(ent_id, "cx.lvl")) {
++							e->wake_val = sm8750_cmddb_arc_index(blob, blob_bytes,
++							    base_off + (size_t)data_off + (size_t)ent_offset, ent_len, SM8750_RPMH_LEVEL_NOM);
+ 						}
+ 						c->dirty = true;
+ 					}
