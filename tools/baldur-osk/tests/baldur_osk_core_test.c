@@ -838,31 +838,50 @@ static void testDirectTouchWake(void) {
 
 static void testChargingBannerWake(void) {
     BaldurPowerKeyState key = {0};
-    assert(baldur_power_key_sample(&key, 4, false, false) == kBaldurPowerKeyNone);
-    assert(baldur_power_key_sample(&key, 5, true, false) == kBaldurPowerKeyTurnOff);
-    assert(baldur_power_key_sample(&key, 5, true, true) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 4, false, false, 2, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 5, true, false, 3, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 5, true, true, 3, false) == kBaldurPowerKeyNone);
 
     // ScreensDidWake retires the software interval. The driver catches up
     // several polls later. Neither the stale level nor its clearing is a key.
-    assert(baldur_power_key_sample(&key, 5, true, false) == kBaldurPowerKeyNone);
-    assert(baldur_power_key_sample(&key, 5, true, false) == kBaldurPowerKeyNone);
-    assert(baldur_power_key_sample(&key, 5, false, false) == kBaldurPowerKeyNone);
-    assert(baldur_power_key_sample(&key, 5, false, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 5, true, false, 3, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 5, true, false, 3, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 5, false, false, 3, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 5, false, false, 3, false) == kBaldurPowerKeyNone);
 
     // Real presses still win, including off/on/off within one poll, a key
     // down before release updates the count, and a wake from idle display sleep.
-    assert(baldur_power_key_sample(&key, 6, true, false) == kBaldurPowerKeyTurnOff);
-    assert(baldur_power_key_sample(&key, 8, true, true) == kBaldurPowerKeyTurnOff);
-    assert(baldur_power_key_sample(&key, 9, true, false) == kBaldurPowerKeyTurnOff);
-    assert(baldur_power_key_sample(&key, 9, false, true) == kBaldurPowerKeyTurnOn);
-    assert(baldur_power_key_sample(&key, 10, false, false) == kBaldurPowerKeyWakeIfAsleep);
+    assert(baldur_power_key_sample(&key, 6, true, false, 4, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 8, true, true, 5, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 9, true, false, 6, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 9, false, true, 6, false) == kBaldurPowerKeyTurnOn);
+    assert(baldur_power_key_sample(&key, 10, false, false, 6, false) == kBaldurPowerKeyWakeIfAsleep);
 
     // The first observation may already be off. A later rising edge can be
     // published before the counter. Follow both without relying on a timeout.
     key = (BaldurPowerKeyState){0};
-    assert(baldur_power_key_sample(&key, 8, true, false) == kBaldurPowerKeyTurnOff);
-    assert(baldur_power_key_sample(&key, 8, false, false) == kBaldurPowerKeyNone);
-    assert(baldur_power_key_sample(&key, 8, true, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 8, true, false, 7, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 8, false, false, 7, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 8, true, false, 8, false) == kBaldurPowerKeyTurnOff);
+}
+
+static void testRelockOnFastPowerWake(void) {
+    BaldurPowerKeyState key = {0};
+    assert(baldur_power_key_sample(&key, 10, false, false, 3, false) == kBaldurPowerKeyNone);
+    // Key-up followed by key-down between polls, before the second release.
+    assert(baldur_power_key_sample(&key, 11, false, false, 4, true) == kBaldurPowerKeyLockAndWake);
+    assert(baldur_power_key_sample(&key, 12, false, false, 4, true) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 12, false, false, 4, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 14, false, false, 5, false) == kBaldurPowerKeyLockAndWake);
+    assert(baldur_power_key_sample(&key, 15, true, false, 6, false) == kBaldurPowerKeyTurnOff);
+    assert(baldur_power_key_sample(&key, 15, false, true, 6, true) == kBaldurPowerKeyTurnOn);
+    assert(baldur_power_key_sample(&key, 17, false, true, 7, true) == kBaldurPowerKeyLockAndWake);
+    key = (BaldurPowerKeyState){0};
+    assert(baldur_power_key_sample(&key, UINT32_MAX, false, false, UINT32_MAX, true) == kBaldurPowerKeyLockAndWake);
+    assert(baldur_power_key_sample(&key, 0, false, false, 1, true) == kBaldurPowerKeyLockAndWake);
+    // A power-key wake from idle sleep has no preceding manual off.
+    assert(baldur_power_key_sample(&key, 0, false, false, 1, false) == kBaldurPowerKeyNone);
+    assert(baldur_power_key_sample(&key, 0, false, false, 1, true) == kBaldurPowerKeyTurnOn);
 }
 
 static void testScreenOffSleepAcrossResume(void) {
@@ -1167,6 +1186,7 @@ int main(void) {
     testDisplayModeSelectionPreservesRefreshRate();
     testControlCenterPanelFrame();
     testChargingBannerWake();
+    testRelockOnFastPowerWake();
     testDirectTouchWake();
     testScreenOffSleepAcrossResume();
     testControlCenterScrollAndPan();

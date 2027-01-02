@@ -33,6 +33,11 @@
 #include "HidReports.h"
 #include "PowerKey.h"
 #include "ScreenKey.h"
+#include "../../../../common/privilege/CallerPrivilege.h"
+#include <sys/codesign.h>
+#include <sys/proc.h>
+#include <sys/ubc.h>
+#include <kern/task.h>
 #include <Sm8750DisplayFollow.h>
 #include <Sm8750PowerContract.h>
 
@@ -189,6 +194,11 @@ class BaldurButtons : public IOService {
   uint32_t fBaldurPwrShortCount = 0;
   bool fBaldurPwrLongSent = false;
   ScreenKey fScreen;
+  BaldurScreenSample fPublishedScreen{};
+  task_t fLockOwner = nullptr;
+  uint32_t fAwaiting = 0, fReady = 0;
+  void followLock();
+  void publishScreen();
   sm8750display::Follow fDisplay;   // WindowServer's display power
   bool fVolumeSwap = false;
   volatile uint32_t fExternalWake = 0;
@@ -241,6 +251,7 @@ bool BaldurButtons::start(IOService *provider)
   setProperty("baldur-buttons", gArgs.level, 32);
   setProperty("baldur-buttons-sleep", gArgs.sleepTrigger);
   setProperty("baldur-volume-swap", false);
+  setProperty("baldur-screen-sample", &fPublishedScreen, sizeof(fPublishedScreen));
   if (!probeKeys() || !publishButtons()) {
     setProperty("baldur-buttons-stage", uint64_t(uint32_t(baldur_buttons_stage)), 32);
     return true;   // stays attached and does nothing more
@@ -478,7 +489,9 @@ void BaldurButtons::pollThread(void *self, wait_result_t)
       input->fPower.reset();
       input->fBaldurPwrSince = 0;
       input->fBaldurPwrLongSent = false;
+      input->followLock();
       if (input->fScreen.wake()) input->screen(ScreenStep::turnOn);
+      input->publishScreen();
       plan = PollPlan(kIdlePollMs);
       note("wake %u: polling again; the keys are read afresh (a key down now is reported only after it has been up once)",
            input->fSleeps);
@@ -568,12 +581,11 @@ void BaldurButtons::poll()
   const uint64_t at = nowMs();
   if (gArgs.baldur) {
     constexpr uint64_t kBaldurLongMs = 1200;
-    if (!gArgs.sleepTrigger) screen(fScreen.display(fDisplay.state(), at));
-    if (__atomic_exchange_n(&fExternalWake, 0u, __ATOMIC_ACQ_REL) != 0u && !gArgs.sleepTrigger) {
-      if (fScreen.off() || fDisplay.state() == 0) {
-        (void)fScreen.wake();
-        screen(ScreenStep::turnOn);
-      }
+    const bool external = __atomic_exchange_n(&fExternalWake, 0u, __ATOMIC_ACQ_REL) != 0u;
+    if (!gArgs.sleepTrigger) {
+      if (power != bool(fBaldurPwrSince) || external || fScreen.lockRequest() || fScreen.pendingOn()) followLock();
+      screen(fScreen.display(fDisplay.state(), at));
+      if (external) screen(fScreen.externalWake());
     }
     if (power) {
       if (!fBaldurPwrSince) {
@@ -610,6 +622,7 @@ void BaldurButtons::poll()
         setProperty("baldur-power-short", uint64_t(fBaldurPwrShortCount), 32);
       }
     }
+    publishScreen();
     const uint8_t baldurReport = uint8_t((down & ~kKeyPower) | (fBaldurPwrLongSent ? kKeyPower : 0));
     if (baldurReport != fSent) send(baldurReport);
     return;
@@ -623,6 +636,33 @@ void BaldurButtons::poll()
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
   if (report != fSent) send(report);   // also retries a report that failed
+}
+
+// Only the poll thread advances ScreenKey or touches the panel. A session
+// may leave the console without a final notification.
+void BaldurButtons::followLock()
+{
+  IOLockLock(fLock);
+  task_t owner = fLockOwner;
+  if (owner) task_reference(owner);
+  IOLockUnlock(fLock);
+  const bool active = owner && callerPrivilege(owner) == CallerPrivilege::Console;
+  IOLockLock(fLock);
+  fScreen.followLock(owner == fLockOwner ? active : fLockOwner != nullptr);
+  if (fReady) (void)fScreen.lockReady(fReady);
+  fReady = 0;
+  IOLockUnlock(fLock);
+  if (owner) task_deallocate(owner);
+}
+
+void BaldurButtons::publishScreen()
+{
+  auto sample = fScreen.sample(fBaldurPwrShortCount);
+  if (!memcmp(&sample, &fPublishedScreen, sizeof(sample))) return;
+  IOLockLock(fLock);
+  fAwaiting = sample.lockRequest;
+  IOLockUnlock(fLock);
+  if (setProperty("baldur-screen-sample", &sample, sizeof(sample))) fPublishedScreen = sample;
 }
 
 // The panel's lamps and the touch reports, at once and without WindowServer (poll thread).
@@ -640,7 +680,7 @@ void BaldurButtons::screen(ScreenStep step)
   find(fBaldurBacklight, "BaldurBacklight");
   find(fBaldurTouch, "BaldurTouchHID");
   IOReturn light = kIOReturnNotFound, touch = kIOReturnNotFound;
-  if (fBaldurBacklight)
+  if (fBaldurBacklight && (!on || fScreen.canLight(fDisplay.state())))
     light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)), nullptr,
                                                    nullptr, reinterpret_cast<void *>(uintptr_t(1)));
   if (fBaldurTouch)
@@ -729,6 +769,36 @@ IOReturn BaldurButtons::setProperties(OSObject *properties)
 {
   OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
   if (!dict) return kIOReturnBadArgument;
+  OSObject *client = dict->getObject("baldur-screen-lock");
+  OSObject *reply = dict->getObject("baldur-screen-ready");
+  if (client || reply) {
+    if (!fLock || !gArgs.baldur || gArgs.sleepTrigger) return kIOReturnUnsupported;
+    auto *value = OSDynamicCast(OSNumber, (client ? client : reply));
+    if (!value || dict->getCount() != 1) return kIOReturnBadArgument;
+    const uint64_t n = value->unsigned64BitValue();
+    if (client ? n > 1 : (!n || n > UINT32_MAX)) return kIOReturnBadArgument;
+    // As in NativeAdrenoPublish.cpp, check the platform signature as well as the identifier.
+    proc_t proc = current_proc();
+    const char *id = proc && csproc_get_platform_binary(proc) ? cs_identity_get(proc) : nullptr;
+    task_t task = current_task();
+    if (!id || strcmp(id, "org.baldur.osk") || (n && callerPrivilege(task) != CallerPrivilege::Console))
+      return kIOReturnNotPrivileged;
+    IOReturn result = kIOReturnSuccess;
+    task_t old = nullptr;
+    IOLockLock(fLock);
+    if (reply) {
+      if (task != fLockOwner || n != fAwaiting) result = kIOReturnNotReady;
+      else fReady = uint32_t(n);
+    } else if (n || task == fLockOwner) {
+      old = fLockOwner;
+      fLockOwner = n ? task : nullptr;
+      if (n) task_reference(task);
+      if (old != fLockOwner) fReady = 0;
+    }
+    IOLockUnlock(fLock);
+    if (old) task_deallocate(old);
+    return result;
+  }
   OSObject *val = dict->getObject("baldur-volume-swap");
   if (!val) return kIOReturnUnsupported;
   bool swap = false;

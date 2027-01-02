@@ -1172,8 +1172,8 @@ static inline BaldurNativeScreenLockState baldur_parse_screenlock_status(const c
 // has cleared its old off bit. Keep the raw sample across that notification:
 // only a new edge or a new press should put the display back to sleep.
 typedef struct {
-    uint32_t presses;
-    bool initialized;
+    uint32_t presses, offSerial;
+    bool initialized, pendingOn;
     bool off;
 } BaldurPowerKeyState;
 
@@ -1182,18 +1182,25 @@ typedef enum {
     kBaldurPowerKeyTurnOff,
     kBaldurPowerKeyTurnOn,
     kBaldurPowerKeyWakeIfAsleep,
+    kBaldurPowerKeyLockAndWake,
 } BaldurPowerKeyAction;
 
 static inline BaldurPowerKeyAction baldur_power_key_sample(BaldurPowerKeyState *key,
-                                                            uint32_t presses, bool off, bool screenOff) {
+                                                            uint32_t presses, bool off, bool screenOff,
+                                                            uint32_t serial, bool pendingOn) {
+    bool newOff = key->initialized ? serial != key->offSerial : off || pendingOn;
     bool pressed = key->initialized && presses != key->presses;
+    bool wake = pendingOn && !key->pendingOn;
     bool wasOff = key->off;
     key->initialized = true;
     key->presses = presses;
+    key->offSerial = serial;
+    key->pendingOn = pendingOn;
     key->off = off;
-    if (off) return (!wasOff || pressed) ? kBaldurPowerKeyTurnOff : kBaldurPowerKeyNone;
-    if (screenOff) return kBaldurPowerKeyTurnOn;
-    return pressed ? kBaldurPowerKeyWakeIfAsleep : kBaldurPowerKeyNone;
+    if (off) return (!wasOff || newOff) ? kBaldurPowerKeyTurnOff : kBaldurPowerKeyNone;
+    if (newOff) return kBaldurPowerKeyLockAndWake;
+    if (screenOff || wake) return kBaldurPowerKeyTurnOn;
+    return pressed && !pendingOn ? kBaldurPowerKeyWakeIfAsleep : kBaldurPowerKeyNone;
 }
 
 // The short-press counter advances on release. The live power counter

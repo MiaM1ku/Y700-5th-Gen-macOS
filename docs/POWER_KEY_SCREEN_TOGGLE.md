@@ -1,6 +1,6 @@
 # 电源键短按「物理息屏 / 亮屏」逻辑（`BaldurButtons` / `ScreenKey`）
 
-> 只讲「开关屏幕」这一件事：短按电源键为什么能秒灭 / 秒亮、不锁屏、不要密码、不弹 `baldur-osk` 虚拟键盘；这个开关由哪个 boot-arg 决定、怎么验证。
+> 短按电源键控制背光和触控。启用「亮屏 / 唤醒时自动锁屏」后，`baldur-osk` 还会准备 PIN 或手势锁。下文的直接亮屏示例适用于未启用触控锁的情况。
 > 不涉及内核 / 系统盘 / 双系统切换（那些见 [FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md)、[POWER_POLICY_AND_BENCHMARK.md](POWER_POLICY_AND_BENCHMARK.md)）。
 > 适用设备：联想拯救者 Y700 五代（`TB-323FU` / `baldur`，SM8850）。文中行号对应当前 `main` 上的源码，源码改动后请以代码为准。
 
@@ -10,7 +10,7 @@
 
 | 操作 | 行为 |
 |---|---|
-| **短按电源键**（按住 < 1200 ms 就松手） | **物理息屏 / 亮屏**：关 / 开 AW99706A 硬件背光 + 静音 / 恢复触控；**不进入系统睡眠、不锁屏、不要密码、不弹 `baldur-osk` 虚拟键盘**；亮屏后瞬间回桌面 |
+| **短按电源键**（按住 < 1200 ms 就松手） | 关闭或恢复背光与触控。启用触控锁时，唤醒后按设置验证身份 |
 | **长按电源键**（按住 ≥ 1200 ms） | 电源键事件才按 HID Power 上报给 macOS → 弹 macOS 原生「关机 / 重新启动 / 睡眠」菜单 |
 
 - 开关参数：boot-arg 里的 **`baldur-buttons-sleep`**
@@ -58,12 +58,16 @@ constexpr bool baldurSleepTriggerEnabled(bool s2idleEnabled, uint32_t buttonsSle
 ```cpp
 // 552-596 行（节选）
 constexpr uint64_t kBaldurLongMs = 1200;
-if (!gArgs.sleepTrigger) screen(fScreen.display(fDisplay.state(), at));   // 每轮采样先跟随 WindowServer 的 display power
+if (!gArgs.sleepTrigger) {
+  if (power != bool(fBaldurPwrSince) || external || fScreen.lockRequest() || fScreen.pendingOn()) followLock();
+  screen(fScreen.display(fDisplay.state(), at));
+  if (external) screen(fScreen.externalWake());
+}
 if (power) {
   if (!fBaldurPwrSince) {
     fBaldurPwrSince = at ? at : 1;                // 按下
     fBaldurPwrLongSent = false;
-    if (!gArgs.sleepTrigger) screen(fScreen.press());   // 灭屏时按下 → 立刻亮屏
+    if (!gArgs.sleepTrigger) screen(fScreen.press());   // 灭屏时按下 → 请求亮屏
   } else if (!fBaldurPwrLongSent && (at - fBaldurPwrSince >= kBaldurLongMs)) {
     fBaldurPwrLongSent = true;                    // ≥ 1200 ms：记为长按，开始把 Power 位送给 macOS
     note("baldur: power key long-press (>= %llu ms) -> forwarding HID Power to macOS", ...);
@@ -83,14 +87,14 @@ if (power) {
     setProperty("baldur-power-short", uint64_t(fBaldurPwrShortCount), 32);
   }
 }
-// 短按的电源键位「不」送给 macOS（所以不会触发 macOS 锁屏 / 熄屏）；只有长按（fBaldurPwrLongSent）才把 Power 位带上
+publishScreen();  // 将本轮状态作为一份样本发布给触控锁。只有长按才上报 HID Power
 const uint8_t baldurReport = uint8_t((down & ~kKeyPower) | (fBaldurPwrLongSent ? kKeyPower : 0));
 if (baldurReport != fSent) send(baldurReport);
 ```
 
 要点：
 
-1. **短按事件只走驱动层**：`kKeyPower` 位在短按期间始终被屏蔽，macOS 根本收不到电源键；因此不会进锁屏、不会弹密码框，`baldur-osk` 的虚拟键盘也不会消失；
+1. **短按不发送 HID Power**。`baldur-osk` 从 `baldur-screen-sample` 一次读取短按计数、熄屏序号、请求状态、待绘制序号与待唤醒标记。即使连续按键都落在同一个采样间隔里，熄屏序号仍能触发上锁。
 2. **长按才上报**：按住到 1200 ms 时 `fBaldurPwrLongSent` 置位，HID Power 立刻送给 macOS → macOS 原生关机 / 重启 / 睡眠弹窗（在 macOS 里长按 = 系统事件，不是硬件断电）；
 3. 阈值 `kBaldurLongMs = 1200`，`held` 由 10 ms / 40 ms 轮询采样得到，误差约一个轮询周期。
 
@@ -101,11 +105,13 @@ if (baldurReport != fSent) send(baldurReport);
 | 当前状态 | 动作 | 结果 |
 |---|---|---|
 | 屏幕亮 | 按下 → 松手（且未达 1200 ms） | 松手时 **息屏**（`turnOff`） |
-| 屏幕灭（本开关关的，或 WindowServer 关的） | 按下 | **按下瞬间亮屏**（`turnOn`），松手不再动作 |
-| 屏幕灭 | 长按 | 不动屏幕，交给 macOS（`release(longPress=true)` 直接忽略） |
+| 屏幕灭 | 按下 | 请求唤醒，松手不再切换。触控锁已登记时按下文的顺序恢复 |
+| 屏幕灭 | 长按 | 按下先请求唤醒，长按仍交给 macOS |
 
 - `ScreenKey::display(state, ms)` 每轮采样跟随 WindowServer 的 display power（`NativeGopDisplay` 的 `sm8750-display-power`）：WindowServer 自己把屏幕重新点亮时（鼠标、键盘、通知），本状态机也同步结束「息屏」状态，避免「屏亮了但触控还静音 / 下一次按没反应」；
-- `kSettleMs = 1500`：WindowServer 对按键的响应有延迟（`baldur-osk` 会汇报息屏请求），刚息屏 1.5 s 内到达的「点亮」属于上一次按键的迟到回包，状态机会再次 `turnOff`，快速连按不会错乱。
+- `kSettleMs = 1500` 用于识别旧按键导致的迟到亮屏。已有明确唤醒请求时，驱动跟随新请求。
+
+在单内屏、已启用触控锁且原生唤醒密码确认关闭时，驱动接受当前控制台中具有平台签名的 `org.baldur.osk` 登记。显示器仍醒着且原生界面未接管时，驱动等待本次锁窗提交并经过刷新机会，才执行待处理的亮屏请求。再次熄屏会使旧确认失效。显示器已睡眠时，按键请求由系统恢复显示。系统锁屏、充电提示和整机恢复有独立的显示路径。刷新回调不能证明物理面板的首帧内容。
 
 ### 2.4 真正的关 / 开屏动作（`BaldurButtons.cpp` 609-631 行）
 
@@ -118,7 +124,8 @@ void BaldurButtons::screen(ScreenStep step)
   find(fBaldurBacklight, "BaldurBacklight");
   find(fBaldurTouch, "BaldurTouchHID");
   // 背光：BaldurBacklightDisplay(off?0:1, ..., 1)  → AW99706A 硬件开关
-  light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false,
+  if (fBaldurBacklight && (!on || fScreen.canLight(fDisplay.state())))
+    light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false,
               (void*)(uintptr_t)on, nullptr, nullptr, (void*)(uintptr_t)1);
   // 触控：BaldurTouchMute(off?1:0) → NT36536 屏蔽 / 恢复上报
   touch = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false,
@@ -130,7 +137,7 @@ void BaldurButtons::screen(ScreenStep step)
 
 1. **息屏 = 双动作**：`BaldurBacklightDisplay(0)` 硬件关背光（AW99706A 的 `CFGD` enable 位清零，屏是真灭、不是黑遮罩）+ `BaldurTouchMute(1)` 屏蔽触控（防止黑屏时误触）；
 2. **亮屏 = 反向**：`BaldurBacklightDisplay(1)` 恢复背光（亮度沿用原 request）+ `BaldurTouchMute(0)` 恢复触控；
-3. `BaldurBacklightDisplay` 只记录请求并唤醒背光驱动线程，不等 I2C（见 `xnu-kit/drivers/common/include/BaldurBacklightClient.h`），所以轮询线程里调用不会被阻塞；
+3. 按键驱动通过第四个参数请求同步更新背光。显示驱动还有独立的系统电源路径。
 4. 状态同步到 IORegistry：`baldur-screen-off`（Yes/No）方便诊断；短按次数在 `baldur-power-short`。
 
 ### 2.5 s2idle 唤醒后的开屏联动（`BaldurButtons.cpp` 462-468 行）
@@ -138,7 +145,9 @@ void BaldurButtons::screen(ScreenStep step)
 ```cpp
 if (input->park()) {          // 从系统睡眠唤醒：按键重新采样基线
   ...
-  if (input->fScreen.wake()) input->screen(ScreenStep::turnOn);   // 睡前若是本开关息屏，醒来先恢复亮屏 + 触控
+  input->followLock();
+  if (input->fScreen.wake()) input->screen(ScreenStep::turnOn);
+  input->publishScreen();
   ...
 }
 ```
@@ -151,12 +160,12 @@ if (input->park()) {          // 从系统睡眠唤醒：按键重新采样基�
 |---|---|
 | `BaldurBacklight` (`org.baldur.driver.Backlight`) | Awinic AW99706A 背光驱动（I2C @0x76，GPIO 208/209 软件 I2C）；`callPlatformFunction("BaldurBacklightDisplay", on?1:0, ..., 1)` 开 / 关屏；`baldur-backlight-diag` 可见当前状态 |
 | `BaldurTouchHID` | 触控驱动（Novatek NT36536）；`callPlatformFunction("BaldurTouchMute", mute?1:0)` 屏蔽 / 恢复触控 |
-| IOReg `BaldurButtons` | `baldur-buttons-sleep`（Yes/No，= `sleepTrigger`）、`baldur-screen-off`（Yes/No）、`baldur-power-short`（短按计数）、`baldur-buttons-live`（三键边沿与计数） |
+| IOReg `BaldurButtons` | `baldur-buttons-sleep`（Yes/No，= `sleepTrigger`）、`baldur-screen-off`（Yes/No）、`baldur-screen-sample`（按键与熄屏请求快照）、`baldur-power-short`（短按计数）、`baldur-buttons-live`（三键边沿与计数） |
 | 日志行 | `BaldurButtons: baldur: screen off/on (display power %d, backlight %#x, touch %#x)`；长按：`baldur: power key long-press (>= 1200 ms) -> forwarding HID Power to macOS`；=1 路径：`baldur: power key short-press #%u (%llu ms) -> IOPMrootDomain kIOPMSleepNow (%#x)` |
 
 ### 2.7 息屏 ≠ 休眠：与 `baldur-osk` / S2idle 的分工
 
-短按只是把**背光和触控**关掉，macOS 仍在运行（后台下载、音乐、S2idle 定时器都照常）。真正进入 S2idle 由 `baldur-osk` 负责：它监听 `baldur-screen-off`，熄屏满 5 分钟且没有应用持有防休眠断言（播放、下载等）时才请求系统休眠；休眠中每 500 ms 兜底读一次电源键，按住即可唤醒（见 [CHANGELOG.md](../CHANGELOG.md) v0.2.8 / v0.2.20 条目，以及 [POWER_POLICY_AND_BENCHMARK.md](POWER_POLICY_AND_BENCHMARK.md)）。
+短按先关闭背光和触控。`baldur-osk` 读取 `baldur-screen-sample`，按原有流程请求显示器休眠。熄屏 5 分钟后，程序会检查外接电源和应用的防休眠请求，符合条件时才主动请求整机休眠。系统也可能自行更早休眠。锁窗回执不改变这些时间。
 
 > 另有一个可选项 `--with panel-sleep`（默认关，对应 `sm8750-dpu-panel=1`）：在 macOS 把 display 关掉时，`BaldurPanel`（`xnu-kit/drivers/soc/display/BaldurPanel/PanelSleep.h`）让面板控制器真正进 sleep 以再省约 0.5 W。它挂在 `NativeGopDisplay` 的 display power 上，和本状态机通过 `BaldurBacklightDisplay` 走的物理熄屏是两条独立路径，互不依赖。
 
@@ -212,7 +221,7 @@ adb shell "su -c 'gzip -dc /data/local/tmp/esp.img.gz | dd of=/dev/block/by-name
 **进 macOS 后直接试**：
 
 1. 短按电源键（< 1.2 s 松手）→ 屏幕背光**物理熄灭**（完全黑，环境光下屏不发光）；
-2. 再短按一下 → **瞬间亮回桌面**，**没有锁屏界面、没有密码框、没有弹出虚拟键盘**；
+2. 启用触控锁后分别快速连按、等待显示器休眠后再按、整机休眠后再按。用另一台设备逐帧检查 PIN 出现前是否露出桌面或应用内容，再检查能否直接输入。另测锁屏插线、充电提示自行熄灭和接电按键唤醒。
 3. 长按 ≥ 1.2 s → 弹出 macOS 原生「关机 / 重新启动 / 睡眠」对话框 → 说明长按通路正常。
 
 **看状态 / 日志（驱动侧）**：
@@ -224,6 +233,6 @@ adb shell "su -c 'gzip -dc /data/local/tmp/esp.img.gz | dd of=/dev/block/by-name
 
 ## 6. 一句话速查
 
-- 短按电源键 = 物理息屏 / 亮屏（背光关 + 触控静音，不锁屏、不要密码、不弹虚拟键盘），由 `baldur-buttons-sleep=0` 决定；长按 ≥ 1.2 s 仍是 macOS 原生关机菜单；
+- `baldur-buttons-sleep=0` 时短按控制背光及触控，唤醒验证取决于锁屏设置。长按 ≥ 1.2 s 仍由 macOS 处理。
 - 判断代码：`BaldurButtons.cpp` 的 `readArgs()` / 552-596 行分支 / `screen()` 609-631 行，以及 `ScreenKey.h` 状态机；
 - 官方打包脚本已默认 `baldur-buttons-sleep=0`，**不需要补丁**；只有旧镜像才需要把该值那 1 个字节从 `'1'` 改成 `'0'`。

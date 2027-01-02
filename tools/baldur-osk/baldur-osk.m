@@ -727,6 +727,7 @@ int main(int argc, const char *argv[]) {
 #include <termios.h>
 #include <util.h>
 
+#import "../../xnu-kit/drivers/board/baldur/input/BaldurButtons/BaldurScreenSample.h"
 #import "BaldurGlassCommon.h"
 #import "BaldurTrackpadOverlay.h"
 #import "BaldurLockScreen.h"
@@ -1436,6 +1437,12 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     uint32_t _sleepPowerDowns;
     BOOL _directWakeArmed;
     BOOL _directWakeInFront;
+    CADisplayLink *_lockDisplayLink;
+    __weak BaldurLockWindow *_drawingLock;
+    CFTimeInterval _lockTarget;
+    uint32_t _drawingSerial;
+    BOOL _sessionInactive;
+    atomic_uint _launchedSleep;
     uint64_t _screenLockSyncSeq;
     int _lastRotDeg;
     int _targetScalePct;
@@ -2019,6 +2026,9 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
     in.touchLockPending = _lockScreen.locked;
     in.nativeSystemScreenLocked = _systemScreenLocked ||
         (event != kBaldurSessionUnlocked && baldurIsSystemScreenLocked());
+    // A passwordless native transition can precede the sleep notification.
+    // Keep a real challenge underneath it even when loginwindow got there first.
+    if (event == kBaldurDisplaySleep && [self useButtonLock]) in.nativeSystemScreenLocked = false;
     in.nativeScreenLockImmediateOnSleep =
         (_nativeScreenLockState == kBaldurNativeScreenLockOn && _nativeScreenLockImmediate) ? true : false;
     in.justUnlocked = _lastUnlockTime > 0.0 && NSProcessInfo.processInfo.systemUptime - _lastUnlockTime < 3.0;
@@ -2044,6 +2054,20 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
     CFPreferencesSynchronize(CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 }
 
+- (BOOL)wantsTouchLock {
+    return baldur_touch_unlock_wants_native_screenlock_off(_unlockStore.enabled, _unlockStore.hasConfiguredUnlock,
+                                                          _unlockStore.lockOnWake);
+}
+
+- (void)applyNativeScreenLock:(BaldurNativeScreenLockState)state immediate:(BOOL)immediate {
+    BOOL changed = _nativeScreenLockState != state;
+    _nativeScreenLockState = state;
+    _nativeScreenLockImmediate = immediate;
+    [self syncButtonLock];
+    [_unlockSetup updateNativeScreenLockStatus:(state == kBaldurNativeScreenLockOn)];
+    if (changed && _systemScreenLocked) [self updateLockScreenKeyboard];
+}
+
 - (void)recheckNativeScreenLockStatusWithSeq:(uint64_t)seq expectOff:(BOOL)expectOff retryAction:(NSString *)retryAction {
     if (!_screenLockQueue) _screenLockQueue = dispatch_queue_create("org.baldur.osk.screenlock", DISPATCH_QUEUE_SERIAL);
     __weak typeof(self) weakSelf = self;
@@ -2055,9 +2079,7 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurOskApp *s = weakSelf;
             if (!s || s->_screenLockSyncSeq != seq) return;
-            s->_nativeScreenLockState = st;
-            s->_nativeScreenLockImmediate = imm ? YES : NO;
-            [s->_unlockSetup updateNativeScreenLockStatus:(st == kBaldurNativeScreenLockOn)];
+            [s applyNativeScreenLock:st immediate:imm];
             if (expectOff && st == kBaldurNativeScreenLockOff) {
                 [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"BaldurManagedNativeScreenLockOff"];
                 oskLog("baldur-osk: native screenLock confirmed OFF for Touch Unlock");
@@ -2078,10 +2100,8 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
     if (getuid() == 0) return;
     if (!_screenLockQueue) _screenLockQueue = dispatch_queue_create("org.baldur.osk.screenlock", DISPATCH_QUEUE_SERIAL);
 
-    BOOL wantOff = baldur_touch_unlock_wants_native_screenlock_off(
-        _unlockStore.enabled ? true : false,
-        _unlockStore.hasConfiguredUnlock ? true : false,
-        _unlockStore.lockOnWake ? true : false) ? YES : NO;
+    BOOL wantOff = [self wantsTouchLock];
+    if (!wantOff) [self syncButtonLock];
     uint64_t seq = ++_screenLockSyncSeq;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     BOOL managedOff = [ud boolForKey:@"BaldurManagedNativeScreenLockOff"];
@@ -2096,9 +2116,7 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurOskApp *s = weakSelf;
             if (!s || s->_screenLockSyncSeq != seq) return;
-            s->_nativeScreenLockState = st;
-            s->_nativeScreenLockImmediate = imm ? YES : NO;
-            [s->_unlockSetup updateNativeScreenLockStatus:(st == kBaldurNativeScreenLockOn)];
+            [s applyNativeScreenLock:st immediate:imm];
             oskLog("baldur-osk: screenLock sync wantOff=%d curState=%d imm=%d tok=%s managedOff=%d",
                    (int)wantOff, (int)st, (int)imm, tokStr.UTF8String, (int)managedOff);
 
@@ -2190,9 +2208,7 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
                     [s2 writeUserScreensaverPasswordPref:NO];
                     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"BaldurManagedNativeScreenLockOff"];
                     if (s2->_screenLockSyncSeq == seq) {
-                        s2->_nativeScreenLockState = kBaldurNativeScreenLockOff;
-                        s2->_nativeScreenLockImmediate = NO;
-                        [s2->_unlockSetup updateNativeScreenLockStatus:NO];
+                        [s2 applyNativeScreenLock:kBaldurNativeScreenLockOff immediate:NO];
                     }
                     [s2 showRotationHud:@"已关闭系统原生息屏锁屏"
                                subtitle:@"唤醒后将直接进入 PIN / 手势触控解锁"
@@ -2696,7 +2712,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 // dedicated space normally sits below loginwindow (300). Only a confirmed
 // passwordless physical wake can put it above the native wallpaper, still
 // below notifications and the OSK (400). Never move a third-party window.
-static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
+static BOOL baldurTouchWakeSpace(BaldurLockWindow *window, BOOL front) {
     typedef int (*ConnectionFn)(void);
     typedef int (*CreateFn)(int, int, int);
     typedef int (*LevelFn)(int, int, int);
@@ -2723,7 +2739,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         show(cid, (__bridge CFArrayRef)@[ @(created) ]);
         space = created;
     });
-    if (!space || level(cid, space, 301) != 0) return NO;
+    if (!space || level(cid, space, front ? 301 : 299) != 0) return NO;
     attach(cid, space, (__bridge CFArrayRef)@[ @(window.windowNumber) ], 7);
     return YES;
 }
@@ -2742,7 +2758,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
 - (void)endDirectWake {
     ++_directWakeSequence;
     _directWakeArmed = NO;
-    if (_directWakeInFront && baldurTouchWakeSpace(nil)) {
+    if (_directWakeInFront && baldurTouchWakeSpace(nil, NO)) {
         _directWakeInFront = NO;
         oskLog("baldur-osk: touch window back below native lock");
     }
@@ -2750,19 +2766,22 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
 
 - (void)prepareDirectWake {
     [self endDirectWake];
+    if (!_screenLockQueue || ![self wantsTouchLock]) return;
     BaldurLockWindow *window = [_lockScreen pendingTouchWindow];
-    if (!window || _nativeScreenLockState != kBaldurNativeScreenLockOff ||
-        !_screenLockQueue || ![self readPowerDowns:&_sleepPowerDowns]) return;
-    // Recheck the system policy on each actual sleep, without delaying wake.
-    uint64_t sequence = _directWakeSequence;
+    BOOL sampled = window && [self readPowerDowns:&_sleepPowerDowns];
+    // Registration, keyboard and direct wake must agree on the latest policy.
+    uint64_t sequence = _directWakeSequence, policy = _screenLockSyncSeq;
     __weak typeof(self) weakSelf = self;
     __weak BaldurLockWindow *original = window;
     dispatch_async(_screenLockQueue, ^{
-        BaldurNativeScreenLockState state = baldurQueryNativeScreenLockStatus(getuid(), NO, NULL, NULL, 0);
+        bool immediate = false;
+        BaldurNativeScreenLockState state = baldurQueryNativeScreenLockStatus(getuid(), NO, &immediate, NULL, 0);
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurOskApp *s = weakSelf;
-            if (!s || sequence != s->_directWakeSequence || !s->_displayAsleep) return;
-            s->_directWakeArmed = state == kBaldurNativeScreenLockOff && original &&
+            if (!s || s->_sessionInactive || policy != s->_screenLockSyncSeq) return;
+            [s applyNativeScreenLock:state immediate:immediate];
+            if (sequence != s->_directWakeSequence || !s->_displayAsleep) return;
+            s->_directWakeArmed = sampled && state == kBaldurNativeScreenLockOff && original &&
                 [s->_lockScreen pendingTouchWindow] == original;
         });
     });
@@ -2781,7 +2800,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         ![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] ||
         [session[(__bridge NSString *)kCGSessionUserIDKey] unsignedIntValue] != getuid() ||
         NSScreen.screens.count != 1 || !CGDisplayIsBuiltin(CGMainDisplayID())) return;
-    if (!baldurTouchWakeSpace(window)) return;
+    if (!baldurTouchWakeSpace(window, YES)) return;
     _directWakeInFront = YES;
     oskLog("baldur-osk: direct power wake, present existing touch window");
     // The window is already visible. This deadline only restores the space's
@@ -2797,31 +2816,84 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
 // -----------------------------------------------------------------------------
 // Power Button (volume keys and their indicator are left to macOS)
 // -----------------------------------------------------------------------------
-// BaldurButtons turns the panel and the touch off and on at the press itself (baldur-screen-off). macOS follows here: WindowServer's
-// display sleeps with the panel, so nothing is drawn and the touch lock screen is up before the next press, and after
-// kScreenOffSleepSec the whole tablet sleeps unless something asked it to stay awake (music, a download, a share).
+- (void)cancelLockFrame {
+    [_lockDisplayLink invalidate];
+    _lockDisplayLink = nil;
+}
+
+- (BOOL)useButtonLock {
+    return !_sessionInactive && _nativeScreenLockState == kBaldurNativeScreenLockOff &&
+        NSScreen.screens.count == 1 && CGDisplayIsBuiltin(CGMainDisplayID()) &&
+        [self wantsTouchLock];
+}
+
+- (void)syncButtonLock {
+    if (!_buttonsSvc || getuid() == 0) return;
+    BOOL active = [self useButtonLock];
+    if (!active) [self cancelLockFrame];
+    IOReturn rc = IORegistryEntrySetCFProperty(_buttonsSvc, CFSTR("baldur-screen-lock"),
+                                              (__bridge CFNumberRef)@(active ? 1 : 0));
+    if (rc != kIOReturnSuccess) oskLog("baldur-osk: screen lock registration failed (%#x)", rc);
+}
+
+- (BOOL)readScreenSample:(BaldurScreenSample *)sample {
+    NSData *data = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+        _buttonsSvc, CFSTR("baldur-screen-sample"), kCFAllocatorDefault, 0));
+    if (![data isKindOfClass:NSData.class] || data.length != sizeof(*sample)) return NO;
+    [data getBytes:sample length:sizeof(*sample)];
+    return YES;
+}
+
+- (void)acknowledgeLock:(uint32_t)serial {
+    [self cancelLockFrame];
+    IORegistryEntrySetCFProperty(_buttonsSvc, CFSTR("baldur-screen-ready"), (__bridge CFNumberRef)@(serial));
+}
+
+- (void)lockFrame:(CADisplayLink *)link {
+    if (link != _lockDisplayLink) return;
+    BaldurLockWindow *window = _drawingLock;
+    if (!window || window != _lockScreen.challengeWindow || _drawingSerial != _powerKey.offSerial ||
+        _displayAsleep || _sessionInactive) { [self cancelLockFrame]; return; }
+    // The first callback can describe the frame preceding the flush.
+    if (!_lockTarget) _lockTarget = link.targetTimestamp;
+    if (link.timestamp < _lockTarget || !window.isVisible || !window.opaque || window.alphaValue != 1 ||
+        !window.screen || !NSEqualRects(window.frame, window.screen.frame) ||
+        !(window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    [self acknowledgeLock:_drawingSerial];
+}
+
+- (void)prepareLockFrame:(uint32_t)serial {
+    if (!serial || _displayAsleep) { [self cancelLockFrame]; return; }
+    if (baldurIsSystemScreenLocked()) { [self acknowledgeLock:serial]; return; }
+    BaldurLockWindow *window = _lockScreen.challengeWindow;
+    if (!window || (_lockDisplayLink && _drawingLock == window && serial == _drawingSerial)) return;
+    [self cancelLockFrame];
+    [_lockScreen restoreAfterWake];
+    [window displayIfNeeded];
+    [CATransaction flush];
+    _drawingLock = window;
+    _drawingSerial = serial;
+    _lockTarget = 0;
+    _lockDisplayLink = [window displayLinkWithTarget:self selector:@selector(lockFrame:)];
+    [_lockDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
 - (void)pollHardwareButtons {
     if (!_buttonsSvc) {
         _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
         if (!_buttonsSvc) return;
         [self syncDynamicVolumeKeys];
+        [self syncButtonLock];
     }
-    CFTypeRef prop = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-power-short"), kCFAllocatorDefault, 0);
-    uint32_t presses = _powerKey.presses;
-    if (prop) {
-        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
-            CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &presses);
-        }
-        CFRelease(prop);
+    BaldurScreenSample sample;
+    if (_sessionInactive || ![self readScreenSample:&sample]) return;
+    BaldurPowerKeyAction action = baldur_power_key_sample(&_powerKey, sample.presses, sample.requestedOff,
+                                                          _screenOff, sample.offSerial, sample.pendingOn);
+    if (action == kBaldurPowerKeyLockAndWake) {
+        [self endDirectWake];
+        [self updateTouchLockForEvent:kBaldurDisplaySleep];
+        action = kBaldurPowerKeyTurnOn;
     }
-    CFTypeRef offRef = IORegistryEntryCreateCFProperty(_buttonsSvc, CFSTR("baldur-screen-off"), kCFAllocatorDefault, 0);
-    BOOL off = _powerKey.off;
-    if (offRef) {
-        if (CFGetTypeID(offRef) == CFBooleanGetTypeID()) off = CFBooleanGetValue((CFBooleanRef)offRef);
-        CFRelease(offRef);
-    }
-    // Quick presses between two polls leave the state as it was: the count still says that WindowServer may have to follow again.
-    BaldurPowerKeyAction action = baldur_power_key_sample(&_powerKey, presses, off, _screenOff);
     if (action == kBaldurPowerKeyTurnOn || action == kBaldurPowerKeyWakeIfAsleep)
         [self presentTouchWindowForPowerWake];
     if (action == kBaldurPowerKeyTurnOff) {
@@ -2841,6 +2913,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
     } else if (action == kBaldurPowerKeyWakeIfAsleep) {
         [self wakeDisplayIfAsleep];
     }
+    [self prepareLockFrame:sample.lockRequest];
     if (_screenOff && baldur_screen_off_sleep_due(&_screenOffSleep, NSProcessInfo.processInfo.systemUptime))
         [self sleepIfIdle];
 }
@@ -2850,11 +2923,18 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ queue = dispatch_queue_create("org.baldur.osk.display", DISPATCH_QUEUE_SERIAL); });
+    uint32_t serial = [path isEqualToString:@"/usr/bin/pmset"] ? _powerKey.offSerial : 0;
     dispatch_block_t request = dispatch_block_create(0, ^{
         NSTask *t = [[NSTask alloc] init];
         t.executableURL = [NSURL fileURLWithPath:path];
         t.arguments = arguments;
-        if ([t launchAndReturnError:nil]) [t waitUntilExit];
+        if (![t launchAndReturnError:nil]) { atomic_store(&self->_launchedSleep, 0); return; }
+        if (serial) atomic_store(&self->_launchedSleep, serial);
+        [t waitUntilExit];
+        // Once the ordered wake finishes on a lit display, a later idle
+        // sleep no longer belongs to the superseded display command.
+        if (t.terminationStatus != 0 || (!serial && !CGDisplayIsAsleep(baldurBuiltinDisplay())))
+            atomic_store(&self->_launchedSleep, 0);
     });
     dispatch_async(queue, request);
     return request;
@@ -2883,6 +2963,8 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         BaldurOskApp *s = weakSelf;
         if (!s || !baldur_display_request_current(&s->_screenOffSleep, generation,
                                                    s->_screenOff, s->_displayAsleep)) return;
+        BaldurScreenSample sample;
+        if (![s readScreenSample:&sample] || !sample.requestedOff || sample.offSerial != s->_powerKey.offSerial) return;
         s->_pendingDisplaySleep = [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
     });
 }
@@ -3187,8 +3269,12 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
         [s endDirectWake];
+        if (locked && [s useButtonLock])
+            baldurTouchWakeSpace([s->_lockScreen pendingTouchWindow], NO);
         if (!locked) s->_lastUnlockTime = NSProcessInfo.processInfo.systemUptime;
+        if (!locked && s->_lockDisplayLink) [s acknowledgeLock:s->_drawingSerial];
         if (!locked && !s->_systemScreenLocked) {
+            atomic_store(&s->_launchedSleep, 0);
             [s positionPanels];
             if (s->_trackpadMode) [s->_trackpadOverlay show];
         }
@@ -3297,6 +3383,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         (void)n;
         BaldurOskApp *s = weakSelf;
         if (!s) return;
+        [s syncButtonLock];
         int curDeg = baldurCurrentDisplayRotationDeg();
         BOOL rotChanged = (curDeg != s->_lastRotDeg);
         s->_lastRotDeg = curDeg;
@@ -3345,6 +3432,19 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
     [self applyExternalKeyboardPolicy:NO];
 
     NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    for (NSString *name in @[NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceSessionDidBecomeActiveNotification])
+        [wnc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            BaldurOskApp *s = weakSelf;
+            if (!s) return;
+            s->_sessionInactive = [n.name isEqualToString:NSWorkspaceSessionDidResignActiveNotification];
+            atomic_store(&s->_launchedSleep, 0);
+            s->_displayAsleep = CGDisplayIsAsleep(baldurBuiltinDisplay());
+            [s syncButtonLock];
+            [s endDirectWake];
+            if (s->_screenOff) [s finishScreenOff];
+            s->_powerKey = (BaldurPowerKeyState){0};
+            if (!s->_sessionInactive) [s pollHardwareButtons];
+        }];
     _focusActivationObserver = [wnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                                 object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
@@ -3358,10 +3458,11 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
     }];
     void (^onSleepEvent)(NSNotification *) = ^(NSNotification *n) {
         BaldurOskApp *s = weakSelf;
-        if (!s) return;
+        if (!s || s->_sessionInactive) return;
         // The first button poll after resume can precede both the wake
         // notification and BaldurButtons clearing its screen-off property.
         if ([n.name isEqualToString:NSWorkspaceWillSleepNotification]) {
+            atomic_store(&s->_launchedSleep, 0);
             if (s->_screenOffSleep.checkAt > 0)
                 oskLog("baldur-osk: system will sleep, cancelled screen-off deadline");
             baldur_cancel_screen_off_sleep(&s->_screenOffSleep);
@@ -3369,6 +3470,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         }
         [s cancelPendingDisplaySleep];
         s->_displayAsleep = YES;
+        [s cancelLockFrame];
         juniorCancelVoice();
         [s refreshFocusPolicy];
         if (s->_visible || baldurKeysShown() || s->_pillPanel.isVisible) [s hideKeyboard];
@@ -3376,13 +3478,19 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
         if (s->_systemScreenLocked) [s updateLockScreenKeyboard];
         // Keep the touch challenge ready behind the native lock screen.
         [s updateTouchLockForEvent:kBaldurDisplaySleep];
+        // pmset can return before WindowServer has gone to sleep.
+        uint32_t launched = atomic_exchange(&s->_launchedSleep, 0);
+        BaldurScreenSample sample;
+        if (launched && !s->_screenOff && [s readScreenSample:&sample] && sample.offSerial == launched &&
+            !sample.requestedOff && CGDisplayIsAsleep(baldurBuiltinDisplay())) [s wakeDisplayIfAsleep];
         if ([n.name isEqualToString:NSWorkspaceScreensDidSleepNotification]) [s prepareDirectWake];
         else [s endDirectWake];
     };
     void (^onWakeEvent)(NSNotification *) = ^(NSNotification *n) {
         BaldurOskApp *s = weakSelf;
-        if (!s) return;
+        if (!s || s->_sessionInactive) return;
         s->_displayAsleep = NO;
+        atomic_store(&s->_launchedSleep, 0);
         s->_directWakeArmed = NO;
         if (s->_screenOff) {
             // A display wake already fulfils the pending request. Retire it
@@ -3415,6 +3523,7 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
     [wnc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onWakeEvent];
     [wnc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onWakeEvent];
 
+    [self pollHardwareButtons];
     [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) {
         (void)t;
         [weakSelf pollHardwareButtons];
@@ -3428,6 +3537,8 @@ static BOOL baldurTouchWakeSpace(BaldurLockWindow *window) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    _sessionInactive = YES;
+    [self syncButtonLock];
     [_focusController stop];
     NSNotificationCenter *wnc = NSWorkspace.sharedWorkspace.notificationCenter;
     if (_focusActivationObserver) [wnc removeObserver:_focusActivationObserver];

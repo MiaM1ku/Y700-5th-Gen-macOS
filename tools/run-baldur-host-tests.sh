@@ -234,6 +234,12 @@ if [ -f "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" ]; then
     "$OUT/t_osk_core"
   '
 fi
+run_test "baldur-osk-power-wake" bash -c '
+  "$CXX" -std=c++20 -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$ROOT/tools/baldur-osk" -Idrivers/board/baldur/input/BaldurButtons \
+    "$ROOT/tools/baldur-osk/tests/power_wake_test.cpp" -o "$OUT/t_osk_power_wake"
+  "$OUT/t_osk_power_wake"
+'
 if [ -f "$ROOT/tools/baldur-pen/tests/pen_bridge_host.c" ]; then
   run_test "baldur-pen-bridge" bash -c '
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \

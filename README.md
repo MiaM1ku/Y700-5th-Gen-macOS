@@ -105,7 +105,7 @@
 | **USB-C DP / HDMI 外接显示** | QMP Combo PHY v8 + DP0 + DPU13 + FSA4480 | ✅ 可用 | 实机已验证 **3440×1440 / 1920×1080@120Hz 完整无撕裂外接输出**（零欠载 `ur=0`）及 **拔出 → 重插热插拔自动恢复**；如果从 MacBook 通过 AirPlay 扩展/镜像到 Y700 黑屏，参见 [AirPlay 扩展屏黑屏修复](docs/AIRPLAY_EXTEND_DISPLAY_FIX.md) |
 | **电池与电源遥测** | PMIC-GLINK（`PMIC_RTR_SOCCP_APPS`） | ✅ 可用 | 实时电量、电压、温度、循环次数、充放电电流与剩余续航估算接入原生 `AppleSmartBattery`；Status Trio 功耗适配与系统设置权限弹窗避坑参见 [TCC 授权避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md)；免编译菜单栏监控参见 [SwiftBar + BaldurStatus 指南](docs/BALDUR_STATUS_SWIFTBAR.md) |
 | **硬件时钟 (RTC)** | PMK8850 RTC（`PPID 0x061`）+ SDAM2（`0xbc`） | ✅ 可用 | 实机已验证离线开机硬件时钟（`boot_set=1`），开机即恢复准确系统时间，无需等待 Wi-Fi / NTP 同步 |
-| **实体按键** | PMK8850 PON（Power / Vol-）+ TLMM GPIO101（Vol+） | ✅ 可用 | 音量加减使用 macOS 原生指示并随旋屏动态换向；**短按电源键**开关屏幕（物理关/开背光并静音/恢复触控，不锁屏；逻辑见 [电源键息屏/亮屏说明](docs/POWER_KEY_SCREEN_TOGGLE.md)）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
+| **实体按键** | PMK8850 PON（Power / Vol-）+ TLMM GPIO101（Vol+） | ✅ 可用 | 音量加减使用 macOS 原生指示并随旋屏动态换向；**短按电源键**开关屏幕（物理关/开背光并静音/恢复触控，按用户设置显示触控锁。详见 [电源键息屏/亮屏说明](docs/POWER_KEY_SCREEN_TOGGLE.md)）；**长按电源键 (≥1.2s)** 呼出 macOS 原生关机/重启弹窗 |
 | **Android / macOS 双系统切换** | A/B 槽位（`boot_a`=Android，`boot_b`=macOS UEFI） | ✅ 可用 | 支持锁 BL（`efisp`）。完整 ESP 内置[中英双语启动菜单](docs/DUALBOOT_BOOT_GUI.md)，进入 B 槽时可选择系统。macOS 正常重启可回到菜单；Android 自动预置需安装 KernelSU 模块 |
 | **扬声器 / 麦克风** | 2 × AW88461（`i2c4 0x34/0x37`）+ WCD9395 SoundWire + ADSP SPF | ✅ 可用 | 硬件实测可用（`baldur-audio=3`）：内置双扬声器（2× AW88461 功放，加载 Music ACF）与内置麦克风（WCD9395 SoundWire）已接入 macOS 默认内置音频设备；功放配置文件须由用户从原厂 Android `/vendor/firmware/aw882xx_acf.bin` 自行提取至 `build/baldur-fw/audio/aw882xx_acf.bin`（已加入 `.gitignore`，本仓不含闭源固件） |
 | **视频硬解 (VPU)** | Iris VPU 4.0（`vpu40_2v.mbn`） | ✅ 可用 | 实机已验证 TrustZone PAS 9 固件加载（`vfw-4.0`）、4 路 SMMU `CB77` 零故障与 **4K 10-bit HEVC（`3840×2160`）VideoToolbox 硬件解码**（固件须由用户从原厂 Android `/vendor/firmware/vpu40_2v.mbn` 自行提取，本仓不含闭源固件） |
@@ -227,7 +227,7 @@ bash tools/baldur-avatar-fix.sh status
 | **故障修复与适配** | [TCC 权限弹窗避坑与 Status Trio 功耗适配](docs/TCC_REBOOT_AND_STATUSTRIO_FIX.md) | 规避系统权限弹窗重启并适配 Status Trio 实时功耗读取 |
 | **故障修复与适配** | [网易 UU 远程开机闪退修复](docs/UUREMOTE_CRASH_FIX.md) | 网易 UU 远程纯主控模式与防止闪退回安卓的适配方案 |
 | **性能、功耗与外设** | [三档电源 / 刷新率联动与实测报告](docs/POWER_POLICY_AND_BENCHMARK.md) | 待机功耗优化与 CPU / GPU 性能释放实测数据 |
-| **性能、功耗与外设** | [电源键短按息屏 / 亮屏逻辑](docs/POWER_KEY_SCREEN_TOGGLE.md) | `BaldurButtons` 物理关屏、不锁屏及 boot-arg 验证说明 |
+| **性能、功耗与外设** | [电源键短按息屏 / 亮屏逻辑](docs/POWER_KEY_SCREEN_TOGGLE.md) | `BaldurButtons` 物理关屏、触控锁唤醒及 boot-arg 验证说明 |
 | **性能、功耗与外设** | [SwiftBar + BaldurStatus 菜单栏监控](docs/BALDUR_STATUS_SWIFTBAR.md) | 免编译开源轻量菜单栏功耗、温控与 GPU 监控方案 |
 | **性能、功耗与外设** | [Deskflow 跨设备触控板手势桥接](docs/DESKFLOW_GESTURE_BRIDGE.md) | Mac 与 Y700 五代共享键鼠时的三指/四指触控板手势桥接 |
 | **开发与工程规范** | [从源码完整编译指南](docs/BUILD_FROM_SOURCE.md) | Linux + Docker 环境下编译 XNU、原生驱动、Project 叠加盘与 ESP 镜像 |

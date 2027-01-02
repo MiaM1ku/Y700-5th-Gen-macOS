@@ -1644,6 +1644,7 @@ typedef struct {
 @interface BaldurLockScreenController : NSObject
 @property (nonatomic, strong) BaldurUnlockStore *store;
 @property (nonatomic, readonly) BOOL locked;
+@property (nonatomic, readonly) BaldurLockWindow *challengeWindow;
 - (BaldurLockWindow *)pendingTouchWindow;
 @property (nonatomic, copy) void (^onLockStateChanged)(BOOL locked);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
@@ -1676,6 +1677,7 @@ typedef struct {
 
 // The native lock space can hide our window without authenticating the user.
 - (BOOL)locked { return _win != nil; }
+- (BaldurLockWindow *)challengeWindow { return _win; }
 
 // Only the current PIN/pattern challenge is eligible. Never move a password field.
 - (BaldurLockWindow *)pendingTouchWindow {
@@ -2103,8 +2105,11 @@ typedef struct {
     // sleep can otherwise resume on the first visible frames after wake.
     _win.alphaValue = 1.0;
     [_win display];
-    [NSApp activateIgnoringOtherApps:YES];
-    [_win makeKeyAndOrderFront:nil];
+    if (baldurIsSystemScreenLocked()) [_win orderFrontRegardless];
+    else {
+        [NSApp activateIgnoringOtherApps:YES];
+        [_win makeKeyAndOrderFront:nil];
+    }
     [self loadWallpaperForScreen:scr];
 
     [_clockTimer invalidate];

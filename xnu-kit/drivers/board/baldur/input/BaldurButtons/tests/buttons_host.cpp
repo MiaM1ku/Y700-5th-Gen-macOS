@@ -465,6 +465,74 @@ static void testScreenKey()
   CHECK(u.display(-1, 0) == S::none && u.press() == S::none && u.release(false, 0) == S::turnOff);
 }
 
+static void testTouchLockWake()
+{
+  using S = ScreenStep;
+  ScreenKey k;
+  k.display(1, 0);
+  k.followLock(true);
+  CHECK(k.press() == S::none && k.release(false, 100) == S::turnOff);
+  const auto first = k.lockRequest();
+  CHECK(k.sample(10).offSerial == first && k.sample(10).requestedOff);
+  CHECK(first && !k.lockReady(0) && !k.lockReady(first + 1));
+  // Both short presses fit between OSK samples. The second release must not erase the first off.
+  CHECK(k.press() == S::none && k.off());
+  CHECK(k.sample(11).pendingOn && !k.sample(11).requestedOff && k.sample(11).lockRequest == first);
+  CHECK(k.release(false, 200) == S::none && k.off());
+  CHECK(k.display(1, 500) == S::none && k.off());
+  CHECK(k.lockReady(first) && !k.lockReady(first));
+  CHECK(k.display(1, 510) == S::turnOn && !k.off());
+  CHECK(k.display(1, 520) == S::none);
+
+  CHECK(k.press() == S::none && k.release(false, 600) == S::turnOff);
+  const auto second = k.lockRequest();
+  CHECK(k.press() == S::none && k.release(false, 700) == S::none);
+  CHECK(k.press() == S::none && k.release(false, 800) == S::turnOff);
+  const auto third = k.lockRequest();
+  CHECK(third != second && !k.lockReady(second));
+  CHECK(k.sample(13).requestedOff && !k.sample(13).pendingOn);
+  CHECK(k.lockReady(third) && k.display(1, 900) == S::none && k.off());
+  CHECK(k.press() == S::turnOn && k.release(false, 1000) == S::none);
+
+  CHECK(k.press() == S::none && k.release(false, 1100) == S::turnOff);
+  const auto tap = k.lockRequest();
+  CHECK(k.externalWake() == S::none && k.off());
+  CHECK(k.lockReady(tap) && k.display(1, 1200) == S::turnOn);
+  CHECK(k.press() == S::none && k.release(false, 1300) == S::turnOff);
+  const auto old = k.lockRequest();
+  CHECK(k.press() == S::none && k.release(false, 1400) == S::none);
+  CHECK(k.wake() && !k.lockReady(old) && k.display(1, 1500) == S::none);
+
+  CHECK(k.press() == S::none && k.release(false, 1600) == S::turnOff);
+  CHECK(k.display(0, 1700) == S::none && k.off());
+  CHECK(k.display(1, 6000) == S::turnOn && !k.off());
+  // A sleeping display cannot produce display-link ticks. The power key
+  // requests an OS wake, even if the sleep came after the second press.
+  for (bool before : {false, true}) {
+    ScreenKey asleep;
+    asleep.followLock(true);
+    asleep.display(1, 0);
+    CHECK(asleep.press() == S::none && asleep.release(false, 100) == S::turnOff);
+    const auto serial = asleep.lockRequest();
+    if (before) CHECK(asleep.display(0, 200) == S::none);
+    CHECK(asleep.press() == S::none && asleep.pendingOn());
+    CHECK(asleep.display(0, 400) == S::none && !asleep.lockReady(serial));
+    CHECK(asleep.release(false, 500) == S::none && !asleep.canLight(0));
+    CHECK(asleep.display(1, 600) == S::turnOn && !asleep.off());
+    CHECK(asleep.display(1, 610) == S::none);
+  }
+  // A long press does not create a new generation or dismiss the challenge.
+  CHECK(k.press() == S::none && k.release(true, 6100) == S::none);
+  CHECK(k.press() == S::none && k.release(false, 6120) == S::turnOff);
+  CHECK(k.press() == S::none && k.release(true, 6140) == S::none && k.pendingOn());
+  const auto abandoned = k.lockRequest();
+  k.followLock(false);
+  CHECK(!k.lockReady(abandoned) && k.display(1, 6160) == S::turnOn);
+  CHECK(k.display(1, 6180) == S::none);
+  CHECK(k.press() == S::none && k.release(false, 6200) == S::turnOff);
+  CHECK(!k.lockRequest() && k.press() == S::turnOn && k.release(false, 6400) == S::none);
+}
+
 int main()
 {
   testSpmi();
@@ -475,6 +543,7 @@ int main()
   testPowerKey();
   testBaldurSleepGate();
   testScreenKey();
+  testTouchLockWake();
   testDescriptor();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);
