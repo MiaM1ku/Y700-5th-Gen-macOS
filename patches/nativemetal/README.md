@@ -37,6 +37,20 @@ Patches `0002`–`0020` below are ported from [`juniorWee/y700-gen5-macos`](http
 | `0034-a840-lrz-stencil-tag-and-mrt-blend-mask.patch` | Port Mesa Turnip `tu_lrz_track_stencil_tag_state` stencil-tag LRZ carveout and accurate MRT blend/write-mask evaluation (skip unbound/unused MRT slots, exact active RGBA channel mask) for A840 LRZ; A7XX unchanged (opt-out: `NATIVE_METAL_DISABLE_A840_LRZ_STENCIL_TAG=1`). |
 | `0035-a840-high-mrt-persistent-sysmem.patch` | Route A840 high-MRT (`>= 5`) persistent `LOAD`/`STORE` passes to SYSMEM instead of GMEM+VSC to avoid per-tile GMEM load/store roundtrips; CLEAR+STORE G-buffer and transient/memoryless passes remain eligible for GMEM+VSC+LRZ; A7XX and A830 unchanged (opt-out: `NATIVE_METAL_DISABLE_A840_HIGH_MRT_SYSMEM=1`). |
 | `0036-a840-async-prof-ring-and-oq-end-default.patch` | Add an 8-slot asynchronous timestamp BO ring for Gen8 `NATIVE_METAL_PROFILE_PASSES=1` (per-slot fence tracking and deferred report drain; opt-out: `NATIVE_METAL_SYNC_PROFILE_PASSES=1` restores sync wait), and promote `NM_A840_OQ_END_MODE` default from `0` to `2` after TB323FU silicon validation while keeping explicit `0\|1\|2` override (unrecognized values fall back to `2`; A7XX unchanged). |
+| `0037-godot-metal-family-probe.patch` | Let Godot 4.5.1 finish its Metal family probe on Adreno 840 by reporting Apple4 only. Use direct shader bindings by default and keep the device at Tier1. |
+
+### Godot Metal compatibility
+
+Godot 4.5.1 probes from Apple9 down to Apple1 and repeats if every query fails.
+Apple4 meets the renderer's minimum requirement. Apple5 through Apple9 keep their
+original answers so the workaround does not enable 64-bit image atomics.
+
+The workaround requires both `GodotApplication` and `GodotContentView`. It skips
+WindowServer, explicit non-Metal drivers, GL compatibility mode and headless launches.
+The first matching Apple4 query sets `GODOT_MTL_DISABLE_ARGUMENT_BUFFERS=1` only
+if unset. Child processes can inherit this value. Godot may rebuild incompatible
+shader cache entries. Set `NM_V2_DISABLE_GODOT_APPLE4=1` for one process or use
+`nm-godot-apple4=0` at boot to disable both the Apple4 answer and the default.
 
 ### Mesa IR3 Compiler Patches (`mesa/`)
 

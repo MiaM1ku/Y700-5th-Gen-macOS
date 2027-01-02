@@ -1,0 +1,198 @@
+Baldur: let Godot initialize Metal on Adreno 840
+
+Godot 4.5.1 wraps from Apple1 back to Apple9 when probing GPU families.
+If every query fails, the loop never terminates. Answer only Apple4
+for matching Godot hosts. This meets the renderer's minimum requirement
+without enabling the Apple9 path for 64-bit image atomics.
+
+Godot also defaults to a Tier2 compile profile on macOS. Default to
+direct bindings on the first matching Apple4 query so the MSL compiler
+sees the override. Keep explicit values and the actual Tier1 answer
+so Godot can reject incompatible cached shaders and recompile them.
+
+Run each host test in a fresh process to exercise the first query.
+Link the A8xx PM4 objects and A830 descriptors needed by the mock.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12,6 +12,7 @@
+ #include <mach/mach_vm.h>
+ #include <mach/thread_policy.h>
+ #include <malloc/malloc.h>
++#include <crt_externs.h>
+ #include <dlfcn.h>
+ #include <notify.h>
+ #include <errno.h>
+@@ -35445,6 +35446,38 @@
+     return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
+ }
+
++// In Godot 4.5.1 the family iterator wraps from Apple1 to Apple9. The
++// Metal renderer needs at least Apple4. Keep this exception local to the
++// macOS engine host, including exports whose executable has a custom name.
++static bool baldur_godot_metal_host(void) {
++    if (!objc_lookUpClass("GodotApplication") || !objc_lookUpClass("GodotContentView")) return false;
++    if (nm_v2_is_window_server_proc()) return false;
++    if (!nm_v2_nmx_switch_on("NM_V2_DISABLE_GODOT_APPLE4", "nm-godot-apple4=0")) return false;
++
++    // Respect explicit backend choices. User arguments after -- or ++
++    // belong to the project and must not affect device capabilities.
++    const int argc = *_NSGetArgc();
++    char **argv = *_NSGetArgv();
++    for (int i = 1; i < argc; ++i) {
++        const char *arg = argv[i];
++        if (!strcmp(arg, "--") || !strcmp(arg, "++")) break;
++        if (!strcmp(arg, "--headless") || !strcmp(arg, "--doctool")) return false;
++        if (!strncmp(arg, "--rendering-driver=", 19) && strcmp(arg + 19, "metal")) return false;
++        if (!strcmp(arg, "--rendering-method=gl_compatibility") || !strcmp(arg, "--display-driver=headless")) return false;
++        if (!strcmp(arg, "--rendering-driver") && (i + 1 == argc || strcmp(argv[i + 1], "metal"))) return false;
++        if (!strcmp(arg, "--rendering-method") && i + 1 < argc && !strcmp(argv[i + 1], "gl_compatibility")) return false;
++        if (!strcmp(arg, "--display-driver") && i + 1 < argc && !strcmp(argv[i + 1], "headless")) return false;
++    }
++    // Godot 4.5.1 queries Apple4 in init_features before it reads this
++    // flag in the MSL compiler. Run once under the local static guard.
++    // Keep even an explicit empty value. Never change the reported tier.
++    const char *key = "GODOT_MTL_DISABLE_ARGUMENT_BUFFERS";
++    if (!getenv(key) && setenv(key, "1", 0) != 0) {
++        os_log_error(nm_v2_os_log(), "Baldur: could not set the Godot Metal argument buffer default");
++    }
++    return true;
++}
++
+ @implementation NMV2DeviceMethods
+
+ - (BOOL)respondsToSelector:(SEL)selector {
+@@ -36095,6 +36128,11 @@
+             }();
+             return sEnableMetal3;
+         }
++        case MTLGPUFamilyApple4: {
++            if (nm_v2_device_chip_id(self) != NM_ADRENO840_CHIP_ID) return NO;
++            static const bool godot = baldur_godot_metal_host();
++            return godot;
++        }
+         case MTLGPUFamilyApple3: {
+             // S18 F040 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent; OS-side behaviour, same on macOS 27.3):
+             // inside WindowServer only, QuartzCore's CA::OGL::new_metal_context asks supportsFamily:Apple3 and, when the
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -6258,10 +6258,48 @@
+     printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
+ }
+
+-int main() {
++// One process per configuration. The family answer is cached on first use.
++static void test_baldur_godot_family(const char *host, bool expectApple4) {
++    const char *key = "GODOT_MTL_DISABLE_ARGUMENT_BUFFERS";
++    const char *initial = getenv(key);
++    const bool hadValue = initial != nullptr;
++    const std::string expected = initial ? initial : "1";
++    auto addClass = [](const char *name) {
++        Class cls = objc_allocateClassPair([NSObject class], name, 0);
++        assert(cls);
++        objc_registerClassPair(cls);
++    };
++    if (strcmp(host, "none")) addClass("GodotApplication");
++    if (!strcmp(host, "both")) addClass("GodotContentView");
++    id<MTLDevice> dev = nm_v2_create_host_test_device();
++    assert(dev && [dev supportsFamily:MTLGPUFamilyMac2]);
++    // Bound the sweep even if no family is reported.
++    for (int pass = 0; pass < 2; ++pass) {
++        int highest = 0;
++        for (int f = MTLGPUFamilyApple9; f >= MTLGPUFamilyApple1; --f) {
++            const BOOL answer = [dev supportsFamily:static_cast<MTLGPUFamily>(f)];
++            assert(answer == (expectApple4 && f == MTLGPUFamilyApple4));
++            // The first five queries must leave the environment alone.
++            const bool reachedApple4 = pass != 0 || f <= MTLGPUFamilyApple4;
++            const bool expectValue = hadValue || (expectApple4 && reachedApple4);
++            const char *actual = getenv(key);
++            assert(expectValue ? (actual && expected == actual) : !actual);
++            if (answer) assert(dev.argumentBuffersSupport == MTLArgumentBuffersTier1);
++            if (answer && !highest) highest = f;
++        }
++        assert(highest == (expectApple4 ? MTLGPUFamilyApple4 : 0));
++    }
++    printf("PASS: Baldur family probe (host=%s, Apple4=%d)\n", host, expectApple4);
++}
++
++int main(int argc, char **argv) {
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
+     @autoreleasepool {
++        if (argc >= 4 && !strcmp(argv[1], "--baldur-family-test")) {
++            test_baldur_godot_family(argv[2], !strcmp(argv[3], "yes"));
++            return 0;
++        }
+         id<MTLDevice> dev = nm_v2_create_host_test_device();
+         assert(dev != nil);
+         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
+--- a/tools/run_objc_tests.py
++++ b/tools/run_objc_tests.py
+@@ -3,7 +3,7 @@
+
+ The test binary links:
+   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
+-  * the pm4-a740 sources,
++  * PM4 sources for A740 and A8xx plus the A830 descriptors,
+   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
+   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
+ against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
+@@ -120,6 +120,8 @@
+             *([] if with_air else ["-DNM_V2_NO_AIR_COMPILER=1"]),
+             f"-I{repo_root / 'schema/include'}",
+             f"-I{pm4_dir / 'include'}",
++            f"-I{repo_root / 'cpp/pm4-a8xx/include'}",
++            f"-I{repo_root / 'cpp/pm4-a830/include'}",
+             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+             f"-I{objc_dir}",
+             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
+@@ -127,9 +129,12 @@
+         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
+
+         objs: list[str] = []
+-        for src_rel in PM4_SOURCES:
+-            obj = td_path / (Path(src_rel).stem + ".o")
+-            run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
++        pm4_sources = [pm4_dir / name for name in PM4_SOURCES]
++        pm4_sources.extend(sorted((repo_root / "cpp/pm4-a8xx/src").glob("*.cpp")))
++        pm4_sources.append(repo_root / "cpp/pm4-a830/src/descriptors_a830.cpp")
++        for src in pm4_sources:
++            obj = td_path / (src.stem + ".o")
++            run(clang + ["-c", str(src), "-o", str(obj)])
+             objs.append(str(obj))
+         for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
+             obj = td_path / (src.stem + ".o")
+@@ -192,8 +197,33 @@
+                 str(bin_path),
+             ]
+         )
++        # Use fresh processes so the first Apple4 query sees the intended host.
++        def probe(host: str, expected: str, *args: str, chip="a840", disabled=False, value=None) -> None:
++            child = dict(env, NM_V2_MOCK_DEVICE=chip, NM_V2_DISABLE_GODOT_APPLE4=str(int(disabled)))
++            key = "GODOT_MTL_DISABLE_ARGUMENT_BUFFERS"
++            child.pop(key, None)
++            if value is not None:
++                child[key] = value
++            run([str(bin_path), "--baldur-family-test", host, expected, *args], env=child)
++
++        probe("none", "no")
++        probe("app", "no")
++        probe("both", "yes")
++        probe("both", "yes", "--rendering-driver", "metal")
++        probe("both", "yes", "--", "--rendering-driver", "vulkan")
++        probe("both", "no", "--rendering-driver", "vulkan")
++        probe("both", "no", "--rendering-method", "gl_compatibility")
++        probe("both", "no", "--headless")
++        probe("both", "no", disabled=True)
++        probe("both", "no", chip="a740")
++        probe("both", "no", "--rendering-driver=vulkan")
++        probe("both", "no", "--display-driver", "headless")
++        probe("both", "yes", "++", "--headless")
++        for value in ("0", "1", ""):
++            probe("both", "yes", value=value)
++            probe("none", "no", value=value)
+         run([str(bin_path)])
+     return 0
+
+
+ if __name__ == "__main__":
