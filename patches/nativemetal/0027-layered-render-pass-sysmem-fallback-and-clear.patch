@@ -1,0 +1,333 @@
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 903cb9c..fba0ae6 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1414,6 +1414,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+         rp->render_width > 16384u || rp->render_height > 16384u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++    if (rp->reserved > 1u) {
++        // GMEM tile planner & BLIT_EVENT_LOAD/CLEAR/STORE only address layer 0;
++        // layered render passes (renderTargetArrayLength > 1, e.g. 3D LUTs, cubemaps,
++        // CSM arrays) must fall back to SYSMEM where RB_*_ARRAY_PITCH + GRAS_CL_ARRAY_SIZE
++        // handle all layers cleanly.
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
+     const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
+     // iceland NMF2 (NM_A840_MSAA8): accept 8 only on gen8 chips with the switch on.
+     const bool chip_gen8 = nm::kPm4Gen8 || chip_id == NM_ADRENO830_CHIP_ID ||
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 45128b2..c156800 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1100,9 +1100,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         return clear_render_area ? std::min(att_h, pl.render_height) : att_h;
+     };
+ 
++    const uint32_t layers = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved, 2048u) : 1u;
+     // W5 G27: which Clear aspects take the hardware generic clear (emitted after RM6_DIRECT_RENDER below); the
+     // A2D clears that follow skip them. Word off (or any A7XX / non-A840 stream): none, so nothing below changes.
+-    const bool use_generic_clear = a840_generic_clear_enabled() && writer.is_a840();
++    // Generic clear resolve groups only have 8 color buffer_ids; layered passes (layers > 1) use A2D.
++    const bool use_generic_clear = a840_generic_clear_enabled() && writer.is_a840() && (layers == 1u);
+     bool color_generic[8]{};
+     bool any_color_generic = false;
+     bool z_generic = false;
+@@ -1208,26 +1210,32 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+ 
+         // A2D clear is strictly 1x (samples > 1 rejected above per Mesa fd6_view.cc:560-566, #228.1).
+-        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+-            .color_format = clear_hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
+-            .flags = ubwc, .srgb = false);
+-        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
+-        const uint32_t dst_regs[4] = {
+-            static_cast<uint32_t>(dst_info.value),
+-            static_cast<uint32_t>(pixel_va & 0xFFFFFFFFu),
+-            static_cast<uint32_t>((pixel_va >> 32) & 0xFFFFFFFFu),
+-            static_cast<uint32_t>(dst_pitch.value),
+-        };
+-        st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+-        if (st != NM_EMIT_OK) return st;
+-
+-        const uint32_t dst_flag_regs[3] = {
+-            ubwc ? static_cast<uint32_t>(att.va & 0xFFFFFFFFu) : 0u,
+-            ubwc ? static_cast<uint32_t>((att.va >> 32) & 0xFFFFFFFFu) : 0u,
+-            ubwc ? color_ubwc[i].flag_pitch_reg_val : 0u,
+-        };
+-        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+-        if (st != NM_EMIT_OK) return st;
++        const uint32_t arr_pitch = ubwc
++            ? color_ubwc[i].pixel_layer_size
++            : (att.layout == NM_LAYOUT_TILED_6_3
++                ? (att.array_pitch_bytes ? att.array_pitch_bytes : color_tiled[i].layer_size)
++                : (att.array_pitch_bytes ? att.array_pitch_bytes : (att.stride_bytes * att.height)));
++        if (layers > 1u) {
++            if (arr_pitch == 0u) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            const uint64_t min_row = static_cast<uint64_t>(att.width) *
++                                     static_cast<uint64_t>(sysmem_color_bpp(att.pixel_format)) *
++                                     static_cast<uint64_t>(samples);
++            const uint64_t layer0_end = ubwc
++                ? color_ubwc[i].total_bo_bytes
++                : (att.layout == NM_LAYOUT_TILED_6_3
++                    ? static_cast<uint64_t>(color_tiled[i].layer_size)
++                    : (static_cast<uint64_t>(att.height - 1u) * static_cast<uint64_t>(att.stride_bytes) + min_row));
++            const uint64_t step_bytes = ubwc
++                ? (static_cast<uint64_t>(arr_pitch) + static_cast<uint64_t>(color_ubwc[i].flag_layer_size))
++                : static_cast<uint64_t>(arr_pitch);
++            if (static_cast<uint64_t>(layers - 1u) > UINT64_MAX / step_bytes) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            const uint64_t extra = static_cast<uint64_t>(layers - 1u) * step_bytes;
++            if (extra > att.size_bytes || layer0_end > att.size_bytes - extra) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++        }
+ 
+         const uint32_t c_w = clear_w(att.width), c_h = clear_h(att.height);
+         const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+@@ -1255,9 +1263,38 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+         if (st != NM_EMIT_OK) return st;
+ 
++        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++            .color_format = clear_hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
++            .flags = ubwc, .srgb = false);
++        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+-        if (st != NM_EMIT_OK) return st;
++        for (uint32_t layer = 0u; layer < layers; ++layer) {
++            const uint64_t layer_va = pixel_va + static_cast<uint64_t>(layer) * static_cast<uint64_t>(arr_pitch);
++            const uint32_t dst_regs[4] = {
++                static_cast<uint32_t>(dst_info.value),
++                static_cast<uint32_t>(layer_va & 0xFFFFFFFFu),
++                static_cast<uint32_t>((layer_va >> 32) & 0xFFFFFFFFu),
++                static_cast<uint32_t>(dst_pitch.value),
++            };
++            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++            if (st != NM_EMIT_OK) return st;
++
++            if (ubwc || layer == 0u) {
++                const uint64_t flag_va = ubwc
++                    ? (att.va + static_cast<uint64_t>(layer) * static_cast<uint64_t>(color_ubwc[i].flag_layer_size))
++                    : 0ULL;
++                const uint32_t dst_flag_regs[3] = {
++                    ubwc ? static_cast<uint32_t>(flag_va & 0xFFFFFFFFu) : 0u,
++                    ubwc ? static_cast<uint32_t>((flag_va >> 32) & 0xFFFFFFFFu) : 0u,
++                    ubwc ? color_ubwc[i].flag_pitch_reg_val : 0u,
++                };
++                st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
++                if (st != NM_EMIT_OK) return st;
++            }
++
++            st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+     }
+     bool emitted_ds_clear = false;
+     // Depth24Stencil8: one packed plane, so a stencil-only CLEAR folds into this same A2D
+@@ -1337,26 +1374,25 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(clr0.reg, zclear, 4);
+         if (st != NM_EMIT_OK) return st;
+ 
+-        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+-            .color_format = ds_a2d_fmt, .tile_mode = dtile, .color_swap = WZYX,
+-            .flags = ubwc, .srgb = false);
+-        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds.stride_bytes);
+-        const uint32_t dst_regs[4] = {
+-            static_cast<uint32_t>(dst_info.value),
+-            static_cast<uint32_t>(pixel_va & 0xFFFFFFFFu),
+-            static_cast<uint32_t>((pixel_va >> 32) & 0xFFFFFFFFu),
+-            static_cast<uint32_t>(dst_pitch.value),
+-        };
+-        st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+-        if (st != NM_EMIT_OK) return st;
+-
+-        const uint32_t dst_flag_regs[3] = {
+-            ubwc ? static_cast<uint32_t>(ds.va & 0xFFFFFFFFu) : 0u,
+-            ubwc ? static_cast<uint32_t>((ds.va >> 32) & 0xFFFFFFFFu) : 0u,
+-            ubwc ? ds_ubwc.flag_pitch_reg_val : 0u,
+-        };
+-        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+-        if (st != NM_EMIT_OK) return st;
++        const uint32_t darr = ubwc
++            ? ds_ubwc.pixel_layer_size
++            : (ds.array_pitch_bytes ? ds.array_pitch_bytes : ds_tiled.layer_size);
++        if (layers > 1u) {
++            if (darr == 0u) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            const uint64_t ds_layer_bytes = ubwc
++                ? ds_ubwc.total_bo_bytes
++                : static_cast<uint64_t>(ds_tiled.layer_size);
++            const uint64_t step_bytes = ubwc
++                ? (static_cast<uint64_t>(darr) + static_cast<uint64_t>(ds_ubwc.flag_layer_size))
++                : static_cast<uint64_t>(darr);
++            if (static_cast<uint64_t>(layers - 1u) > UINT64_MAX / step_bytes) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            const uint64_t extra = static_cast<uint64_t>(layers - 1u) * step_bytes;
++            if (extra > ds.size_bytes || ds_layer_bytes > ds.size_bytes - extra) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++        }
+ 
+         const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+         const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = d_w - 1, .y = d_h - 1);
+@@ -1370,9 +1406,38 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+         if (st != NM_EMIT_OK) return st;
+ 
++        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++            .color_format = ds_a2d_fmt, .tile_mode = dtile, .color_swap = WZYX,
++            .flags = ubwc, .srgb = false);
++        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds.stride_bytes);
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+-        if (st != NM_EMIT_OK) return st;
++        for (uint32_t layer = 0u; layer < layers; ++layer) {
++            const uint64_t layer_va = pixel_va + static_cast<uint64_t>(layer) * static_cast<uint64_t>(darr);
++            const uint32_t dst_regs[4] = {
++                static_cast<uint32_t>(dst_info.value),
++                static_cast<uint32_t>(layer_va & 0xFFFFFFFFu),
++                static_cast<uint32_t>((layer_va >> 32) & 0xFFFFFFFFu),
++                static_cast<uint32_t>(dst_pitch.value),
++            };
++            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++            if (st != NM_EMIT_OK) return st;
++
++            if (ubwc || layer == 0u) {
++                const uint64_t flag_va = ubwc
++                    ? (ds.va + static_cast<uint64_t>(layer) * static_cast<uint64_t>(ds_ubwc.flag_layer_size))
++                    : 0ULL;
++                const uint32_t dst_flag_regs[3] = {
++                    ubwc ? static_cast<uint32_t>(flag_va & 0xFFFFFFFFu) : 0u,
++                    ubwc ? static_cast<uint32_t>((flag_va >> 32) & 0xFFFFFFFFu) : 0u,
++                    ubwc ? ds_ubwc.flag_pitch_reg_val : 0u,
++                };
++                st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
++                if (st != NM_EMIT_OK) return st;
++            }
++
++            st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+     }
+     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR && !s_generic &&
+         pl.depth_stencil.pixel_format != NM_FMT_DEPTH24_STENCIL8) {
+@@ -1412,18 +1477,24 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(clr0.reg, sclear, 4);
+         if (st != NM_EMIT_OK) return st;
+ 
+-        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+-            .color_format = FMT6_8_UINT, .tile_mode = TILE6_3, .color_swap = WZYX,
+-            .flags = false, .srgb = false);
+-        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds_stencil_tiled.pixel_pitch);
+-        const uint32_t dst_regs[4] = {
+-            static_cast<uint32_t>(dst_info.value),
+-            static_cast<uint32_t>(ds_stencil_va & 0xFFFFFFFFu),
+-            static_cast<uint32_t>((ds_stencil_va >> 32) & 0xFFFFFFFFu),
+-            static_cast<uint32_t>(dst_pitch.value),
+-        };
+-        st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+-        if (st != NM_EMIT_OK) return st;
++        if (layers > 1u) {
++            const uint64_t stencil_base_va = ds_has_sep_stencil ? sep_stencil->va : pl.depth_stencil.va;
++            const uint64_t stencil_size_bytes = ds_has_sep_stencil ? sep_stencil->size_bytes : pl.depth_stencil.size_bytes;
++            if (ds_stencil_arr_pitch == 0u || ds_stencil_va < stencil_base_va) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            const uint64_t st_off = ds_stencil_va - stencil_base_va;
++            const uint64_t step_bytes = static_cast<uint64_t>(ds_stencil_arr_pitch);
++            if (st_off > stencil_size_bytes ||
++                static_cast<uint64_t>(layers - 1u) > UINT64_MAX / step_bytes) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            const uint64_t extra = static_cast<uint64_t>(layers - 1u) * step_bytes;
++            if (extra > stencil_size_bytes - st_off ||
++                static_cast<uint64_t>(ds_stencil_tiled.layer_size) > stencil_size_bytes - st_off - extra) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++        }
+ 
+         const uint32_t dst_flag_regs[3] = {0u, 0u, 0u};
+         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+@@ -1441,9 +1512,25 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+         if (st != NM_EMIT_OK) return st;
+ 
++        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++            .color_format = FMT6_8_UINT, .tile_mode = TILE6_3, .color_swap = WZYX,
++            .flags = false, .srgb = false);
++        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = ds_stencil_tiled.pixel_pitch);
+         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+-        if (st != NM_EMIT_OK) return st;
++        for (uint32_t layer = 0u; layer < layers; ++layer) {
++            const uint64_t layer_va = ds_stencil_va + static_cast<uint64_t>(layer) * static_cast<uint64_t>(ds_stencil_arr_pitch);
++            const uint32_t dst_regs[4] = {
++                static_cast<uint32_t>(dst_info.value),
++                static_cast<uint32_t>(layer_va & 0xFFFFFFFFu),
++                static_cast<uint32_t>((layer_va >> 32) & 0xFFFFFFFFu),
++                static_cast<uint32_t>(dst_pitch.value),
++            };
++            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++            if (st != NM_EMIT_OK) return st;
++
++            st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+     }
+     if (emitted_clear) {
+         NmEmitStatus st = NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 5eb3bba..c8753aa 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5380,13 +5413,46 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         }
+                     }
+ 
++                    uint32_t layered_clear_extra_dw = 0u;
++                    if (rp.reserved > 1u) {
++                        uint64_t n_clears = 0ULL;
++                        for (uint32_t i = 0; i < rp.color_count; ++i) {
++                            if (rp.colors[i].pixel_format != NM_FMT_NONE &&
++                                rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR) {
++                                n_clears += 1ULL;
++                            }
++                        }
++                        if (rp.has_depth_stencil) {
++                            const auto &ds = rp.depth_stencil;
++                            const bool is_s8 = (ds.pixel_format == NM_FMT_STENCIL8);
++                            const bool is_d24s8 = (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++                            const bool has_s = is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
++                                               is_d24s8 || has_sep_stencil;
++                            const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
++                                ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
++                                : ds.load_action;
++                            if (!is_s8 && (ds.load_action == NM_LOAD_ACTION_CLEAR ||
++                                           (is_d24s8 && s_load == NM_LOAD_ACTION_CLEAR))) {
++                                n_clears += 1ULL;
++                            }
++                            if (has_s && !is_d24s8 && s_load == NM_LOAD_ACTION_CLEAR) {
++                                n_clears += 1ULL;
++                            }
++                        }
++                        const uint32_t sys_layers = std::min<uint32_t>(rp.reserved, 2048u);
++                        const uint64_t extra = n_clears * static_cast<uint64_t>(sys_layers - 1u) * 16ULL;
++                        if (extra > limits.max_dwords_per_ib) {
++                            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                        }
++                        layered_clear_extra_dw = static_cast<uint32_t>(extra);
++                    }
+                     const uint32_t oq_init_dw = cur_pass_oq.slots.empty()
+                         ? 0u : (1u + 5u * static_cast<uint32_t>(cur_pass_oq.slots.size()));
+                     const uint32_t oq_extra_bo =
+                         (!cur_pass_oq.slots.empty() && !limits.skip_reloc_tables &&
+                          limits.oq_scratch_token.id != 0u &&
+                          !writer.has_bo_ref(limits.oq_scratch_token)) ? 1u : 0u;
+-                    st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw,
++                    st = writer.ensure_budget(1820u + clear_prepass_dwords + layered_clear_extra_dw + oq_init_dw,
+                                               count_new_bos_for(writer, ci) + oq_extra_bo, n_relocs,
+                                               NM_IB_SEG_CONTAINS_RENDER_PASS,
+                                               static_cast<uint32_t>(sys_fb_desc_words.size()));

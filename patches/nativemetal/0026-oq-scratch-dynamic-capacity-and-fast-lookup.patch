@@ -1,0 +1,382 @@
+Baldur: dynamically size occlusion-query scratch BO and avoid -11 aborts
+
+Unreal Engine 4 open-world depth prepasses encode 2,542-4,622 boolean
+occlusion-query slots in a single render pass, exceeding the previous
+64 KiB (2,048-slot) scratch BO cap and failing the command buffer with
+NM_EMIT_ERR_OUT_OF_CAPACITY (-11).
+
+- Raise the default OQ scratch BO from 64 KiB to 1 MiB (32,768 slots)
+  with dynamic scaling up to 4 MiB (131,072 slots) sized from
+  visibilityResultBuffer length, sealing the prior batch segment before
+  growing an active CB scratch BO to preserve the single-BO-per-batch
+  FFI invariant.
+- Replace O(N^2) PassOqState::find_slot linear scan with an O(1) hash
+  map, bump extra_host_dwords() fixed headroom from 16 to 40 dwords to
+  cover gen8 emit_oq_wait_rb_done_gen8 (17 dwords), and fall back to
+  SYSMEM when GMEM body_scratch hits OUT_OF_CAPACITY / UNSPLITTABLE_PASS
+  on a legal fallback pass.
+- Add a 4,622-slot D32S8 TILED6_3 depth-only OQ regression test.
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <new>
++#include <unordered_map>
+ #include <unistd.h>
+ #include <vector>
+ #if NM_PM4_GEN8 && defined(__APPLE__)
+@@ -1392,16 +1393,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint64_t vis_buf_size = 0ULL;
+         bool vis_accumulate = false;
+         std::vector<NmOqSlotDesc> slots;
++        std::unordered_map<uint64_t, int32_t> slot_index_by_offset;
+         int32_t find_slot(uint64_t off) const {
+-            for (size_t i = 0; i < slots.size(); ++i) {
+-                if (slots[i].offset == off) return static_cast<int32_t>(i);
++            const auto it = slot_index_by_offset.find(off);
++            return (it != slot_index_by_offset.end()) ? it->second : -1;
++        }
++        void add_or_update_slot(uint64_t off, uint32_t mode) {
++            const auto it = slot_index_by_offset.find(off);
++            if (it != slot_index_by_offset.end()) {
++                slots[static_cast<size_t>(it->second)].mode = mode;
++            } else {
++                const int32_t idx = static_cast<int32_t>(slots.size());
++                NmOqSlotDesc sd{};
++                sd.offset = off;
++                sd.mode = mode;
++                slots.push_back(sd);
++                slot_index_by_offset.emplace(off, idx);
+             }
+-            return -1;
+         }
+         uint32_t extra_host_dwords() const {
+             if (slots.empty()) return 0u;
+-            // Init (5/slot + 1) + Epilogue (2 + 5/slot + 1 + 18/slot + 6) <= 16 + 32*slots.
+-            return 16u + 32u * static_cast<uint32_t>(slots.size());
++            // Init (5/slot + 1) + Epilogue (gen8 wait_rb_done 17 + 2 + 5/slot + 1 + 18/slot + 6) <= 40 + 32*slots.
++            return 40u + 32u * static_cast<uint32_t>(slots.size());
+         }
+     };
+     PassOqState cur_pass_oq{};
+@@ -2770,15 +2783,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (ooff > oq_vis_bytes || oq_vis_bytes - ooff < 8ULL) {
+                                         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                                     }
+-                                    const int32_t ex = cur_pass_oq.find_slot(ooff);
+-                                    if (ex >= 0) {
+-                                        cur_pass_oq.slots[static_cast<size_t>(ex)].mode = om;
+-                                    } else {
+-                                        NmOqSlotDesc sd{};
+-                                        sd.offset = ooff;
+-                                        sd.mode = om;
+-                                        cur_pass_oq.slots.push_back(sd);
+-                                    }
++                                    cur_pass_oq.add_or_update_slot(ooff, om);
+                                 }
+                             }
+                         }
+@@ -3435,6 +3440,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         }
+                         bool gmem_hoisted_wait_fence = false;
+                         bool gmem_hoisted_signal_fence = false;
++                        bool gmem_body_overflow = false;
+                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
+                             const uint16_t op = commands[j].opcode;
+                             if (op == NM_CMD_WAIT_FENCE && commands[j].inline_args[0] == 0ULL &&
+@@ -3448,22 +3454,48 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 continue;
+                             }
+                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
++                            if ((st == NM_EMIT_ERR_OUT_OF_CAPACITY || st == NM_EMIT_ERR_UNSPLITTABLE_PASS) &&
++                                can_fallback_to_sysmem(rp)) {
++                                gmem_body_overflow = true;
++                                break;
++                            }
+                             if (st != NM_EMIT_OK) return st;
+                         }
+-                        if (gmem_pstate.oq_hw_open && gmem_pstate.oq_slot_idx >= 0) {
++                        if (!gmem_body_overflow && gmem_pstate.oq_hw_open && gmem_pstate.oq_slot_idx >= 0) {
+                             const uint64_t close_va = limits.oq_scratch_va +
+                                 static_cast<uint64_t>(gmem_pstate.oq_slot_idx) * 32ULL;
+                             st = emit_oq_end(body_scratch, close_va);
+-                            if (st != NM_EMIT_OK) return st;
+-                            gmem_pstate.oq_hw_open = false;
++                            if ((st == NM_EMIT_ERR_OUT_OF_CAPACITY || st == NM_EMIT_ERR_UNSPLITTABLE_PASS) &&
++                                can_fallback_to_sysmem(rp)) {
++                                gmem_body_overflow = true;
++                            } else if (st != NM_EMIT_OK) {
++                                return st;
++                            } else {
++                                gmem_pstate.oq_hw_open = false;
++                            }
+                         }
+                         // Whether the recorded body so far leaves an SDS draw-state group enabled.
+                         bool body_sds_active = (gmem_pstate.last_sds_va != 0ULL);
+-                        st = body_scratch.end_pass(pass_id);
+-                        if (st != NM_EMIT_OK) return st;
+-                        st = body_scratch.finish(tls_gmem_body_batch);
+-                        if (st != NM_EMIT_OK) return st;
++                        if (!gmem_body_overflow) {
++                            st = body_scratch.end_pass(pass_id);
++                            if ((st == NM_EMIT_ERR_OUT_OF_CAPACITY || st == NM_EMIT_ERR_UNSPLITTABLE_PASS) &&
++                                can_fallback_to_sysmem(rp)) {
++                                gmem_body_overflow = true;
++                            } else if (st != NM_EMIT_OK) {
++                                return st;
++                            }
++                        }
++                        if (!gmem_body_overflow) {
++                            st = body_scratch.finish(tls_gmem_body_batch);
++                            if ((st == NM_EMIT_ERR_OUT_OF_CAPACITY || st == NM_EMIT_ERR_UNSPLITTABLE_PASS) &&
++                                can_fallback_to_sysmem(rp)) {
++                                gmem_body_overflow = true;
++                            } else if (st != NM_EMIT_OK) {
++                                return st;
++                            }
++                        }
+                         SegmentedBatch &body_batch = tls_gmem_body_batch;
++                        if (!gmem_body_overflow) {
+ 
+                         // Deduplicate BO refs & sum relocs across [ci .. end_ci] for exact budgeting.
+                         PassTokenList unique_bos;
+@@ -5246,6 +5278,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             ci = cur_end_ci;
+                             break;
+                         }
++                        } // !gmem_body_overflow
+                         // Large inlined tile replay exceeded max_dwords_per_ib (#214.4): cleanly
+                         // auto-downgrade this DDR-backed render pass to SYSMEM direct rendering.
+                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13681,7 +13681,109 @@ void test_occlusion_queries() {
+                NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+ 
+-    std::printf("PASS: test_occlusion_queries (ZeroOverhead/Counting/Boolean/Reset/Accumulate/GmemMultiBin/Reuse/AutoClose/Negatives)\n");
++    // (e) High-slot UE4 Z-prepass regression: 4,622 boolean OQ slots on 1828x1108 D32S8 TILE6_3
++    //     depth-only pass. 64 KiB scratch (2,048 slots) fails with OUT_OF_CAPACITY; 1 MiB scratch
++    //     (32,768 slots) succeeds cleanly (even when GMEM body_scratch overflows to SYSMEM).
++    {
++        constexpr uint32_t kSlots = 4622u;
++        constexpr uint32_t kW = 1828u;
++        constexpr uint32_t kH = 1108u;
++        NmA740Tiled63Layout d_big{};
++        assert(nm_a740_compute_tiled63_layout(kW, kH, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, &d_big) == NM_EMIT_OK);
++        const uint64_t big_vis_bytes = static_cast<uint64_t>(kSlots) * 8ULL;
++        const uint64_t big_oq_va = 0x0000000108000000ULL;
++        const uint64_t big_oq_bytes = 1024u * 1024u;
++        std::vector<NmResourceDescriptor> big_ress = {
++            make_res(2, NM_RES_TEXTURE_2D, depth_va, d_big.total_bo_bytes, as_gen,
++                     NM_FMT_DEPTH32_FLOAT_STENCIL8, kW, kH, d_big.pixel_pitch, NM_LAYOUT_TILED_6_3),
++            make_res(3, NM_RES_SHADER_BINARY, vs_va, 4096u, as_gen),
++            make_res(4, NM_RES_SHADER_BINARY, fs_va, 4096u, as_gen),
++            make_res(5, NM_RES_BUFFER, vis_va, big_vis_bytes, as_gen),
++        };
++        std::vector<uint8_t> big_pay;
++        NmRenderPassBeginPayload rp{};
++        rp.color_count = 0u;
++        rp.has_depth_stencil = 1u;
++        rp.render_width = kW;
++        rp.render_height = kH;
++        rp.sample_count = 1u;
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++        rp.depth_stencil.va = depth_va;
++        rp.depth_stencil.size_bytes = d_big.total_bo_bytes;
++        rp.depth_stencil.width = kW;
++        rp.depth_stencil.height = kH;
++        rp.depth_stencil.stride_bytes = d_big.pixel_pitch;
++        rp.depth_stencil.array_pitch_bytes = d_big.layer_size;
++        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
++        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++        rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
++        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
++        const uint32_t rp_off = static_cast<uint32_t>(big_pay.size());
++        big_pay.insert(big_pay.end(), reinterpret_cast<const uint8_t *>(&rp),
++                       reinterpret_cast<const uint8_t *>(&rp) + sizeof(rp));
++        uint32_t p_off = 0u, p_sz = 0u;
++        append_pipe(big_pay, false, false, p_off, p_sz);
++        std::vector<NmCommandRecord> cmds;
++        cmds.reserve(kSlots * 3u + 4u);
++        NmCommandRecord bp{};
++        bp.opcode = NM_CMD_BEGIN_PASS;
++        bp.pass_id = 1u;
++        bp.inline_args[0] = 1u;
++        bp.inline_args[3] = vis_va;
++        bp.inline_args[4] = big_vis_bytes;
++        bp.payload_offset = rp_off;
++        bp.payload_bytes = static_cast<uint32_t>(sizeof(rp));
++        bp.resource_start = 0u;
++        bp.resource_count = 1u;
++        cmds.push_back(bp);
++        NmCommandRecord pc{};
++        pc.opcode = NM_CMD_BIND_RENDER_PIPELINE;
++        pc.pass_id = 1u;
++        pc.payload_offset = p_off;
++        pc.payload_bytes = p_sz;
++        pc.resource_start = 1u;
++        pc.resource_count = 2u;
++        cmds.push_back(pc);
++        for (uint32_t k = 0u; k < kSlots; ++k) {
++            NmCommandRecord sc{};
++            sc.opcode = NM_CMD_SET_VISIBILITY_RESULT;
++            sc.pass_id = 1u;
++            sc.inline_args[0] = NM_VISIBILITY_RESULT_BOOLEAN;
++            sc.inline_args[1] = static_cast<uint64_t>(k) * 8ULL;
++            cmds.push_back(sc);
++            NmCommandRecord dr{};
++            dr.opcode = NM_CMD_DRAW_PRIMITIVES;
++            dr.pass_id = 1u;
++            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++            dr.inline_args[1] = (3ULL << 32);
++            dr.inline_args[2] = 1ULL;
++            cmds.push_back(dr);
++        }
++        NmCommandRecord ep{};
++        ep.opcode = NM_CMD_END_PASS;
++        ep.pass_id = 1u;
++        ep.inline_args[0] = 1u;
++        cmds.push_back(ep);
++        auto big_blob = build_batch(as_gen, cmds, big_ress, {}, {}, big_pay);
++        NmPm4EmitConfig big_cfg{1000000u, 65536u, 1048576u, 128u, NM_ADRENO740_CHIP_ID,
++                                NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++        const NmResourceToken big_oq_tok = make_res(998, NM_RES_BUFFER, big_oq_va, big_oq_bytes, as_gen).token;
++        const NmPm4OqConfig small_oq_cfg{oq_scratch_va, 65536u, 0u, oq_tok};
++        const NmPm4OqConfig big_oq_cfg{big_oq_va, static_cast<uint32_t>(big_oq_bytes), 0u, big_oq_tok};
++        NmPm4SegmentedResult r_small{}, r_big{};
++        assert(nm_pm4_a740_emit_batch_inprocess_with_oq(
++                   big_blob.data(), big_blob.size(), as_gen, &big_cfg, &small_oq_cfg, &r_small) ==
++               NM_EMIT_ERR_OUT_OF_CAPACITY);
++        assert(nm_pm4_a740_emit_batch_inprocess_with_oq(
++                   big_blob.data(), big_blob.size(), as_gen, &big_cfg, &big_oq_cfg, &r_big) ==
++               NM_EMIT_OK);
++        const Pm4Stats st_big = scan_res(r_big);
++        assert(st_big.zpass_begin == kSlots && st_big.zpass_end == kSlots);
++        assert(st_big.cond_write5 == kSlots * 2u);
++        nm_pm4_a740_result_free(&r_big);
++    }
++
++    std::printf("PASS: test_occlusion_queries (ZeroOverhead/Counting/Boolean/Reset/Accumulate/GmemMultiBin/Reuse/AutoClose/Negatives/4622Slots)\n");
+ }
+ 
+ // Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12463,9 +12538,10 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+     id _counterInfo;
+     NSMutableArray<NMV2ResidencySet *> *_residencySets;
+     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
+     __weak NMV2CommandBuffer *_lastSurfaceWriter; // ReadWait.h: the last one given a place in the order that writes a surface somebody may read (_queueCond)
+ }
+ - (NMV2TransientBO *)_takeQueueOqScratchBo;
++- (NMV2TransientBO *)_takeQueueOqScratchBoMinBytes:(size_t)minBytes;
+ - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
+ - (void)_purgeQueueOqScratchIdle;
+ @property(copy, nullable) NSString *label;
+@@ -22333,15 +22429,24 @@ - (void)dealloc {
+     [self _prioSyncUnregister:YES];   // WB U7 (no-op without the switch)
+ }
+ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+-- (NMV2TransientBO *)_takeQueueOqScratchBo {
++static constexpr size_t kNMV2OqScratchDefaultBytes = 1024u * 1024u;     // 1 MiB = 32,768 OQ slots
++static constexpr size_t kNMV2OqScratchMaxBytes     = 4u * 1024u * 1024u; // 4 MiB = 131,072 OQ slots
++- (NMV2TransientBO *)_takeQueueOqScratchBoMinBytes:(size_t)minBytes {
++    const size_t rounded = (minBytes > kNMV2OqScratchMaxBytes)
++        ? kNMV2OqScratchMaxBytes
++        : ((minBytes + 65535u) & ~size_t(65535u));
++    const size_t targetBytes = (rounded < kNMV2OqScratchDefaultBytes)
++        ? kNMV2OqScratchDefaultBytes
++        : rounded;
+     NMV2TransientBO *bo = nil;
+     NMV2_LOCK(self) {
+-        while (_queueOqScratchIdle.count > 0) {
+-            NMV2TransientBO *cand = _queueOqScratchIdle.lastObject;
+-            [_queueOqScratchIdle removeLastObject];
++        for (NSInteger i = (NSInteger)_queueOqScratchIdle.count - 1; i >= 0; --i) {
++            NMV2TransientBO *cand = _queueOqScratchIdle[(NSUInteger)i];
+             if (cand && cand->_res.token_id != 0 && cand->_res.gpu_va != 0ULL &&
+-                (cand->_res.gpu_va & 31ULL) == 0ULL) {
++                (cand->_res.gpu_va & 31ULL) == 0ULL &&
++                cand->_res.size_bytes >= targetBytes) {
+                 bo = cand;
++                [_queueOqScratchIdle removeObjectAtIndex:(NSUInteger)i];
+                 break;
+             }
+         }
+@@ -22352,12 +22457,15 @@ - (NMV2TransientBO *)_takeQueueOqScratchBo {
+     // Allocate outside queue lock; non-poolable so CB retirement returns it exclusively via
+     // `_returnQueueOqScratchBo:` only after its GPU fence retires cleanly (never shared between
+     // concurrently in-flight CBs, so a timed-out/quarantined CB can never poison a sibling CB).
+-    NMV2TransientBO *fresh = nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, 64u * 1024u, NO);
++    NMV2TransientBO *fresh = nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, targetBytes, NO);
+     if (!fresh || fresh->_res.token_id == 0 || fresh->_res.gpu_va == 0ULL || (fresh->_res.gpu_va & 31ULL) != 0ULL) {
+         return nil;
+     }
+     return fresh;
+ }
++- (NMV2TransientBO *)_takeQueueOqScratchBo {
++    return [self _takeQueueOqScratchBoMinBytes:kNMV2OqScratchDefaultBytes];
++}
+ - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo {
+     if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
+         return;
+@@ -23760,13 +23872,28 @@ - (BOOL)_sealCurrentBatchSegment {
+     _curBatchHasGpuBufferWrite = NO;
+     return YES;
+ }
+-- (NMV2TransientBO *)_ensureOqScratchBo {
+-    if (_oqScratchBo && _oqScratchBo->_res.token_id != 0 && _oqScratchBo->_res.gpu_va != 0ULL) {
++- (NMV2TransientBO *)_ensureOqScratchBoMinBytes:(size_t)minBytes {
++    const size_t rounded = (minBytes > kNMV2OqScratchMaxBytes)
++        ? kNMV2OqScratchMaxBytes
++        : ((minBytes + 65535u) & ~size_t(65535u));
++    const size_t targetBytes = (rounded < kNMV2OqScratchDefaultBytes)
++        ? kNMV2OqScratchDefaultBytes
++        : rounded;
++    if (_oqScratchBo && _oqScratchBo->_res.token_id != 0 && _oqScratchBo->_res.gpu_va != 0ULL &&
++        _oqScratchBo->_res.size_bytes >= targetBytes) {
+         return _oqScratchBo;
+     }
++    // FFI requires a single oq_scratch VA/size per sealed batch (lib.rs:5126). If growing an
++    // existing CB scratch BO after GPU commands were recorded, seal the prior segment first;
++    // the smaller BO stays retained in `_retainedObjects` until CB retirement.
++    if (_oqScratchBo && _hasGpuCommands) {
++        if (![self _sealCurrentBatchSegment]) {
++            return nil;
++        }
++    }
+     NMV2TransientBO *bo = _queue
+-        ? [_queue _takeQueueOqScratchBo]
+-        : nm_v2_alloc_pooled_staging_bo(_device, nullptr, 0, 64u * 1024u, NO);
++        ? [_queue _takeQueueOqScratchBoMinBytes:targetBytes]
++        : nm_v2_alloc_transient_bo_ex(_device, NM_RES_BUFFER, nullptr, 0, targetBytes, NO);
+     if (!bo || bo->_res.token_id == 0 || bo->_res.gpu_va == 0ULL || (bo->_res.gpu_va & 31ULL) != 0ULL) {
+         return nil;
+     }
+@@ -23774,6 +23901,9 @@ - (NMV2TransientBO *)_ensureOqScratchBo {
+     _oqScratchBo = bo;
+     return bo;
+ }
++- (NMV2TransientBO *)_ensureOqScratchBo {
++    return [self _ensureOqScratchBoMinBytes:kNMV2OqScratchDefaultBytes];
++}
+ // #510 P1 #2/#3/#4/#5/#12: Atomic 3-phase command access recorder.
+ // Phase 0: Reject faulted shadow roots or quarantined physical ranges.
+ // Phase 1: Reject intra-command overlapping (shadow, direct) conflicts when either side writes.
+@@ -27440,7 +27626,12 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+                 return nil;
+             }
+         }
+-        NMV2TransientBO *oqBo = [self _ensureOqScratchBo];
++        const uint64_t visLen = (uint64_t)vb->_length;
++        const size_t needOqBytes = (visLen > (kNMV2OqScratchMaxBytes / 4u))
++            ? kNMV2OqScratchMaxBytes
++            : std::max<size_t>(kNMV2OqScratchDefaultBytes,
++                               static_cast<size_t>(((visLen * 4u) + 65535ULL) & ~65535ULL));
++        NMV2TransientBO *oqBo = [self _ensureOqScratchBoMinBytes:needOqBytes];
+         if (!oqBo) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate occlusion query scratch BO");

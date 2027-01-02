@@ -1,0 +1,172 @@
+Baldur: allow readonly constant-slot SSBO preamble speculation in ir3
+
+Mark readonly, reorderable load_ssbo intrinsics backed by a direct
+constant bindless_resource_ir3 slot (< 31) and constant offset with
+ACCESS_CAN_SPECULATE when bindless_safe is off so ir3 can hoist them
+into the preamble. Harden both compute and graphics bindless pools by
+populating unbound reflected direct buffer slots (< 31) with legal
+zero-element descriptors via nm_v2_t1_null_tex_desc().
+
+Kill switch: NATIVE_METAL_DISABLE_SSBO_PREAMBLE=1.
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -238,6 +238,48 @@ void peel_global_const_offset(nir_shader *nir) {
+ // A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+ // (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+ // into the preamble and use isam.v for the rest.
++bool ssbo_preamble_speculate_enabled() {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_SSBO_PREAMBLE");
++        return !(e && e[0] == '1');
++    }();
++    return s_enable && !nm_air::bindless_safe_on();
++}
++
++// Allow ir3_nir_opt_preamble to hoist direct constant-slot readonly load_ssbo calls with
++// compile-time constant offsets out of branches into the preamble (and thus into cN const regs).
++// Safe on A840/A740 when bound slots are hardware-bounds-checked FMT6_16_UINT buffers and unbound
++// reflected buffer slots (< 31) hold legal zero-element descriptors.
++void mark_speculatable_readonly_ssbo(nir_shader *nir) {
++    if (!ssbo_preamble_speculate_enabled()) return;
++    nir_foreach_function_impl (impl, nir) {
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
++                const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
++                if ((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) !=
++                    (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
++                    continue;
++                }
++                if (acc & ACCESS_CAN_SPECULATE) continue;
++                if (!intr->src[0].ssa || !intr->src[1].ssa) continue;
++                if (!nir_src_is_const(intr->src[1])) continue;
++                nir_instr *rsrc_ins = nir_def_instr(intr->src[0].ssa);
++                if (!rsrc_ins || rsrc_ins->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *rsrc = nir_instr_as_intrinsic(rsrc_ins);
++                if (rsrc->intrinsic != nir_intrinsic_bindless_resource_ir3) continue;
++                if (!nir_src_is_const(rsrc->src[0])) continue;
++                const uint32_t slot = static_cast<uint32_t>(nir_src_as_uint(rsrc->src[0]));
++                if (slot >= 31u) continue;
++                nir_intrinsic_set_access(
++                    intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
++            }
++        }
++    }
++}
++
+ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+@@ -257,6 +299,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+                     case nir_intrinsic_bindless_image_store:
+                     case nir_intrinsic_bindless_image_atomic:
+                     case nir_intrinsic_bindless_image_atomic_swap:
++                        mark_speculatable_readonly_ssbo(nir);
+                         return;
+                     default:
+                         break;
+@@ -277,6 +320,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+             }
+         }
+     }
++    mark_speculatable_readonly_ssbo(nir);
+ }
+ 
+ bool count_ssa_def_cb(nir_def *def, void *state) {
+@@ -1015,6 +1059,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     }
+     if (needs_place(kLargeOptimizedInstrs)) return res;
+     lower_ssbo_sub16_and_unaligned(nir);
++    mark_speculatable_readonly_ssbo(nir);
+     mark_nonuniform_bindless_accesses(nir);
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir post-frontend");
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30839,6 +31059,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             heapWrites.push_back(isWrite);
+         };
+ 
++        uint32_t csWrittenBufMask = 0u;
+         uint32_t bm = activeBufMask;
+         while (bm != 0u) {
+             const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+@@ -30879,6 +31100,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                         }
+                         return;
+                     }
++                    csWrittenBufMask |= (1u << slot);
+                 }
+                 pushRef(boundRes, effWrite);
+                 _cachedCsBoundIds[boundCount] = boundRes.token_id;
+@@ -30944,6 +31166,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                         }
+                         return;
+                     }
++                    csWrittenBufMask |= (1u << slot);
+                 }
+                 pushRef(boundTbRes, tbWrite);
+                 _cachedCsBoundIds[boundCount] = boundTbRes.token_id;
+@@ -30969,6 +31192,18 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+             }
+         }
++        if (_pipeline->_hasBindingReflection) {
++            const size_t csSliceSlots = csPoolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
++            uint32_t uninitCsBuf = (csReflBufMask & ((1u << 31u) - 1u)) & ~csWrittenBufMask;
++            while (uninitCsBuf != 0u) {
++                const uint32_t slot = (uint32_t)__builtin_ctz(uninitCsBuf);
++                uninitCsBuf &= (uninitCsBuf - 1u);
++                const uint32_t slotIdx = NM_A740_SLOT_BUFFER_BASE + slot;
++                if ((size_t)slotIdx < csSliceSlots) {
++                    nm_v2_t1_null_tex_desc(slotPtr(slotIdx));
++                }
++            }
++        }
+         _cachedCsBoundCount = boundCount;
+         _cachedCsPushConstBytes = pushConstBytes;
+ 
+@@ -33136,16 +33371,31 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                     markWritten(is.slot);
+                 }
+             }
+-            if (!zeroInitFull) {
++            {
+                 const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+-                for (uint32_t w = 0u; w < 4u; ++w) {
+-                    uint64_t uninit = reflSlotMask[w] & ~writtenSlotMask[w];
+-                    while (uninit != 0ULL) {
+-                        const uint32_t b = (uint32_t)__builtin_ctzll(uninit);
+-                        uninit &= (uninit - 1ULL);
+-                        const uint32_t slotIdx = (w << 6u) | b;
+-                        if ((size_t)slotIdx < totalSliceSlots) {
+-                            memset(slotPtr(slotIdx), 0, NM_A740_BINDLESS_DESC_BYTES);
++                // Always fill unbound reflected direct buffer slots (< 31) with a legal zero-element
++                // buffer descriptor so speculative readonly isam.v.base1 can never read all-zero memory.
++                if (hasRefl && hasReflSlotMask && reflSlotMask) {
++                    uint64_t uninitBuf = (reflSlotMask[0] & ((1ULL << 31u) - 1ULL)) & ~writtenSlotMask[0];
++                    while (uninitBuf != 0ULL) {
++                        const uint32_t b = (uint32_t)__builtin_ctzll(uninitBuf);
++                        uninitBuf &= (uninitBuf - 1ULL);
++                        if ((size_t)b < totalSliceSlots) {
++                            nm_v2_t1_null_tex_desc(slotPtr(b));
++                            markWritten(b);
++                        }
++                    }
++                }
++                if (!zeroInitFull) {
++                    for (uint32_t w = 0u; w < 4u; ++w) {
++                        uint64_t uninit = reflSlotMask[w] & ~writtenSlotMask[w];
++                        while (uninit != 0ULL) {
++                            const uint32_t b = (uint32_t)__builtin_ctzll(uninit);
++                            uninit &= (uninit - 1ULL);
++                            const uint32_t slotIdx = (w << 6u) | b;
++                            if ((size_t)slotIdx < totalSliceSlots) {
++                                memset(slotPtr(slotIdx), 0, NM_A740_BINDLESS_DESC_BYTES);
++                            }
+                         }
+                     }
+                 }

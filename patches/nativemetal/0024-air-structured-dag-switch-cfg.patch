@@ -1,0 +1,775 @@
+Baldur: emit structured DAG if/else and switch CFG in air-to-nir
+
+Avoid basic-block duplication and global pc-dispatch loops for acyclic
+and reducible supernode DAGs in air_to_nir::emit_region() by computing
+Cooper-Harvey-Kennedy immediate post-dominators and emitting structured
+if/else and switch regions, with localized pc fallback up to ipdom and
+branch-scoped constant-phi snapshot/restore.
+
+Kill switch: NATIVE_METAL_DISABLE_STRUCTURED_CFG=1.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -10724,11 +10724,15 @@ private:
+         //  - loop_hdr != UINT32_MAX: structured natural loop L(loop_hdr) with members *loop_members
+         //    (backedge -> loop_hdr emits continue; exit outside *loop_members emits break!)
+         //  - irr_loop_mode == true: localized irreducible PC-dispatch nir_loop (exit breaks loop)
++        //  - When out_term != nullptr, stops just before the terminator and hands back
++        //    the terminator instruction + block value map for structured CFG emission.
+         auto emit_block = [&](uint32_t bi,
+                               bool dag_mode,
+                               uint32_t loop_hdr,
+                               const std::unordered_set<uint32_t> *loop_members,
+-                              bool irr_loop_mode) -> bool {
++                              bool irr_loop_mode,
++                              const AirInst **out_term = nullptr,
++                              std::unordered_map<uint32_t, AirVal> *out_bb_vals = nullptr) -> bool {
+             // Start block local value map from root args + hoisted allocas + ONLY live spills/PHIs for `bi`.
+             std::unordered_map<uint32_t, AirVal> bb_vals = vals;
+             if (dag_mode) {
+@@ -10809,6 +10813,14 @@ private:
+                 if (inst.kind == InstKind::Phi) continue;
+                 if (bi == 0 && hoisted_allocas.count(inst.value_id)) continue;
+ 
++                if (out_term &&
++                    (inst.kind == InstKind::Ret || inst.kind == InstKind::Unreachable ||
++                     inst.kind == InstKind::Br || inst.kind == InstKind::Switch)) {
++                    *out_term = &inst;
++                    if (out_bb_vals) *out_bb_vals = std::move(bb_vals);
++                    return true;
++                }
++
+                 if (inst.kind == InstKind::Ret) {
+                     if (!inst.operands.empty()) {
+                         AirVal rv = get_val(fn, bb_vals, inst.operands[0]);
+@@ -10948,26 +10960,599 @@ private:
+                 }
+             }
+             if (!terminated) {
++                if (out_term) {
++                    *out_term = nullptr;
++                    if (out_bb_vals) *out_bb_vals = std::move(bb_vals);
++                    return true;
++                }
+                 emit_exit();
+             }
+             return true;
+         };
+ 
++        static const bool s_disable_structured_cfg = []() {
++            const char *e = std::getenv("NATIVE_METAL_DISABLE_STRUCTURED_CFG");
++            return e && e[0] == '1';
++        }();
++
++        // Post-dominator structured DAG emitter (zero code duplication, zero pc_var on
++        // structured edges; localized pc_var fallback only for non-disjoint / multi-exit
++        // sub-regions up to the enclosing post-dominator merge).
++        auto emit_dag_structured = [&](uint32_t num_nodes,
++                                       uint32_t entry_node,
++                                       const std::vector<uint32_t> &dag_topo,
++                                       const std::vector<std::vector<uint32_t>> &dag_succs,
++                                       const std::vector<uint32_t> &node_entry_bb,
++                                       const std::vector<uint8_t> &node_is_loop,
++                                       const std::vector<uint8_t> &node_has_exit,
++                                       bool dag_mode,
++                                       uint32_t loop_hdr,
++                                       const std::unordered_set<uint32_t> *loop_members,
++                                       const std::function<int32_t(uint32_t)> &bb_to_node,
++                                       const std::function<bool(uint32_t)> &emit_loop_supernode,
++                                       const std::function<int32_t(uint32_t)> &unique_loop_exit_node) -> bool {
++            const uint32_t EXIT = num_nodes;
++            const uint32_t total = num_nodes + 1u;
++
++            // Build predecessors within DAG.
++            std::vector<std::vector<uint32_t>> dag_preds(num_nodes);
++            for (uint32_t u = 0; u < num_nodes; ++u) {
++                for (uint32_t v : dag_succs[u]) {
++                    if (v < num_nodes) dag_preds[v].push_back(u);
++                }
++            }
++
++            // Compute exact immediate post-dominators in a single reverse-topological pass.
++            std::vector<uint32_t> rev_idx(total, 0u);
++            for (size_t k = 0; k < dag_topo.size(); ++k) {
++                rev_idx[dag_topo[dag_topo.size() - 1u - k]] = static_cast<uint32_t>(k + 1u);
++            }
++            std::vector<uint32_t> ipdom(total, EXIT);
++            auto intersect = [&](uint32_t a, uint32_t b) -> uint32_t {
++                while (a != b) {
++                    if (rev_idx[a] > rev_idx[b]) a = ipdom[a];
++                    else if (rev_idx[b] > rev_idx[a]) b = ipdom[b];
++                    else return EXIT;
++                }
++                return a;
++            };
++            for (auto it = dag_topo.rbegin(); it != dag_topo.rend(); ++it) {
++                const uint32_t u = *it;
++                bool has_any = false;
++                uint32_t cur = EXIT;
++                auto add_succ = [&](uint32_t s) {
++                    if (!has_any) {
++                        cur = s;
++                        has_any = true;
++                    } else {
++                        cur = intersect(cur, s);
++                    }
++                };
++                if (node_has_exit[u]) add_succ(EXIT);
++                for (uint32_t v : dag_succs[u]) {
++                    if (v < num_nodes) add_succ(v);
++                }
++                ipdom[u] = has_any ? cur : EXIT;
++            }
++
++            auto collect_reach_before = [&](uint32_t start, uint32_t stop,
++                                            std::unordered_set<uint32_t> &out) {
++                if (start >= num_nodes || start == stop) return;
++                std::vector<uint32_t> stk;
++                if (out.insert(start).second) stk.push_back(start);
++                while (!stk.empty()) {
++                    const uint32_t x = stk.back();
++                    stk.pop_back();
++                    for (uint32_t y : dag_succs[x]) {
++                        if (y < num_nodes && y != stop && out.insert(y).second) {
++                            stk.push_back(y);
++                        }
++                    }
++                }
++            };
++
++            std::vector<uint8_t> emitted(num_nodes, 0u);
++            auto region_is_closed = [&](const std::unordered_set<uint32_t> &S,
++                                        uint32_t entry_u) -> bool {
++                for (uint32_t x : S) {
++                    if (emitted[x]) return false;
++                    for (uint32_t p : dag_preds[x]) {
++                        if (p != entry_u && !S.count(p)) return false;
++                    }
++                }
++                return true;
++            };
++
++            auto emit_node_exit = [&]() {
++                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
++                if (loop_hdr != UINT32_MAX) {
++                    nir_jump(&b_, nir_jump_break);
++                }
++            };
++
++            auto emit_structured_edge_pc = [&](uint32_t from_bb, uint32_t target_bb,
++                                               const std::unordered_map<uint32_t, AirVal> &bvals,
++                                               bool track_const) -> bool {
++                if (!emit_edge_copies(from_bb, target_bb, bvals, track_const)) return false;
++                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target_bb)), 1);
++                if (loop_hdr != UINT32_MAX && loop_members && !loop_members->count(target_bb)) {
++                    nir_jump(&b_, nir_jump_break);
++                }
++                return true;
++            };
++
++            auto emit_term_pc = [&](uint32_t bi, const AirInst &term,
++                                    const std::unordered_map<uint32_t, AirVal> &bvals) -> bool {
++                if (term.kind == InstKind::Ret || term.kind == InstKind::Unreachable) {
++                    if (term.kind == InstKind::Ret && !term.operands.empty()) {
++                        AirVal rv = get_val(fn, bvals, term.operands[0]);
++                        if (has_ret_slot) {
++                            if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
++                        } else {
++                            out_ret = std::move(rv);
++                        }
++                    }
++                    emit_node_exit();
++                    return true;
++                }
++                if (term.kind == InstKind::Br) {
++                    if (!term.br_is_cond) {
++                        if (term.br_true_bb < nbb) {
++                            live_bb[term.br_true_bb] = 1;
++                            if (bb_is_dynamic[bi]) bb_is_dynamic[term.br_true_bb] = 1;
++                        }
++                        return emit_structured_edge_pc(bi, term.br_true_bb, bvals, dag_mode);
++                    }
++                    AirVal cond = get_val(fn, bvals, term.br_cond_val);
++                    nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
++                    bool cc = false;
++                    bool have_cc = eval_const_bool(c1, cc);
++                    if (!have_cc && sccp_converged) {
++                        const SccpVal scv = get_sccp_val(term.br_cond_val);
++                        if (scv.kind == SccpKind::Const) { cc = (scv.val & 1u) != 0; have_cc = true; }
++                    }
++                    if (have_cc) {
++                        const uint32_t tbb = cc ? term.br_true_bb : term.br_false_bb;
++                        if (tbb < nbb) {
++                            live_bb[tbb] = 1;
++                            if (bb_is_dynamic[bi]) bb_is_dynamic[tbb] = 1;
++                        }
++                        return emit_structured_edge_pc(bi, tbb, bvals, dag_mode);
++                    }
++                    if (term.br_true_bb < nbb) { live_bb[term.br_true_bb] = 1; bb_is_dynamic[term.br_true_bb] = 1; }
++                    if (term.br_false_bb < nbb) { live_bb[term.br_false_bb] = 1; bb_is_dynamic[term.br_false_bb] = 1; }
++                    nir_if *bif = nir_push_if(&b_, c1);
++                    bool ok = emit_structured_edge_pc(bi, term.br_true_bb, bvals, dag_mode);
++                    nir_push_else(&b_, bif);
++                    if (ok) ok = emit_structured_edge_pc(bi, term.br_false_bb, bvals, dag_mode);
++                    nir_pop_if(&b_, bif);
++                    return ok;
++                }
++                if (term.kind == InstKind::Switch) {
++                    AirVal sv = get_val(fn, bvals, term.operands[0]);
++                    nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
++                    uint64_t const_sv = 0;
++                    bool have_csv = eval_const_u64(sval, const_sv);
++                    if (!have_csv && sccp_converged && !term.operands.empty()) {
++                        const SccpVal ssv = get_sccp_val(term.operands[0]);
++                        if (ssv.kind == SccpKind::Const) { const_sv = ssv.val; have_csv = true; }
++                    }
++                    if (have_csv) {
++                        uint32_t tbb = term.br_false_bb;
++                        const uint64_t sm = mask_for_bits(sval->bit_size);
++                        for (const auto &sc : term.sw_cases) {
++                            if ((sc.val & sm) == (const_sv & sm)) { tbb = sc.bb_idx; break; }
++                        }
++                        if (tbb < nbb) {
++                            live_bb[tbb] = 1;
++                            if (bb_is_dynamic[bi]) bb_is_dynamic[tbb] = 1;
++                        }
++                        return emit_structured_edge_pc(bi, tbb, bvals, dag_mode);
++                    }
++                    std::vector<nir_if *> sw_ifs;
++                    bool ok = true;
++                    for (const auto &sc : term.sw_cases) {
++                        if (sc.bb_idx < nbb) { live_bb[sc.bb_idx] = 1; bb_is_dynamic[sc.bb_idx] = 1; }
++                        nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
++                        sw_ifs.push_back(sif);
++                        if (ok) ok = emit_structured_edge_pc(bi, sc.bb_idx, bvals, dag_mode);
++                        nir_push_else(&b_, sif);
++                    }
++                    if (term.br_false_bb < nbb) { live_bb[term.br_false_bb] = 1; bb_is_dynamic[term.br_false_bb] = 1; }
++                    if (ok) ok = emit_structured_edge_pc(bi, term.br_false_bb, bvals, dag_mode);
++                    for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) nir_pop_if(&b_, *it);
++                    return ok;
++                }
++                return true;
++            };
++
++            auto emit_localized_pc = [&](uint32_t entry_u, uint32_t stop_node,
++                                         uint32_t &out_resume) -> bool {
++                uint32_t m = ipdom[entry_u];
++                while (m != stop_node && m != EXIT) {
++                    std::unordered_set<uint32_t> S;
++                    for (uint32_t s : dag_succs[entry_u]) {
++                        if (s < num_nodes && s != m) collect_reach_before(s, m, S);
++                    }
++                    if (region_is_closed(S, entry_u)) break;
++                    m = ipdom[m];
++                }
++                std::unordered_set<uint32_t> S;
++                for (uint32_t s : dag_succs[entry_u]) {
++                    if (s < num_nodes && s != m) collect_reach_before(s, m, S);
++                }
++                for (uint32_t x : dag_topo) {
++                    if (!S.count(x) || emitted[x]) continue;
++                    const uint32_t xbb = node_entry_bb[x];
++                    if (!live_bb[xbb]) continue;
++                    emitted[x] = 1u;
++                    auto saved_xbb = xbb_const_scalar;
++                    auto saved_fcp = finalized_const_phis;
++                    const bool dyn = bb_is_dynamic[xbb] != 0;
++                    if (dyn) ++dynamic_cf_depth_;
++                    bool ok = true;
++                    if (node_is_loop[x]) {
++                        nir_if *gif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(xbb)));
++                        ok = emit_loop_supernode(x);
++                        nir_pop_if(&b_, gif);
++                    } else {
++                        nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(xbb)));
++                        ok = emit_block(xbb, dag_mode, loop_hdr, loop_members, false);
++                        nir_pop_if(&b_, nif);
++                    }
++                    if (dyn) --dynamic_cf_depth_;
++                    xbb_const_scalar = std::move(saved_xbb);
++                    finalized_const_phis = std::move(saved_fcp);
++                    if (!ok) return false;
++                }
++                out_resume = m;
++                return true;
++            };
++
++            std::function<bool(uint32_t, uint32_t)> run = [&](uint32_t start_u, uint32_t stop_node) -> bool {
++                uint32_t u = start_u;
++                while (u < num_nodes && u != stop_node) {
++                    if (emitted[u]) break;
++                    const uint32_t bi = node_entry_bb[u];
++                    if (!live_bb[bi]) break;
++                    emitted[u] = 1u;
++
++                    if (node_is_loop[u]) {
++                        if (!emit_loop_supernode(u)) return false;
++                        const int32_t ex = unique_loop_exit_node(u);
++                        if (ex >= 0) {
++                            const uint32_t ex_u = static_cast<uint32_t>(ex);
++                            if (ex_u == stop_node || ex_u >= num_nodes) break;
++                            // Ensure ex_u has no other un-emitted predecessors before entering directly
++                            bool only_from_u = true;
++                            for (uint32_t p : dag_preds[ex_u]) {
++                                if (p != u && !emitted[p]) { only_from_u = false; break; }
++                            }
++                            if (only_from_u) {
++                                u = ex_u;
++                                continue;
++                            }
++                        }
++                        uint32_t resume = EXIT;
++                        if (!emit_localized_pc(u, stop_node, resume)) return false;
++                        u = resume;
++                        continue;
++                    }
++
++                    const AirInst *term = nullptr;
++                    std::unordered_map<uint32_t, AirVal> bvals;
++                    if (!emit_block(bi, dag_mode, loop_hdr, loop_members, false, &term, &bvals)) {
++                        return false;
++                    }
++                    if (!term || term->kind == InstKind::Ret || term->kind == InstKind::Unreachable) {
++                        if (term && term->kind == InstKind::Ret && !term->operands.empty()) {
++                            AirVal rv = get_val(fn, bvals, term->operands[0]);
++                            if (has_ret_slot) {
++                                if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
++                            } else {
++                                out_ret = std::move(rv);
++                            }
++                        }
++                        emit_node_exit();
++                        break;
++                    }
++
++                    auto follow_single = [&](uint32_t target_bb, uint32_t &next_u, bool &done) -> bool {
++                        done = false;
++                        if (target_bb < nbb) {
++                            live_bb[target_bb] = 1;
++                            if (bb_is_dynamic[bi]) bb_is_dynamic[target_bb] = 1;
++                        }
++                        if (!emit_edge_copies(bi, target_bb, bvals, dag_mode)) return false;
++                        if (loop_hdr != UINT32_MAX && target_bb == loop_hdr) {
++                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target_bb)), 1);
++                            done = true;
++                            return true;
++                        }
++                        if (loop_hdr != UINT32_MAX && loop_members && !loop_members->count(target_bb)) {
++                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target_bb)), 1);
++                            nir_jump(&b_, nir_jump_break);
++                            done = true;
++                            return true;
++                        }
++                        const int32_t tn = bb_to_node(target_bb);
++                        if (tn < 0 || static_cast<uint32_t>(tn) == stop_node || static_cast<uint32_t>(tn) >= num_nodes) {
++                            done = true;
++                            return true;
++                        }
++                        next_u = static_cast<uint32_t>(tn);
++                        return true;
++                    };
++
++                    if (term->kind == InstKind::Br) {
++                        if (!term->br_is_cond) {
++                            uint32_t next_u = EXIT;
++                            bool done = false;
++                            if (!follow_single(term->br_true_bb, next_u, done)) return false;
++                            if (done) break;
++                            u = next_u;
++                            continue;
++                        }
++                        AirVal cond = get_val(fn, bvals, term->br_cond_val);
++                        nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
++                        bool cc = false;
++                        bool have_cc = eval_const_bool(c1, cc);
++                        if (!have_cc && sccp_converged) {
++                            const SccpVal scv = get_sccp_val(term->br_cond_val);
++                            if (scv.kind == SccpKind::Const) { cc = (scv.val & 1u) != 0; have_cc = true; }
++                        }
++                        if (have_cc) {
++                            uint32_t next_u = EXIT;
++                            bool done = false;
++                            if (!follow_single(cc ? term->br_true_bb : term->br_false_bb, next_u, done)) return false;
++                            if (done) break;
++                            u = next_u;
++                            continue;
++                        }
++                        if (term->br_true_bb == term->br_false_bb) {
++                            uint32_t next_u = EXIT;
++                            bool done = false;
++                            if (!follow_single(term->br_true_bb, next_u, done)) return false;
++                            if (done) break;
++                            u = next_u;
++                            continue;
++                        }
++
++                        const int32_t tn_i = (loop_hdr != UINT32_MAX &&
++                                              (term->br_true_bb == loop_hdr ||
++                                               (loop_members && !loop_members->count(term->br_true_bb))))
++                                                 ? -1
++                                                 : bb_to_node(term->br_true_bb);
++                        const int32_t fn_i = (loop_hdr != UINT32_MAX &&
++                                              (term->br_false_bb == loop_hdr ||
++                                               (loop_members && !loop_members->count(term->br_false_bb))))
++                                                 ? -1
++                                                 : bb_to_node(term->br_false_bb);
++                        const uint32_t t_n = (tn_i >= 0) ? static_cast<uint32_t>(tn_i) : EXIT;
++                        const uint32_t f_n = (fn_i >= 0) ? static_cast<uint32_t>(fn_i) : EXIT;
++                        uint32_t m = ipdom[u];
++                        if (m == EXIT && stop_node != EXIT) m = stop_node;
++
++                        std::unordered_set<uint32_t> reach_t, reach_f;
++                        if (t_n < num_nodes && t_n != m) collect_reach_before(t_n, m, reach_t);
++                        if (f_n < num_nodes && f_n != m) collect_reach_before(f_n, m, reach_f);
++
++                        bool disjoint = true;
++                        for (uint32_t x : reach_t) {
++                            if (reach_f.count(x)) { disjoint = false; break; }
++                        }
++                        if (disjoint) {
++                            std::unordered_set<uint32_t> union_tf = reach_t;
++                            union_tf.insert(reach_f.begin(), reach_f.end());
++                            // Check if any predecessor outside u/S enters S
++                            if (region_is_closed(union_tf, u)) {
++                                if (term->br_true_bb < nbb) { live_bb[term->br_true_bb] = 1; bb_is_dynamic[term->br_true_bb] = 1; }
++                                if (term->br_false_bb < nbb) { live_bb[term->br_false_bb] = 1; bb_is_dynamic[term->br_false_bb] = 1; }
++                                auto saved_xbb = xbb_const_scalar;
++                                auto saved_fcp = finalized_const_phis;
++                                nir_if *bif = nir_push_if(&b_, c1);
++                                ++dynamic_cf_depth_;
++                                bool ok = true;
++                                {
++                                    uint32_t next_u = EXIT;
++                                    bool done = false;
++                                    ok = follow_single(term->br_true_bb, next_u, done);
++                                    if (ok && !done && next_u < num_nodes && next_u != m) {
++                                        ok = run(next_u, m);
++                                    }
++                                }
++                                --dynamic_cf_depth_;
++                                xbb_const_scalar = saved_xbb;
++                                finalized_const_phis = saved_fcp;
++                                nir_push_else(&b_, bif);
++                                ++dynamic_cf_depth_;
++                                if (ok) {
++                                    uint32_t next_u = EXIT;
++                                    bool done = false;
++                                    ok = follow_single(term->br_false_bb, next_u, done);
++                                    if (ok && !done && next_u < num_nodes && next_u != m) {
++                                        ok = run(next_u, m);
++                                    }
++                                }
++                                --dynamic_cf_depth_;
++                                nir_pop_if(&b_, bif);
++                                xbb_const_scalar = std::move(saved_xbb);
++                                finalized_const_phis = std::move(saved_fcp);
++                                if (!ok) return false;
++                                u = m;
++                                continue;
++                            }
++                        }
++
++                        // Localized fallback for non-disjoint / non-closed sub-region up to ipdom.
++                        if (!emit_term_pc(bi, *term, bvals)) return false;
++                        uint32_t resume = EXIT;
++                        if (!emit_localized_pc(u, stop_node, resume)) return false;
++                        u = resume;
++                        continue;
++                    }
++
++                    if (term->kind == InstKind::Switch) {
++                        AirVal sv = get_val(fn, bvals, term->operands[0]);
++                        nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
++                        uint64_t const_sv = 0;
++                        bool have_csv = eval_const_u64(sval, const_sv);
++                        if (!have_csv && sccp_converged && !term->operands.empty()) {
++                            const SccpVal ssv = get_sccp_val(term->operands[0]);
++                            if (ssv.kind == SccpKind::Const) { const_sv = ssv.val; have_csv = true; }
++                        }
++                        if (have_csv) {
++                            uint32_t tbb = term->br_false_bb;
++                            const uint64_t sm = mask_for_bits(sval->bit_size);
++                            for (const auto &sc : term->sw_cases) {
++                                if ((sc.val & sm) == (const_sv & sm)) { tbb = sc.bb_idx; break; }
++                            }
++                            uint32_t next_u = EXIT;
++                            bool done = false;
++                            if (!follow_single(tbb, next_u, done)) return false;
++                            if (done) break;
++                            u = next_u;
++                            continue;
++                        }
++                        // Structured Switch emission when distinct target subgraphs up to m are pairwise disjoint & closed.
++                        uint32_t m = ipdom[u];
++                        if (m == EXIT && stop_node != EXIT) m = stop_node;
++                        const uint32_t def_bb = term->br_false_bb;
++                        std::vector<uint32_t> group_bbs;
++                        std::vector<std::vector<uint64_t>> group_vals;
++                        std::unordered_map<uint32_t, size_t> bb_to_group;
++                        for (const auto &sc : term->sw_cases) {
++                            if (sc.bb_idx == def_bb) continue;
++                            auto git = bb_to_group.find(sc.bb_idx);
++                            if (git == bb_to_group.end()) {
++                                bb_to_group[sc.bb_idx] = group_bbs.size();
++                                group_bbs.push_back(sc.bb_idx);
++                                group_vals.push_back({sc.val});
++                            } else {
++                                group_vals[git->second].push_back(sc.val);
++                            }
++                        }
++                        if (!group_bbs.empty() && group_bbs.size() <= 16u) {
++                            auto map_target = [&](uint32_t tbb) -> uint32_t {
++                                if (loop_hdr != UINT32_MAX &&
++                                    (tbb == loop_hdr || (loop_members && !loop_members->count(tbb)))) {
++                                    return EXIT;
++                                }
++                                const int32_t ti = bb_to_node(tbb);
++                                return (ti >= 0) ? static_cast<uint32_t>(ti) : EXIT;
++                            };
++                            std::unordered_set<uint32_t> union_all;
++                            bool disjoint = true;
++                            for (size_t gi = 0; gi < group_bbs.size() && disjoint; ++gi) {
++                                std::unordered_set<uint32_t> rg;
++                                const uint32_t gn = map_target(group_bbs[gi]);
++                                if (gn < num_nodes && gn != m) collect_reach_before(gn, m, rg);
++                                for (uint32_t x : rg) {
++                                    if (!union_all.insert(x).second) { disjoint = false; break; }
++                                }
++                            }
++                            if (disjoint) {
++                                std::unordered_set<uint32_t> rg_def;
++                                const uint32_t dn = map_target(def_bb);
++                                if (dn < num_nodes && dn != m) collect_reach_before(dn, m, rg_def);
++                                for (uint32_t x : rg_def) {
++                                    if (!union_all.insert(x).second) { disjoint = false; break; }
++                                }
++                            }
++                            if (disjoint && region_is_closed(union_all, u)) {
++                                auto saved_xbb = xbb_const_scalar;
++                                auto saved_fcp = finalized_const_phis;
++                                std::vector<nir_if *> sw_ifs;
++                                bool ok = true;
++                                for (size_t gi = 0; gi < group_bbs.size(); ++gi) {
++                                    const uint32_t tbb = group_bbs[gi];
++                                    if (tbb < nbb) { live_bb[tbb] = 1; bb_is_dynamic[tbb] = 1; }
++                                    nir_def *cond = nullptr;
++                                    for (uint64_t cv : group_vals[gi]) {
++                                        nir_def *eq = nir_ieq_imm(&b_, sval, static_cast<int64_t>(cv));
++                                        cond = cond ? nir_ior(&b_, cond, eq) : eq;
++                                    }
++                                    nir_if *sif = nir_push_if(&b_, cond);
++                                    sw_ifs.push_back(sif);
++                                    ++dynamic_cf_depth_;
++                                    if (ok) {
++                                        uint32_t next_u = EXIT;
++                                        bool done = false;
++                                        ok = follow_single(tbb, next_u, done);
++                                        if (ok && !done && next_u < num_nodes && next_u != m) {
++                                            ok = run(next_u, m);
++                                        }
++                                    }
++                                    --dynamic_cf_depth_;
++                                    xbb_const_scalar = saved_xbb;
++                                    finalized_const_phis = saved_fcp;
++                                    nir_push_else(&b_, sif);
++                                }
++                                if (def_bb < nbb) { live_bb[def_bb] = 1; bb_is_dynamic[def_bb] = 1; }
++                                ++dynamic_cf_depth_;
++                                if (ok) {
++                                    uint32_t next_u = EXIT;
++                                    bool done = false;
++                                    ok = follow_single(def_bb, next_u, done);
++                                    if (ok && !done && next_u < num_nodes && next_u != m) {
++                                        ok = run(next_u, m);
++                                    }
++                                }
++                                --dynamic_cf_depth_;
++                                for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) nir_pop_if(&b_, *it);
++                                xbb_const_scalar = std::move(saved_xbb);
++                                finalized_const_phis = std::move(saved_fcp);
++                                if (!ok) return false;
++                                u = m;
++                                continue;
++                            }
++                        }
++                        if (!emit_term_pc(bi, *term, bvals)) return false;
++                        uint32_t resume = EXIT;
++                        if (!emit_localized_pc(u, stop_node, resume)) return false;
++                        u = resume;
++                        continue;
++                    }
++                }
++                return true;
++            };
++
++            return run(entry_node, EXIT);
++        };
++
+         if (is_dag) {
+-            for (uint32_t bi : topo) {
+-                if (!live_bb[bi]) continue;
+-                const bool dyn = bb_is_dynamic[bi] != 0;
+-                if (dyn) ++dynamic_cf_depth_;
+-                bool ok = true;
+-                if (bi == 0) {
+-                    ok = emit_block(0, true, UINT32_MAX, nullptr, false);
+-                } else {
+-                    nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
+-                    ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
+-                    nir_pop_if(&b_, nif);
++            if (s_disable_structured_cfg) {
++                for (uint32_t bi : topo) {
++                    if (!live_bb[bi]) continue;
++                    const bool dyn = bb_is_dynamic[bi] != 0;
++                    if (dyn) ++dynamic_cf_depth_;
++                    bool ok = true;
++                    if (bi == 0) {
++                        ok = emit_block(0, true, UINT32_MAX, nullptr, false);
++                    } else {
++                        nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
++                        ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
++                        nir_pop_if(&b_, nif);
++                    }
++                    if (dyn) --dynamic_cf_depth_;
++                    if (!ok) return false;
++                }
++            } else {
++                std::vector<uint32_t> node_entry_bb(nbb);
++                std::vector<uint8_t> node_is_loop(nbb, 0u);
++                std::vector<uint8_t> node_has_exit(nbb, 0u);
++                for (uint32_t bi = 0; bi < nbb; ++bi) {
++                    node_entry_bb[bi] = bi;
++                    if (cfg_succs[bi].empty()) node_has_exit[bi] = 1u;
++                }
++                if (!emit_dag_structured(
++                        nbb, 0u, topo, cfg_succs, node_entry_bb, node_is_loop, node_has_exit,
++                        true, UINT32_MAX, nullptr,
++                        [&](uint32_t bb) -> int32_t { return bb < nbb ? static_cast<int32_t>(bb) : -1; },
++                        [](uint32_t) -> bool { return true; },
++                        [](uint32_t) -> int32_t { return -1; })) {
++                    return false;
+                 }
+-                if (dyn) --dynamic_cf_depth_;
+-                if (!ok) return false;
+             }
+         } else {
+             // Cyclic CFG: compute dominators + natural loops over reachable blocks so reducible
+@@ -11279,31 +11864,79 @@ private:
+                         // VTMTSComputeFunction's tile loops from exploding IR3 size and PVT_MEM spills).
+                         const bool top_level_dag = (loop_hdr == UINT32_MAX);
+                         live_bb[region_entry] = 1;
+-                        for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
+-                            const SuperNode &sn = snodes[sn_topo[idx]];
+-                            if (!live_bb[sn.entry]) continue;
+-                            const bool uncond_first = (idx == 0 && sn.entry == region_entry);
+-                            if (!sn.is_loop) {
+-                                if (uncond_first) {
+-                                    if (!emit_block(sn.entry, top_level_dag, loop_hdr,
+-                                                    (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
+-                                        return false;
++                        if (s_disable_structured_cfg) {
++                            for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
++                                const SuperNode &sn = snodes[sn_topo[idx]];
++                                if (!live_bb[sn.entry]) continue;
++                                const bool uncond_first = (idx == 0 && sn.entry == region_entry);
++                                if (!sn.is_loop) {
++                                    if (uncond_first) {
++                                        if (!emit_block(sn.entry, top_level_dag, loop_hdr,
++                                                        (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
++                                            return false;
++                                        }
++                                    } else {
++                                        nir_if *nif = nir_push_if(
++                                            &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
++                                        const bool ok = emit_block(sn.entry, top_level_dag, loop_hdr,
++                                                                   (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
++                                        nir_pop_if(&b_, nif);
++                                        if (!ok) return false;
+                                     }
+                                 } else {
+-                                    nir_if *nif = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+-                                    const bool ok = emit_block(sn.entry, top_level_dag, loop_hdr,
+-                                                               (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
+-                                    nir_pop_if(&b_, nif);
++                                    const uint32_t ch = sn.entry;
++                                    nir_if *guard_if = nullptr;
++                                    if (!uncond_first) {
++                                        guard_if = nir_push_if(
++                                            &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
++                                    }
++                                    nir_loop *cloop = nir_push_loop(&b_);
++                                    const bool ok = emit_region(nat_loops[ch], ch, ch);
++                                    if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
++                                        nir_if *ex_if = nir_push_if(
++                                            &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
++                                        nir_jump(&b_, nir_jump_break);
++                                        nir_pop_if(&b_, ex_if);
++                                    }
++                                    nir_pop_loop(&b_, cloop);
++                                    if (guard_if) nir_pop_if(&b_, guard_if);
+                                     if (!ok) return false;
+                                 }
++                            }
++                            return true;
++                        }
++                        std::vector<uint32_t> sn_entry_bb(nsn);
++                        std::vector<uint8_t> sn_is_loop(nsn, 0u);
++                        std::vector<uint8_t> sn_has_exit(nsn, 0u);
++                        for (uint32_t i = 0; i < nsn; ++i) {
++                            sn_entry_bb[i] = snodes[i].entry;
++                            sn_is_loop[i] = snodes[i].is_loop ? 1u : 0u;
++                        }
++                        for (uint32_t u : region_set) {
++                            const uint32_t su = bb_to_sn[u];
++                            if (cfg_succs[u].empty()) {
++                                sn_has_exit[su] = 1u;
+                             } else {
+-                                const uint32_t ch = sn.entry;
+-                                nir_if *guard_if = nullptr;
+-                                if (!uncond_first) {
+-                                    guard_if = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
++                                for (uint32_t v : cfg_succs[u]) {
++                                    if (!region_set.count(v) || (loop_hdr != UINT32_MAX && v == loop_hdr)) {
++                                        sn_has_exit[su] = 1u;
++                                    }
+                                 }
++                            }
++                        }
++                        auto entry_it = bb_to_sn.find(region_entry);
++                        const uint32_t entry_sn = (entry_it != bb_to_sn.end()) ? entry_it->second : 0u;
++                        return emit_dag_structured(
++                            static_cast<uint32_t>(nsn), entry_sn, sn_topo, sn_succs,
++                            sn_entry_bb, sn_is_loop, sn_has_exit,
++                            top_level_dag, loop_hdr,
++                            (loop_hdr != UINT32_MAX) ? &region_set : nullptr,
++                            [&](uint32_t bb) -> int32_t {
++                                auto it = bb_to_sn.find(bb);
++                                return (it != bb_to_sn.end()) ? static_cast<int32_t>(it->second) : -1;
++                            },
++                            [&](uint32_t sni) -> bool {
++                                const uint32_t ch = snodes[sni].entry;
+                                 nir_loop *cloop = nir_push_loop(&b_);
+                                 const bool ok = emit_region(nat_loops[ch], ch, ch);
+                                 if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+@@ -11313,11 +11946,13 @@ private:
+                                     nir_pop_if(&b_, ex_if);
+                                 }
+                                 nir_pop_loop(&b_, cloop);
+-                                if (guard_if) nir_pop_if(&b_, guard_if);
+-                                if (!ok) return false;
+-                            }
+-                        }
+-                        return true;
++                                return ok;
++                            },
++                            [&](uint32_t sni) -> int32_t {
++                                if (sn_has_exit[sni]) return -1;
++                                if (sn_succs[sni].size() == 1u) return static_cast<int32_t>(sn_succs[sni][0]);
++                                return -1;
++                            });
+                     }
+                 }
+ 
