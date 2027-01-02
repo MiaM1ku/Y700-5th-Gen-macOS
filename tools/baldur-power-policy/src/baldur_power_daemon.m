@@ -58,6 +58,25 @@ static bool queryExternalPower(void) {
     return onAc;
 }
 
+static int querySystemLoadMw(void) {
+    io_service_t batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (!batt) return 0;
+    int loadMw = 0;
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
+    if (ref && CFGetTypeID(ref) == CFDictionaryGetTypeID()) {
+        CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)ref, CFSTR("SystemLoad"));
+        if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+            int64_t tmp = 0;
+            if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &tmp) && tmp > 0 && tmp < 100000) {
+                loadMw = (int)tmp;
+            }
+        }
+    }
+    if (ref) CFRelease(ref);
+    IOObjectRelease(batt);
+    return loadMw;
+}
+
 static bool queryLowPowerMode(void) {
     if (@available(macOS 12.0, *)) {
         return [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
@@ -252,10 +271,18 @@ static int runDaemon(const char *configPath) {
                 const BaldurPowerDecision dec = baldurPowerPolicyDecide(&cfg, &in);
                 char ts[32];
 
+                const int kernelPowerMode = ext ? 0 : (lpm ? 2 : 1);
+                (void)writeSysctlInt("kern.baldur_cpu.power_mode", kernelPowerMode);
+                if (!ext) {
+                    const int loadMw = querySystemLoadMw();
+                    if (loadMw > 0) (void)writeSysctlInt("kern.baldur_cpu.system_load_mw", loadMw);
+                }
+
                 if (dec.applyPolicy && dec.mode != lastMode) {
                     (void)writeSysctlInt("kern.baldur_cpu.thermal_profile", dec.thermalProfile);
-                    (void)writeSysctlInt("kern.baldur_cpu.cap0_khz", dec.cap0Khz);
-                    (void)writeSysctlInt("kern.baldur_cpu.cap1_khz", dec.cap1Khz);
+                    (void)writeSysctlInt("kern.baldur_cpu.cap0_khz", ext ? 0 : dec.cap0Khz);
+                    (void)writeSysctlInt("kern.baldur_cpu.cap1_khz", ext ? 0 : dec.cap1Khz);
+                    if (ext) (void)writeSysctlInt("kern.baldur_cpu.gpu_cap_khz", 0);
                     if (dec.batDisplaySleepMin != lastDisplaySleepMin) {
                         char minBuf[16];
                         snprintf(minBuf, sizeof(minBuf), "%d", dec.batDisplaySleepMin);

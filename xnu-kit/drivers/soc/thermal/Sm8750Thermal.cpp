@@ -27,6 +27,7 @@
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 #include "ThermalPollPolicy.h"
+#include "PowerBudgetGovernor.h"
 #include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
@@ -50,6 +51,7 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1, thermalProfile = 0;
+int gpuCapKhzCtl = 0, powerModeCtl = 0, powerBudgetMwCtl = 0, systemLoadMwCtl = 0;
 uint32_t gPolledDemandReady = 0;
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, baldur_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
@@ -61,10 +63,16 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
 CPU_CTL(fixed1_khz, &fixed1, "Domain 1 fixed kHz; 0 firmware maximum");
 CPU_CTL(cap0_khz, &cap0, "Domain 0 ceiling; 0 firmware maximum");
 CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
+CPU_CTL(gpu_cap_khz, &gpuCapKhzCtl, "GPU ceiling kHz; 0 uncapped");
+CPU_CTL(power_mode, &powerModeCtl, "0 AC unlimited (20W), 1 Battery normal (<=7W), 2 Battery LPM (<=5W)");
+CPU_CTL(power_budget_mw, &powerBudgetMwCtl, "Custom power budget in mW; 0 uses mode default");
+CPU_CTL(system_load_mw, &systemLoadMwCtl, "Live SystemLoad telemetry in mW for closed-loop power budget");
 CPU_CTL(thermal_profile, &thermalProfile, "0 balanced (90 C / board 48 C), 1 performance (95 C / 52 C), 2 quiet (80 C / Android's 43 C)");
 struct sysctl_oid *controls[] = {&sysctl__kern_baldur_cpu, &sysctl__kern_baldur_cpu_mode,
     &sysctl__kern_baldur_cpu_fixed0_khz, &sysctl__kern_baldur_cpu_fixed1_khz,
     &sysctl__kern_baldur_cpu_cap0_khz, &sysctl__kern_baldur_cpu_cap1_khz,
+    &sysctl__kern_baldur_cpu_gpu_cap_khz, &sysctl__kern_baldur_cpu_power_mode,
+    &sysctl__kern_baldur_cpu_power_budget_mw, &sysctl__kern_baldur_cpu_system_load_mw,
     &sysctl__kern_baldur_cpu_all_clusters, &sysctl__kern_baldur_cpu_thermal_profile};
 uint64_t nowUs(void *) {
     uint64_t ns;
@@ -151,6 +159,7 @@ int config SYSCTL_HANDLER_ARGS {
     if (error || !req->newptr) return error;
     if (value < 0 || (arg1 == &cpuMode && value > 2) ||
         (arg1 == &allClusters && value > 1) ||
+        (arg1 == &powerModeCtl && value > 2) ||
         (arg1 == &thermalProfile && value >= int(baldur::sm8850::kProfileCount))) return EINVAL;
     if (arg1 == &cpuMode && value == 2 &&
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
@@ -173,6 +182,11 @@ bool gpuCeiling(unsigned khz) {
     auto *matching = IOService::serviceMatching("Sm8750Gpu");
     auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
     OSSafeReleaseNULL(matching);
+    if (!service) {
+        matching = IOService::serviceMatching("AGXAccelerator");
+        service = matching ? IOService::copyMatchingService(matching) : nullptr;
+        OSSafeReleaseNULL(matching);
+    }
     if (!service) return false;
     auto ret = service->callPlatformFunction("sm8750-gpu-ceiling", false,
                            reinterpret_cast<void *>(uintptr_t(khz)), nullptr, nullptr, nullptr);
@@ -842,14 +856,31 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
     bool anyJunctionLimited = false, anySkinLimited = false, anyFloorLimited = false;
     unsigned appliedCeiling[2] = {0, 0};
 
+    static powerbudget::Governor gPowerBudgetGov;
+    const int rawPwrMode = __atomic_load_n(&powerModeCtl, __ATOMIC_RELAXED);
+    const powerbudget::Mode pwrMode = rawPwrMode == 1 ? powerbudget::Mode::BatNormal7W
+                                    : (rawPwrMode == 2 ? powerbudget::Mode::BatLpm5W
+                                                       : powerbudget::Mode::AcUnlimited20W);
+    const int rawBudgetMw = __atomic_load_n(&powerBudgetMwCtl, __ATOMIC_RELAXED);
+    const int rawLoadMw = __atomic_load_n(&systemLoadMwCtl, __ATOMIC_RELAXED);
+    const int rawGpuCap = __atomic_load_n(&gpuCapKhzCtl, __ATOMIC_RELAXED);
+    const powerbudget::Decision pbDec = gPowerBudgetGov.update({
+        pwrMode,
+        rawBudgetMw > 0 ? uint32_t(rawBudgetMw) : 0u,
+        rawLoadMw > 0 ? uint32_t(rawLoadMw) : 0u,
+        rawGpuCap > 0 ? uint32_t(rawGpuCap) : 0u,
+    });
+
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
         const unsigned top = domains[d].count - 1u;
         const unsigned jLevel = junctionCeil[d].update(domains[d], hottestDeciC[d], prof, nowMs);
         if (jLevel < top) anyJunctionLimited = true;
         bool skinLim = false;
+        const uint32_t pbCpuCap = (d == 0) ? pbDec.cpu0CapKhz : pbDec.cpu1CapKhz;
+        const uint32_t combinedCap = powerbudget::minNonZero(skinGears.cpuCapKhz(d), pbCpuCap);
         const unsigned effLevel = envelope::sm8850EffectiveCeiling(
-            domains[d], saved[d], tsensHealthy, jLevel, skinGears.cpuCapKhz(d), skinLim);
+            domains[d], saved[d], tsensHealthy, jLevel, combinedCap, skinLim);
         if (skinLim) anySkinLimited = true;
         if (effLevel == 0u && tsensHealthy) anyFloorLimited = true;
         appliedCeiling[d] = effLevel;
@@ -860,12 +891,11 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         if (pct < speedPct) speedPct = pct;
     }
 
-    // GPU ceiling: BaldurGpu (AGXAccelerator) manages its own GMU DCVS + TSENS5 85 C thermal throttle;
-    // only escalate to emergency adreno830_dcvs_park_if_above on severe GPU (>= 105 C) or skin gear 4 (>= 49 C).
+    // GPU ceiling: combine skin thermal ceiling with power-budget / user GPU cap.
     uint32_t gpuLevels[scmi::kMaxLevels];
     uint32_t gpuLevelCount = baldur_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
-    uint32_t gpuCap = skinGears.gpuCapKhz();
+    uint32_t gpuCap = powerbudget::minNonZero(skinGears.gpuCapKhz(), pbDec.gpuCapKhz);
     const bool gpuSevere = (hottestDeciC[2] >= baldur::gpuPassive.milliC / 100) || (skinGears.gear >= 4u);
     if (gpuLevelCount > 0 && hottestDeciC[2] >= baldur::gpuPassive.milliC / 100) {
         const uint32_t passiveCap = gpuLevels[gpuLevelCount > 2 ? gpuLevelCount - 2 : 0];
