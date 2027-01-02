@@ -1,0 +1,72 @@
+Baldur: add NM_A840_OQ_END_MODE barrier experiment in A8XX emit_oq_end
+
+Add read-once a840_oq_end_mode() reading NM_A840_OQ_END_MODE inside
+emit_oq_end() (if constexpr (nm::kPm4Gen8)) to benchmark A840 occlusion
+query pause barrier cost on multi-hundred-draw OQ passes:
+
+- 0 (safe default): emit CP_WAIT_FOR_IDLE + CP_BARRIER(1) (exact legacy
+  behavior matching Mesa tu_query_pool.cc emit_counter_barrier<A8XX>)
+- 1: emit CP_BARRIER(1) only (omit CP_WAIT_FOR_IDLE)
+- 2: omit both CP_WAIT_FOR_IDLE and CP_BARRIER(1), relying on epilogue
+  emit_oq_wait_rb_done_gen8() (RB_DONE_TS) and emit_oq_begin() need_wfi
+  on within-pass slot reuse
+
+Any unset or unrecognized value falls back to 0. A7XX is unchanged.
+
+Env switch: NM_A840_OQ_END_MODE=0|1|2 (default 0).
+
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -78,6 +78,27 @@ bool a840_generic_clear_enabled() {
+         return enabled;
+     }
+ }
++
++// Baldur 0031: experimental barrier mode for A8XX emit_oq_end() (NM_A840_OQ_END_MODE, read once):
++//   0 (safe default): CP_WAIT_FOR_IDLE + CP_BARRIER(1) (legacy / Mesa emit_counter_barrier<A8XX>)
++//   1: CP_BARRIER(1) only (omit CP_WAIT_FOR_IDLE)
++//   2: omit both CP_WAIT_FOR_IDLE and CP_BARRIER(1) (rely on epilogue emit_oq_wait_rb_done_gen8()
++//      and need_wfi in emit_oq_begin() on within-pass slot reuse)
++// Any other value falls back to 0. A7XX is unchanged.
++[[maybe_unused]] uint32_t a840_oq_end_mode() {
++    if constexpr (!nm::kPm4Gen8) {
++        return 0u;
++    } else {
++        static const uint32_t sMode = []() -> uint32_t {
++            const char *env = std::getenv("NM_A840_OQ_END_MODE");
++            if (!env || env[0] == '\0') return 0u;
++            if (env[0] == '1' && env[1] == '\0') return 1u;
++            if (env[0] == '2' && env[1] == '\0') return 2u;
++            return 0u;
++        }();
++        return sMode;
++    }
++}
+ }  // namespace
+ 
+ namespace nm::pm4 {
+@@ -5126,11 +5147,19 @@ NmEmitStatus emit_oq_end(IbWriter &write
+     if (st != NM_EMIT_OK) return st;
+     if constexpr (nm::kPm4Gen8) {
+         // gen8 counter barrier after the closing ZPASS_DONE (Mesa tu_query_pool.cc
+-        // emit_counter_barrier<A8XX>, called from emit_occlusion_query_pause): WFI + CP_BARRIER(1).
+-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-        if (st != NM_EMIT_OK) return st;
+-        const uint32_t barrier = 1u;
+-        st = writer.emit_pkt7(CP_BARRIER, &barrier, 1);
++        // emit_counter_barrier<A8XX>, called from emit_occlusion_query_pause):
++        //   mode 0 (default): WFI + CP_BARRIER(1)
++        //   mode 1:           CP_BARRIER(1) only
++        //   mode 2:           none (rely on epilogue RB_DONE_TS + need_wfi on slot reuse)
++        const uint32_t oq_mode = a840_oq_end_mode();
++        if (oq_mode == 0u) {
++            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++        }
++        if (oq_mode <= 1u) {
++            const uint32_t barrier = 1u;
++            st = writer.emit_pkt7(CP_BARRIER, &barrier, 1);
++        }
+     }
+     return st;
+ }

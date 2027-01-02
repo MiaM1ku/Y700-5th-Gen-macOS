@@ -1,0 +1,113 @@
+Baldur: A840 zero-draw SYSMEM routing, app tex pool tuning, and prof barrier reset
+
+1. In emitter.cpp A840 early pass-mode block: demote 1x non-scissored
+   zero-draw persistent passes (notably >512x512 depth-only clears that
+   bypass sysmem-first because any_persistent_color is false) to
+   NM_RENDER_MODE_SYSMEM, avoiding GMEM tile setup/resolve/CCU-switch
+   overhead and preserving cross-pass SYSMEM LRZ slots for following
+   G-buffer passes. Respects both NATIVE_METAL_DISABLE_A840_ZERO_DRAW_SYSMEM=1
+   and full early-sysmem opt-out (small_pass_pixels==0 && sysmem_first==0)
+   for a8xx_perf_rules_test compatibility.
+2. In emitter.cpp SYSMEM profiler entry: reset t_prof.cur_barriers = 0u
+   right after pe.barriers_before = t_prof.cur_barriers (matching GMEM /
+   COMPUTE / BLIT) to eliminate cumulative barrier count inflation across
+   consecutive SYSMEM passes.
+3. In NativeAdrenoMetalV2.mm: add nm_v2_app_tex_pool_tune_enabled() for
+   non-WindowServer processes, raising owned texture reuse pool limits from
+   64 MiB / 64 count / 1.5s TTL to 192 MiB / 256 count / 10s TTL while
+   keeping kNMV2OwnedTexPoolMaxSingleBytes = 32 MiB, WindowServer unchanged
+   at 128 MiB / 256 / 30s, and instant PROC_LIMIT_WARN pressure drain.
+
+Kill switches:
+- NATIVE_METAL_DISABLE_A840_ZERO_DRAW_SYSMEM=1
+- NATIVE_METAL_DISABLE_APP_TEX_POOL_TUNE=1
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -244,6 +244,21 @@ bool a840_fewdraw_demote_enabled() {
+     return on;
+ }
+ 
++// Baldur 0030: demote 1x non-scissored zero-draw non-transient/non-memoryless A840 passes
++// (especially >512x512 depth-only clears that bypass sysmem-first because any_persistent_color
++// is false) to SYSMEM so they execute a direct A2D clear / no-op instead of GMEM tile setup +
++// resolve + CCU mode switching. Default ON; opt-out via NATIVE_METAL_DISABLE_A840_ZERO_DRAW_SYSMEM=1.
++// Also respects full A840 early-sysmem opt-out (small_pass_pixels==0 && sysmem_first==0) so
++// GMEM-forcing test harnesses (a8xx_perf_rules_test off / dsmips) keep GMEM.
++uint32_t a840_sysmem_first_mode();
++bool a840_zero_draw_sysmem_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_ZERO_DRAW_SYSMEM");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return on && (a840_small_pass_pixels() != 0ULL || a840_sysmem_first_mode() != 0u);
++}
++
+ // S16 K9 NMG-02 census (LOG ONLY; no demotion): how many render passes of the Adreno 840 carry no draw at all, split
+ // into "clear" (some attachment's load action is Clear: the pass only fills the target) and "empty" (nothing to clear
+ // either: load/store only), and how each one was rendered, GMEM or SYSMEM. For the GMEM ones the active tile count is
+@@ -3284,6 +3299,14 @@ static NmEmitStatus emit_command_batch_o
+                                     } else {
+                                         batch_a840_scissor_gmem += 1ULL;
+                                     }
++                                } else if (limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                           a840_zero_draw_sysmem_enabled() &&
++                                           !has_scissor_cmd &&
++                                           early_draw_count == 0u &&
++                                           !has_transient_att && !has_memoryless_ds) {
++                                    // Baldur 0030: zero-draw persistent pass (e.g. >512x512 depth-only clear)
++                                    // runs directly in SYSMEM instead of GMEM tile setup/resolve.
++                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                 } else
+ #endif
+                                 if ((is_a750_chip || sPreferSysmem1xA740) &&
+@@ -5557,6 +5580,7 @@ static NmEmitStatus emit_command_batch_o
+                         pe.ts_start_slot = prof_sys_start;
+                         pe.ts_end_slot = UINT32_MAX;
+                         pe.barriers_before = t_prof.cur_barriers;
++                        t_prof.cur_barriers = 0u;
+                         t_prof.open_sysmem_idx = static_cast<int32_t>(t_prof.entries.size());
+                         t_prof.entries.push_back(pe);
+                     }
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2769,16 +2769,36 @@ static bool nm_v2_ws_pool_enabled(void)
+     static const bool enabled = nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_POOL", "nm-ws-pool=0");
+     return enabled;
+ }
++// Baldur 0030: raise owned texture reuse pool for non-WindowServer apps (192 MiB / 256 / 10s TTL)
++// to absorb per-frame transient RT/staging texture churn while keeping kNMV2OwnedTexPoolMaxSingleBytes
++// at 32 MiB, WindowServer at 128 MiB / 256 / 30s, and instant PROC_LIMIT_WARN pressure drain.
++// Default ON; opt-out via NATIVE_METAL_DISABLE_APP_TEX_POOL_TUNE=1.
++static bool nm_v2_app_tex_pool_tune_enabled(void) {
++    static const bool enabled = []() {
++        if (nm_v2_is_window_server_proc()) return false;
++        const char *e = getenv("NATIVE_METAL_DISABLE_APP_TEX_POOL_TUNE");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return enabled;
++}
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+-    return (nm_v2_ws_pool_enabled() ? 128ULL : 64ULL) * 1024ULL * 1024ULL;
++    if (nm_v2_ws_pool_enabled()) return 128ULL * 1024ULL * 1024ULL;
++    if (nm_v2_app_tex_pool_tune_enabled()) return 192ULL * 1024ULL * 1024ULL;
++    return 64ULL * 1024ULL * 1024ULL;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
+     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
+ }
+-static inline size_t nm_v2_owned_tex_pool_max_count(void) { return nm_v2_ws_pool_enabled() ? 256u : 64u; }
++static inline size_t nm_v2_owned_tex_pool_max_count(void) {
++    if (nm_v2_ws_pool_enabled()) return 256u;
++    if (nm_v2_app_tex_pool_tune_enabled()) return 256u;
++    return 64u;
++}
+ static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
+-    return (nm_v2_ws_pool_enabled() ? 30000ULL : 1500ULL) * 1000ULL * 1000ULL;
++    if (nm_v2_ws_pool_enabled()) return 30000ULL * 1000ULL * 1000ULL;
++    if (nm_v2_app_tex_pool_tune_enabled()) return 10000ULL * 1000ULL * 1000ULL;
++    return 1500ULL * 1000ULL * 1000ULL;
+ }
+ static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
+ 

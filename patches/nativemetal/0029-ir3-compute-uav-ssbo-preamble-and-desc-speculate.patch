@@ -1,0 +1,382 @@
+Baldur: promote compute UAV-disjoint readonly SSBOs and descriptor speculation
+
+Extend PR #108 patch 0025 so compute and graphics shaders that write
+storage textures or disjoint SSBO slots still hoist readonly SSBO loads
+into the ir3 preamble:
+
+1. In promote_readonly_ssbo_can_reorder():
+   - Do not treat image_store / image_atomic* / bindless_image_* writes as
+     aliasing Metal device SSBOs.
+   - Track written_ssbo_mask for constant direct buffer slots (< 31) on
+     store_ssbo (buffer handle = src[1]) and ssbo_atomic / ssbo_atomic_swap
+     (buffer handle = src[0]); mark has_unknown_buf_write on global writes
+     or non-constant / >= 31 SSBO writes.
+   - Promote ACCESS_CAN_REORDER on readonly load_ssbo whose constant slot
+     (< 31) is not in written_ssbo_mask (or all readonly load_ssbo when
+     written_ssbo_mask == 0).
+2. In mark_speculatable_readonly_ssbo():
+   - Mark ACCESS_CAN_SPECULATE on the feeding constant-slot (< 31)
+     bindless_resource_ir3 intrinsic for readonly load_ssbo and load_ubo
+     (required by Mesa ir3_nir_opt_preamble.c:581
+     is_descriptor_prefetch_speculatable and :343 rematerialization).
+   - Post-frontend, run nir_divergence_analysis() and also mark
+     ACCESS_CAN_SPECULATE on readonly load_ssbo with uniform (!divergent)
+     non-constant offsets so uniform table lookups hoist into the preamble
+     while divergent branch loads stay un-speculated.
+3. Fix A8XX unbound UBO descriptor hardening in NativeAdrenoMetalV2.mm
+   (both compute and graphics):
+   - nm_v2_t1_null_tex_desc() sets dwords[1] = A8XX_TEX_MEMOBJ_1_TYPE(
+     A6XX_TEX_BUFFER) = 4 << 17, which aliases A6XX_UBO_1_SIZE = 4 at
+     VA 0x0 if written into an unbound UBO slot. Mask out _uboSlotMask /
+     uboMask so unbound SSBO slots get nm_v2_t1_null_tex_desc() while
+     unbound UBO slots remain all-zero (A6XX_UBO_1_SIZE = 0).
+4. Bump nm_air_cache_compute_key() in air_cache.cpp with explicit tags for
+   baldur-cs-ssbo-pre-v1 / baldur-cs-ssbo-pre-off and baldur-ssbo-spec-off
+   so pre-0029 disk cache entries recompile and A/B runs never collide.
+
+Kill switches: NATIVE_METAL_DISABLE_COMPUTE_SSBO_PREAMBLE=1 (also respects
+NATIVE_METAL_DISABLE_SSBO_PREAMBLE=1 and bindless_safe).
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -235,44 +235,115 @@ void peel_global_const_offset(nir_shader
+     }
+ }
+ 
+-// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+-// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+-// into the preamble and use isam.v for the rest.
++// A read-only buffer load may be reordered when nothing in the shader can alias/write that slot.
++// ACCESS_CAN_REORDER lets ir3 hoist uniform loads into the preamble and use isam.v for the rest.
+ bool ssbo_preamble_speculate_enabled() {
+     static const bool s_enable = []() {
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_SSBO_PREAMBLE");
+-        return !(e && e[0] == '1');
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return s_enable && !nm_air::bindless_safe_on();
++}
++
++// Baldur 0029: allow per-slot readonly SSBO promotion across image stores / disjoint SSBO writes,
++// bindless descriptor ACCESS_CAN_SPECULATE on readonly load_ssbo & load_ubo, and uniform
++// non-constant offset speculation on readonly load_ssbo. Default ON; opt-out via
++// NATIVE_METAL_DISABLE_COMPUTE_SSBO_PREAMBLE=1 (also disabled when bindless_safe is ON).
++bool compute_ssbo_preamble_enabled() {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_COMPUTE_SSBO_PREAMBLE");
++        return !(e && e[0] != '\0' && e[0] != '0');
+     }();
+     return s_enable && !nm_air::bindless_safe_on();
+ }
+ 
+-// Allow ir3_nir_opt_preamble to hoist direct constant-slot readonly load_ssbo calls with
+-// compile-time constant offsets out of branches into the preamble (and thus into cN const regs).
+-// Safe on A840/A740 when bound slots are hardware-bounds-checked FMT6_16_UINT buffers and unbound
+-// reflected buffer slots (< 31) hold legal zero-element descriptors.
+-void mark_speculatable_readonly_ssbo(nir_shader *nir) {
++// Extract a direct constant buffer slot (< 31) from a NIR SSBO/UBO handle source.
++// When backed by nir_intrinsic_bindless_resource_ir3 (desc_set <= 1), also returns the
++// feeding bindless_resource_ir3 intrinsic in *out_rsrc.
++bool extract_const_direct_buffer_slot(const nir_src &src,
++                                      uint32_t &out_slot,
++                                      nir_intrinsic_instr **out_rsrc = nullptr) {
++    if (out_rsrc) *out_rsrc = nullptr;
++    if (!src.ssa) return false;
++    nir_instr *rsrc_ins = nir_def_instr(src.ssa);
++    if (!rsrc_ins) return false;
++    if (rsrc_ins->type == nir_instr_type_intrinsic) {
++        nir_intrinsic_instr *rsrc = nir_instr_as_intrinsic(rsrc_ins);
++        if (rsrc->intrinsic != nir_intrinsic_bindless_resource_ir3) return false;
++        if (nir_intrinsic_desc_set(rsrc) > 1u) return false;
++        if (!nir_src_is_const(rsrc->src[0])) return false;
++        const uint64_t slot = nir_src_as_uint(rsrc->src[0]);
++        if (slot >= 31ULL) return false;
++        out_slot = static_cast<uint32_t>(slot);
++        if (out_rsrc) *out_rsrc = rsrc;
++        return true;
++    }
++    if (nir_src_is_const(src)) {
++        const uint64_t slot = nir_src_as_uint(src);
++        if (slot >= 31ULL) return false;
++        out_slot = static_cast<uint32_t>(slot);
++        return true;
++    }
++    return false;
++}
++
++// Allow ir3_nir_opt_preamble to hoist direct constant-slot readonly load_ssbo calls (and prefetch
++// feeding constant-slot < 31 bindless_resource_ir3 handles for readonly load_ssbo and load_ubo)
++// out of branches/loops into the preamble (and thus into cN const regs / descriptor cache).
++// Safe on A840/A740 when bound SSBO slots use hardware-bounds-checked FMT6_16_UINT A6XX_TEX_BUFFER
++// descriptors, unbound reflected SSBO slots (< 31) hold legal zero-element descriptors, and unbound
++// reflected UBO slots (< 31) stay all-zero (A6XX_UBO_1_SIZE = 0). When allow_uniform_dyn_offset is
++// true (post-frontend), uniform (!divergent) non-constant offsets on readonly load_ssbo are also
++// marked ACCESS_CAN_SPECULATE so uniform table lookups hoist into the preamble while divergent
++// loads inside branches remain un-speculated.
++void mark_speculatable_readonly_ssbo(nir_shader *nir, bool allow_uniform_dyn_offset = false) {
+     if (!ssbo_preamble_speculate_enabled()) return;
++    const bool cs_pre_on = compute_ssbo_preamble_enabled();
++    const bool check_uniform_dyn = allow_uniform_dyn_offset && cs_pre_on;
++    if (check_uniform_dyn) {
++        nir_divergence_analysis(nir);
++    }
++    auto mark_rsrc_speculatable = [](nir_intrinsic_instr *rsrc) {
++        if (!rsrc) return;
++        const unsigned racc = static_cast<unsigned>(nir_intrinsic_access(rsrc));
++        if (!(racc & ACCESS_CAN_SPECULATE)) {
++            nir_intrinsic_set_access(
++                rsrc, static_cast<enum gl_access_qualifier>(racc | ACCESS_CAN_SPECULATE));
++        }
++    };
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic == nir_intrinsic_load_ubo) {
++                    if (!cs_pre_on) continue;
++                    uint32_t slot = 0u;
++                    nir_intrinsic_instr *rsrc = nullptr;
++                    if (extract_const_direct_buffer_slot(intr->src[0], slot, &rsrc) && rsrc) {
++                        mark_rsrc_speculatable(rsrc);
++                    }
++                    continue;
++                }
+                 if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                 const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                 if ((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) !=
+                     (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+                     continue;
+                 }
+-                if (acc & ACCESS_CAN_SPECULATE) continue;
+                 if (!intr->src[0].ssa || !intr->src[1].ssa) continue;
+-                if (!nir_src_is_const(intr->src[1])) continue;
+-                nir_instr *rsrc_ins = nir_def_instr(intr->src[0].ssa);
+-                if (!rsrc_ins || rsrc_ins->type != nir_instr_type_intrinsic) continue;
+-                nir_intrinsic_instr *rsrc = nir_instr_as_intrinsic(rsrc_ins);
+-                if (rsrc->intrinsic != nir_intrinsic_bindless_resource_ir3) continue;
+-                if (!nir_src_is_const(rsrc->src[0])) continue;
+-                const uint32_t slot = static_cast<uint32_t>(nir_src_as_uint(rsrc->src[0]));
+-                if (slot >= 31u) continue;
++                uint32_t slot = 0u;
++                nir_intrinsic_instr *rsrc = nullptr;
++                if (!extract_const_direct_buffer_slot(intr->src[0], slot, &rsrc) || !rsrc) {
++                    continue;
++                }
++                if (cs_pre_on) {
++                    mark_rsrc_speculatable(rsrc);
++                }
++                if (acc & ACCESS_CAN_SPECULATE) continue;
++                const bool const_off = nir_src_is_const(intr->src[1]);
++                const bool uniform_dyn_off = check_uniform_dyn && !intr->src[1].ssa->divergent;
++                if (!const_off && !uniform_dyn_off) continue;
+                 nir_intrinsic_set_access(
+                     intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
+             }
+@@ -281,46 +352,123 @@ void mark_speculatable_readonly_ssbo(nir
+ }
+ 
+ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
++    const bool cs_pre_on = compute_ssbo_preamble_enabled();
++    if (!cs_pre_on) {
++        nir_foreach_function_impl (impl, nir) {
++            nir_foreach_block (block, impl) {
++                nir_foreach_instr (instr, block) {
++                    if (instr->type != nir_instr_type_intrinsic) continue;
++                    switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++                        case nir_intrinsic_store_ssbo:
++                        case nir_intrinsic_ssbo_atomic:
++                        case nir_intrinsic_ssbo_atomic_swap:
++                        case nir_intrinsic_store_global:
++                        case nir_intrinsic_store_global_offset:  // was store_global_ir3 before the 26.3 pin
++                        case nir_intrinsic_global_atomic:
++                        case nir_intrinsic_global_atomic_swap:
++                        case nir_intrinsic_image_store:
++                        case nir_intrinsic_image_atomic:
++                        case nir_intrinsic_image_atomic_swap:
++                        case nir_intrinsic_bindless_image_store:
++                        case nir_intrinsic_bindless_image_atomic:
++                        case nir_intrinsic_bindless_image_atomic_swap:
++                            mark_speculatable_readonly_ssbo(nir, false);
++                            return;
++                        default:
++                            break;
++                    }
++                }
++            }
++        }
++        nir_foreach_function_impl (impl, nir) {
++            nir_foreach_block (block, impl) {
++                nir_foreach_instr (instr, block) {
++                    if (instr->type != nir_instr_type_intrinsic) continue;
++                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                    if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
++                    const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
++                    if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
++                        nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
++                    }
++                }
++            }
++        }
++        mark_speculatable_readonly_ssbo(nir, false);
++        return;
++    }
++
++    // Track per-slot SSBO writes (< 31). Image/texture writes do not alias Metal device SSBOs,
++    // so image_store/image_atomic* and bindless_image_* do not block readonly SSBO promotion.
++    // Global pointer writes or non-constant / >= 31 SSBO writes conservatively block promotion.
++    uint32_t written_ssbo_mask = 0u;
++    bool has_unknown_buf_write = false;
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+-                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+-                    case nir_intrinsic_store_ssbo:
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                switch (intr->intrinsic) {
++                    case nir_intrinsic_store_ssbo: {
++                        // NIR store_ssbo: src[0] = value, src[1] = buffer handle, src[2] = offset.
++                        uint32_t slot = 0u;
++                        if (extract_const_direct_buffer_slot(intr->src[1], slot)) {
++                            written_ssbo_mask |= (1u << slot);
++                        } else {
++                            has_unknown_buf_write = true;
++                        }
++                        break;
++                    }
+                     case nir_intrinsic_ssbo_atomic:
+-                    case nir_intrinsic_ssbo_atomic_swap:
++                    case nir_intrinsic_ssbo_atomic_swap: {
++                        // NIR ssbo_atomic*: src[0] = buffer handle, src[1] = offset.
++                        uint32_t slot = 0u;
++                        if (extract_const_direct_buffer_slot(intr->src[0], slot)) {
++                            written_ssbo_mask |= (1u << slot);
++                        } else {
++                            has_unknown_buf_write = true;
++                        }
++                        break;
++                    }
+                     case nir_intrinsic_store_global:
+                     case nir_intrinsic_store_global_offset:  // was store_global_ir3 before the 26.3 pin
+                     case nir_intrinsic_global_atomic:
+                     case nir_intrinsic_global_atomic_swap:
+-                    case nir_intrinsic_image_store:
+-                    case nir_intrinsic_image_atomic:
+-                    case nir_intrinsic_image_atomic_swap:
+-                    case nir_intrinsic_bindless_image_store:
+-                    case nir_intrinsic_bindless_image_atomic:
+-                    case nir_intrinsic_bindless_image_atomic_swap:
+-                        mark_speculatable_readonly_ssbo(nir);
+-                        return;
++                        has_unknown_buf_write = true;
++                        break;
+                     default:
+                         break;
+                 }
++                if (has_unknown_buf_write) break;
+             }
++            if (has_unknown_buf_write) break;
+         }
++        if (has_unknown_buf_write) break;
+     }
+-    nir_foreach_function_impl (impl, nir) {
+-        nir_foreach_block (block, impl) {
+-            nir_foreach_instr (instr, block) {
+-                if (instr->type != nir_instr_type_intrinsic) continue;
+-                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+-                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+-                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+-                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
++
++    if (!has_unknown_buf_write) {
++        nir_foreach_function_impl (impl, nir) {
++            nir_foreach_block (block, impl) {
++                nir_foreach_instr (instr, block) {
++                    if (instr->type != nir_instr_type_intrinsic) continue;
++                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                    if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
++                    const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
++                    if (!(acc & ACCESS_NON_WRITEABLE) || (acc & ACCESS_CAN_REORDER)) continue;
++                    if (written_ssbo_mask == 0u) {
++                        nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
++                    } else {
++                        uint32_t slot = 0u;
++                        if (extract_const_direct_buffer_slot(intr->src[0], slot) &&
++                            (written_ssbo_mask & (1u << slot)) == 0u) {
++                            nir_intrinsic_set_access(
++                                intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
++                        }
++                    }
+                 }
+             }
+         }
+     }
+-    mark_speculatable_readonly_ssbo(nir);
++    mark_speculatable_readonly_ssbo(nir, false);
+ }
+ 
+ bool count_ssa_def_cb(nir_def *def, void *state) {
+@@ -1059,7 +1207,7 @@ LoweringResult compile_air_entry_to_ir3(
+     }
+     if (needs_place(kLargeOptimizedInstrs)) return res;
+     lower_ssbo_sub16_and_unaligned(nir);
+-    mark_speculatable_readonly_ssbo(nir);
++    mark_speculatable_readonly_ssbo(nir, true);
+     mark_nonuniform_bindless_accesses(nir);
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir post-frontend");
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -746,6 +746,16 @@ NmAirStatus nm_air_cache_compute_key(uin
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TPG");
+         if (e && e[0] == '1') put_lstr(buf, "w4-cs-tpg-off");
+     }
++    // Baldur 0029: invalidate stale pre-0029 disk shader cache entries and isolate A/B opt-out keys.
++    {
++        const char *csOff = std::getenv("NATIVE_METAL_DISABLE_COMPUTE_SSBO_PREAMBLE");
++        const bool csDisabled = (csOff && csOff[0] != '\0' && csOff[0] != '0');
++        put_lstr(buf, csDisabled ? "baldur-cs-ssbo-pre-off" : "baldur-cs-ssbo-pre-v1");
++        const char *spOff = std::getenv("NATIVE_METAL_DISABLE_SSBO_PREAMBLE");
++        if (spOff && spOff[0] != '\0' && spOff[0] != '0') {
++            put_lstr(buf, "baldur-ssbo-spec-off");
++        }
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31194,7 +31194,12 @@ destinationBytesPerImage:(NSUInteger)des
+         }
+         if (_pipeline->_hasBindingReflection) {
+             const size_t csSliceSlots = csPoolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+-            uint32_t uninitCsBuf = (csReflBufMask & ((1u << 31u) - 1u)) & ~csWrittenBufMask;
++            // Fill unbound reflected direct SSBO/device buffer slots (< 31, excluding UBO slots) with a
++            // legal zero-element buffer descriptor so speculative readonly isam.v never reads all-zero
++            // memory. Unbound UBO slots stay all-zero (A6XX_UBO_1_SIZE=0; on A8XX nm_v2_t1_null_tex_desc
++            // sets dwords[1] bit 19 = A6XX_TEX_BUFFER(4), which would alias UBO_1_SIZE=4 at VA 0x0).
++            uint32_t uninitCsBuf =
++                (csReflBufMask & ~_pipeline->_uboSlotMask & ((1u << 31u) - 1u)) & ~csWrittenBufMask;
+             while (uninitCsBuf != 0u) {
+                 const uint32_t slot = (uint32_t)__builtin_ctz(uninitCsBuf);
+                 uninitCsBuf &= (uninitCsBuf - 1u);
+@@ -33373,10 +33378,14 @@ destinationBytesPerImage:(NSUInteger)des
+             }
+             {
+                 const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+-                // Always fill unbound reflected direct buffer slots (< 31) with a legal zero-element
+-                // buffer descriptor so speculative readonly isam.v.base1 can never read all-zero memory.
++                // Always fill unbound reflected direct SSBO/device buffer slots (< 31, excluding UBO slots)
++                // with a legal zero-element buffer descriptor so speculative readonly isam.v can never read
++                // all-zero memory. Unbound UBO slots stay all-zero (A6XX_UBO_1_SIZE=0; on A8XX a null tex
++                // descriptor sets dwords[1] bit 19 = A6XX_TEX_BUFFER(4), which aliases UBO_1_SIZE=4 at VA 0).
+                 if (hasRefl && hasReflSlotMask && reflSlotMask) {
+-                    uint64_t uninitBuf = (reflSlotMask[0] & ((1ULL << 31u) - 1ULL)) & ~writtenSlotMask[0];
++                    uint64_t uninitBuf =
++                        (reflSlotMask[0] & ~static_cast<uint64_t>(uboMask) & ((1ULL << 31u) - 1ULL)) &
++                        ~writtenSlotMask[0];
+                     while (uninitBuf != 0ULL) {
+                         const uint32_t b = (uint32_t)__builtin_ctzll(uninitBuf);
+                         uninitBuf &= (uninitBuf - 1ULL);

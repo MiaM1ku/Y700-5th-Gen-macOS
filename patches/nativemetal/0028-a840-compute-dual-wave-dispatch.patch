@@ -1,0 +1,55 @@
+Baldur: force A8XX dual-wave THREAD128 compute dispatch
+
+Adreno 840 (a8xx_base) sets supports_double_threadsize = false and
+has_dual_wave_dispatch = true. Mesa Turnip (tu_shader.cc:2309,2493 and
+tu_cmd_buffer.cc:10236) always programs THREAD128 into SP_CS_CNTL_0,
+SP_CS_WGE_CNTL, and SP_CS_WIE_CNTL_1 on chips without double threadsize
+so the hardware dispatches dual 64-fiber waves, while keeping
+SP_PS_WAVE_CNTL at THREAD64.
+
+IbWriter::emit_compute_pipeline_state() previously used
+`state.thread128 ? THREAD128 : THREAD64`, locking 100% of A840 compute
+dispatches to single-wave THREAD64. On nm::kPm4Gen8, force ts = THREAD128
+when a840_cs_dual_wave_enabled() is true; keep SP_PS_WAVE_CNTL at
+THREAD64 and leave A7XX unchanged.
+
+Kill switch: NATIVE_METAL_DISABLE_A840_CS_DUAL_WAVE=1.
+
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -54,6 +54,19 @@ bool log_fast_sync_enabled() {
+     return sLog;
+ }
+ 
++// A8XX (a8xx_base: supports_double_threadsize = false, has_dual_wave_dispatch = true):
++// Mesa Turnip (tu_shader.cc:2309,2493 & tu_cmd_buffer.cc:10236) always programs THREAD128
++// in SP_CS_CNTL_0, SP_CS_WGE_CNTL, and SP_CS_WIE_CNTL_1 (while keeping SP_PS_WAVE_CNTL at
++// THREAD64) to enable dual-wave dispatch across 64-fiber waves. Default ON; opt-out via
++// NATIVE_METAL_DISABLE_A840_CS_DUAL_WAVE=1.
++[[maybe_unused]] bool a840_cs_dual_wave_enabled() {
++    static const bool sEnabled = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_CS_DUAL_WAVE");
++        return !(e && e[0] != '\0' && e[0] != '0');
++    }();
++    return sEnabled;
++}
++
+ std::atomic<uint64_t> g_fs_barriers{0};
+ std::atomic<uint64_t> g_fs_cs_buf_only{0};
+ std::atomic<uint64_t> g_fs_wfi_saved{0};
+@@ -2614,7 +2627,14 @@ NmEmitStatus IbWriter::emit_compute_pipe
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+     }
+-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
++    enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
++    if constexpr (nm::kPm4Gen8) {
++        // Adreno 8XX (!supports_double_threadsize, has_dual_wave_dispatch): force THREAD128
++        // on SP_CS_CNTL_0 / SP_CS_WGE_CNTL / SP_CS_WIE_CNTL_1 (SP_PS_WAVE_CNTL stays THREAD64).
++        if (a840_cs_dual_wave_enabled()) {
++            ts = THREAD128;
++        }
++    }
+     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
+     if (state.constlen_vec4s > 256) {
+         ram_mode = CONSTLEN_512;
