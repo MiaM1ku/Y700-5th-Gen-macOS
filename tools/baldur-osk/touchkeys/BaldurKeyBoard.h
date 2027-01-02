@@ -31,11 +31,15 @@ typedef struct {
     OskPageName page;
     bool floating;                  // 26 keys, as a block
     bool hideVoice;
+    bool voiceOnly;
+    bool voiceEditing;
     bool lifts;                     // docked: there is a key for the way in which the text stays visible (BaldurLift.h)
+    bool numberRow;
 } OskMode;
 typedef struct {
     OskKey key[64];
     int count, keys;                // the first keys are the keys; the row above comes last, because it changes while fingers are down
+    int digits;                     // The first keys in the array form the row below the toolbar.
     double width, height;
     OskRect grip;                   // the middle of it: a block (nine keys, or floating) is moved by the strip at its lower edge, which also has
                                     // a corner at each end that changes its size; docked, it is in the row above the keys and changes the height
@@ -46,11 +50,15 @@ typedef enum { OskNoHandle, OskMoves, OskHeight, OskLeftCorner, OskRightCorner }
 enum { OskMargin = 6, OskGap = 9, OskLineGap = 8, OskLine = 66, OskBar = 56, OskBottom = 7, OskGripRoom = 22, OskCorner = 64, OskNineWidth = 520, OskFloatWidth = 760 };
 
 enum { OskVoiceTop = OskBar + 4 * OskLine - OskLineGap + OskBottom, OskVoiceHeight = 64, OskVoiceWidth = 126 };
+enum { OskSpeechWidth = 520, OskSpeechHeight = 470, OskEditorTop = 166 };
+enum { OskNumberHeight = 56, OskDigitCount = 10 };
+static inline double osk_keys_top(const OskBoard *b) { return OskBar + (b->digits ? OskNumberHeight : 0); }
+static inline double osk_voice_top(const OskBoard *b) { return osk_keys_top(b) + (OskVoiceTop - OskBar); }
 static inline double osk_height(bool block) { return OskVoiceTop + OskVoiceHeight + (block ? OskGripRoom : 0); }
-static inline OskRect osk_voice(const OskBoard *b) {return (OskRect){b->width-OskMargin-OskVoiceWidth,OskVoiceTop,OskVoiceWidth,OskVoiceHeight-6};}
+static inline OskRect osk_voice(const OskBoard *b) {return (OskRect){b->width-OskMargin-OskVoiceWidth,osk_voice_top(b),OskVoiceWidth,OskVoiceHeight-6};}
 
 static inline void osk_put(OskBoard *b, double x, double line, double w, double lines, uint8_t kind, uint16_t code, const char *label, const char *flick) {
-    b->key[b->count++] = (OskKey){{x, OskBar + line * OskLine, w, lines * OskLine - OskLineGap}, kind, false, code, label, flick};
+    b->key[b->count++] = (OskKey){{x, osk_keys_top(b) + line * OskLine, w, lines * OskLine - OskLineGap}, kind, false, code, label, flick};
 }
 
 typedef struct { const char *main[26], *flick[26]; } OskPlane;      // 10 keys, 9 keys, 7 keys
@@ -127,10 +135,35 @@ static inline void osk_nine(OskBoard *b, OskMode m) {
     }
 }
 
+static inline void osk_number_row(OskBoard *b) {
+    const double pitch = (b->width - OskMargin) / OskDigitCount;
+    for (int i = 0; i < OskDigitCount; ++i) {
+        OskRect r = {OskMargin + i * pitch, OskBar, pitch - OskMargin, OskNumberHeight - OskLineGap};
+        b->key[b->count++] = (OskKey){r, OskText, false, 0, OskPlanes[0][1].main[i], NULL};
+    }
+    b->digits = b->keys = b->count;
+    b->height += OskNumberHeight;
+}
+
 static inline void osk_layout(OskBoard *b, OskMode m, double width) {       // width: of a docked one; a block has its own
+    if (m.voiceEditing) {
+        m.numberRow=false;
+        m.voiceEditing=m.voiceOnly=false;
+        m.floating=m.hideVoice=true;
+        osk_layout(b,m,width);
+        b->height+=OskEditorTop;
+        b->grip.y+=OskEditorTop;
+        return;
+    }
+    if (m.voiceOnly) {
+        *b = (OskBoard){.width=OskSpeechWidth, .height=OskSpeechHeight, .block=true,
+            .grip={OskCorner,OskSpeechHeight-OskGripRoom,OskSpeechWidth-2*OskCorner,OskGripRoom}};
+        return;
+    }
     const bool block = m.nine || m.floating;
     if (block) width = m.nine ? OskNineWidth : OskFloatWidth;
     *b = (OskBoard){.width = width, .height = osk_height(block)-(m.hideVoice ? OskVoiceHeight : 0), .block = block};
+    if (m.numberRow && !m.nine) osk_number_row(b);
     if (block) b->grip = (OskRect){OskCorner, b->height - OskGripRoom, width - 2 * OskCorner, OskGripRoom};
     if (m.nine) {
         osk_nine(b, m);
@@ -186,10 +219,14 @@ static inline OskHandle osk_handle(const OskBoard *b, double x, double y) {
 static inline int osk_key_at(const OskBoard *b, double x, double y) {
     int best = -1;
     double least = 60;
-    if (x < 0 || y < 0 || x >= b->width || y >= OskVoiceTop) return -1;
+    if (x < 0 || y < 0 || x >= b->width || y >= osk_voice_top(b)) return -1;
     if (osk_handle(b, x, y)) return -1;
-    for (int i = 0; i < b->count; ++i) {
-        const double away = b->key[i].bar == (y < OskBar - OskLineGap / 2) ? osk_outside(b->key[i].r, x, y) : 1e9;
+    const bool bar = y < OskBar - OskLineGap / 2;
+    const bool digit = !bar && y < osk_keys_top(b) - OskLineGap / 2;
+    const int first = bar ? b->keys : digit ? 0 : b->digits;
+    const int end = bar ? b->count : digit ? b->digits : b->keys;
+    for (int i = first; i < end; ++i) {
+        const double away = osk_outside(b->key[i].r, x, y);
         if (away < least) least = away, best = i;
     }
     return best;
@@ -299,6 +336,7 @@ static inline void osk_move(OskHand *h, const OskBoard *b, int f, double x, doub
     if (osk_types(k)) {                     // slid to the next key, as on iOS
         const int next = away > 7 ? osk_key_at(b, x, y) : c->key;
         if (next < 0 || next == c->key || !osk_types(&b->key[next])) return;
+        if ((next < b->digits) != (c->key < b->digits)) return;
         h->handler(h->context, f, c->key, OskReleased);
         c->key = next;
         c->x = x;

@@ -33,6 +33,7 @@ typedef NS_ENUM(int, BaldurEdit) {
 - (void)take:(NSUInteger)candidate version:(unsigned)version;
 - (void)takeSyllable:(NSUInteger)syllable version:(unsigned)version;
 - (void)forget;                                                     // another text field: what was typed before does not matter any more
+- (void)flushLearning;                                              // main thread, before exiting
 @end
 
 static inline NSString *baldurNine(int digit) { return [NSString stringWithFormat:@"%C", (unichar)(0x278b + digit - 2)]; }

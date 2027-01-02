@@ -136,7 +136,7 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
   -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
   -framework ApplicationServices -framework IOKit -framework QuartzCore \
   -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
-  -framework AudioToolbox -framework CoreText \
+  -framework AudioToolbox -framework CoreText -framework Security -lcurl \
   -Wl,-sectcreate,__TEXT,__info_plist,/work/y700-5th-macos/tools/baldur-osk/Info.plist \
   -Wl,-dead_strip \
   -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk

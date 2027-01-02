@@ -1,13 +1,18 @@
 #pragma once
 #import <CoreText/CoreText.h>
 static NSUInteger anchor;
-static CGFloat draftLeft(void){return 56;}
+static CGFloat draftLeft(void){return correctionLabel?128:56;}
 static CGFloat draftWidth(void){return osk_voice(&gBoard).x-draftLeft()-23;}
 static CTLineRef draftLine(void){
     NSAttributedString *a=[[NSAttributedString alloc] initWithString:speechText ?: @"" attributes:look(20,ink(),0)];
     return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)a);
 }
 static void revealDraft(NSUInteger pos){
+    if(gMode.voiceOnly){
+        if(editingBubble || bubbleCursor)revealBubble(pos);
+        gView.needsDisplay=YES;
+        return;
+    }
     CTLineRef line=draftLine();
     CGFloat x=CTLineGetOffsetForStringIndex(line,pos,NULL);
     CGFloat w=draftWidth();
@@ -23,18 +28,26 @@ static NSUInteger draftIndex(CGFloat x){
     CFIndex i=CTLineGetStringIndexForPosition(line,CGPointMake(local,0));
     CFRelease(line);
     if(i==kCFNotFound || (NSUInteger)i>=speechText.length)return speechText.length;
-    return [speechText rangeOfComposedCharacterSequenceAtIndex:i].location;
+    return [speechText rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)i].location;
 }
 static void selectDraft(CGFloat x,BOOL start){
     NSUInteger i=draftIndex(x);
+    if(start)stopCorrection();
     if(start)anchor=i;
     anchor=MIN(anchor,speechText.length);
     selection=NSMakeRange(MIN(i,anchor),MAX(i,anchor)-MIN(i,anchor));
     revealDraft(i);
 }
 static void replaceDraft(NSString *s){
+    if(![editedVersion isEqual:speechText])editBaseline=speechText;
+    startDraftEdit();
+    if(gMode.voiceOnly && originalSpeech && (!alternateDraft || [correctionLabel isEqual:@"看改稿"])){
+        alternateDraft=originalSpeech;
+        correctionLabel=@"看原文";
+    }
     speechText=[speechText stringByReplacingCharactersInRange:selection withString:s];
-    if(!speechText.length){juniorCancelVoice();return;}
+    editedVersion=speechText;
+    if(!speechText.length && !editingBubble){juniorCancelVoice();return;}
     selection=NSMakeRange(selection.location+s.length,0);
     revealDraft(selection.location);
 }
@@ -42,17 +55,17 @@ static void eraseDraft(void){
     if(!selection.length && selection.location)selection=[speechText rangeOfComposedCharacterSequenceAtIndex:selection.location-1];
     if(selection.length)replaceDraft(@"");
 }
-static void draftKey(CGEventRef ev){
-    if(CGEventGetType(ev)!=kCGEventKeyDown)return;
-    int code=(int)CGEventGetIntegerValueField(ev,kCGKeyboardEventKeycode);
-    if(CGEventGetFlags(ev)&kCGEventFlagMaskCommand){
+static void editDraftKey(int code,BOOL command,NSPasteboard *clipboard){
+    if(command){
         if(code==0){selection=NSMakeRange(0,speechText.length);revealDraft(speechText.length);}
-        if(code==8 && selection.length){
-            [NSPasteboard.generalPasteboard clearContents];
-            [NSPasteboard.generalPasteboard setString:[speechText substringWithRange:selection] forType:NSPasteboardTypeString];
+        if(code==8 && (selection.length || gMode.voiceOnly)){
+            NSString *text=selection.length?[speechText substringWithRange:selection]:speechText;
+            if(!text.length)return;
+            [clipboard clearContents];
+            [clipboard setString:text forType:NSPasteboardTypeString];
         }
         if(code==9){
-            NSString *s=[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+            NSString *s=[clipboard stringForType:NSPasteboardTypeString];
             if(s.length)replaceDraft([[s componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@" "]);
         }
         return;
@@ -65,9 +78,19 @@ static void draftKey(CGEventRef ev){
         NSUInteger i=selection.location;
         if(code==0x7b && !selection.length && i)i=[speechText rangeOfComposedCharacterSequenceAtIndex:i-1].location;
         if(code==0x7c)i=selection.length?NSMaxRange(selection):(i<speechText.length?NSMaxRange([speechText rangeOfComposedCharacterSequenceAtIndex:i]):i);
-        if(code==0x7e)i=0;
-        if(code==0x7d)i=speechText.length;
+        if(code==0x7e || code==0x7d)
+            i=gMode.voiceOnly?bubbleVerticalIndex(i,code==0x7d):(code==0x7e?0:speechText.length);
         selection=NSMakeRange(i,0);revealDraft(i);return;
+    }
+}
+static void draftKey(CGEventRef ev){
+    if(CGEventGetType(ev)!=kCGEventKeyDown)return;
+    startDraftEdit();
+    int code=(int)CGEventGetIntegerValueField(ev,kCGKeyboardEventKeycode);
+    BOOL command=(CGEventGetFlags(ev)&kCGEventFlagMaskCommand)!=0;
+    if(command || code==0x33 || (code>=0x7b && code<=0x7e)){
+        editDraftKey(code,command,command?NSPasteboard.generalPasteboard:nil);
+        return;
     }
     UniChar buf[32];UniCharCount n=0;
     CGEventKeyboardGetUnicodeString(ev,32,&n,buf);
@@ -99,6 +122,10 @@ static void drawVoiceRow(void){
     fill(NSMakeRect(OskMargin,button.y,button.x-2*OskMargin,button.h),12,shade(0xffffff,0x39393b));
     if(speech)symbol(@"xmark",18,ink(),30,y);
     if(speech==JKReview){
+        if(correctionLabel){
+            fill(NSMakeRect(51,y-17,69,34),8,shade(0xe6f0ff,0x273c56));
+            text(correctionLabel,15,shade(0x005cbd,0x96caff),85,y,0);
+        }
         clip((OskRect){draftLeft(),button.y,draftWidth(),button.h},0,^{
             CTLineRef line=draftLine();
             CGFloat left=draftLeft()-scrollX;

@@ -10,12 +10,13 @@
 #include "BaldurKeyBoard.h"
 #include "BaldurLift.h"
 #import "VoiceTouch.h"
+#import "SystemKeys.h"
 
 enum { kMouse = OskSlots, kMostCells = 400 };           // the contact after the ten fingers; candidates shown at most
 static const double kLongSide = 189.4 / 25.4 * 163;     // the display's long side in iPad points: 189.4 mm
 static const double kRowHeight = 46, kCellHeight = 45;  // of the candidate grid, and of the nine-key list
 
-typedef enum { RoleNone, RoleKey, RoleCursor, RoleScroll, RoleGrip, RoleMenu, RoleIgnored, RoleVoice, RoleDraft } Role;
+typedef enum { RoleNone, RoleKey, RoleCursor, RoleScroll, RoleGrip, RoleMenu, RoleIgnored, RoleVoice, RoleDraft, RoleBubble, RoleRerecord } Role;
 typedef struct { double at, most, speed; bool across; OskRect area; } Scroll;
 enum { Strip, Grid, List, Scrolls };
 
@@ -30,11 +31,18 @@ static BaldurPinyin *gPinyin;
 static BaldurReading *gReading;         // nil: nothing is being composed
 static void (^gClosed)(void), (^gChanged)(void);
 static bool gShown, gSecret, gCursor, gExpanded, gMenu;
-static bool gVoiceEnabled=true;
+static bool gVoiceEnabled=true, gVoiceOnly;
+static bool gFollowInput, gSystemTyping;
 static bool gChinese = true, gNine, gFloating;     // what the user wants; refresh() finds what is possible
-enum { Docked, Floating, Nine, Sizes };
-static const struct { double least, most, usual; NSString *kept, *place; } kSize[Sizes] = {{0.6, 1.15, 1, @"Scale", nil}, {0.5, 1.1, 0.8, @"FloatScale", @"FloatPlace"}, {0.65, 1.3, 1, @"NineScale", @"NinePlace"}};
-static double gScale[Sizes] = {1, 0.8, 1};
+enum { Docked, Floating, Nine, SpeechPanel, Sizes };
+static const double kSpeechMinimum = 0.72;
+static const struct { double least, most, usual; NSString *kept, *place; } kSize[Sizes] = {
+    {0.6, 1.15, 1, @"Scale", nil},
+    {0.5, 1.1, 0.8, @"FloatScale", @"FloatPlace"},
+    {0.65, 1.3, 1, @"NineScale", @"NinePlace"},
+    {kSpeechMinimum, 1.3, kSpeechMinimum, @"SpeechScale", @"SpeechPlace"}
+};
+static double gScale[Sizes] = {1, 0.8, 1, kSpeechMinimum};
 static int gMenuRow = -1;
 static OskMode gMode;
 static OskBoard gBoard;
@@ -46,7 +54,8 @@ static bool gFlicked[64];
 static CFAbsoluteTime gFingerSeen;
 static int voiceSlot=-1;
 static unsigned voiceDown;
-static double voiceMouseUntil;
+static bool directDelete;
+static double voiceMouseUntil, deleteMouseUntil;
 static CGPoint gField;                  // what must stay visible
 static bool gHasField, gTop;
 static Scroll gScroll[Scrolls];
@@ -201,6 +210,7 @@ static void modifierChanged(void *context, OskMod m, bool on) {
         return;
     }
     for (int i = gBoard.keys; i < gBoard.count; ++i) if (gBoard.key[i].kind == OskModifier) show(i);
+    if (gSystemTyping) return; // sent with the physical key
     if (gSystem.locked()) return;       // it goes in with the key
     const unsigned now = osk_mods(gMods) & ~(1u << OskShift);
     emit(^{
@@ -213,7 +223,11 @@ static void modifierChanged(void *context, OskMod m, bool on) {
 
 static NSString *sourceProperty(TISInputSourceRef source, CFStringRef name) { return source ? (__bridge NSString *)TISGetInputSourceProperty(source, name) : nil; }
 static id currentSource(void) { return CFBridgingRelease(TISCopyCurrentKeyboardInputSource()); }
-// While this keyboard is up, macOS uses a plain layout: an input method would take the letters for its own composition.
+static NSString *sourceName(void) {
+    id source = currentSource();
+    return sourceProperty((__bridge TISInputSourceRef)source, kTISPropertyLocalizedName) ?: @"系统";
+}
+// Only built-in layouts borrow a plain input source. Respect manual changes when restoring.
 static void asciiLayout(bool on) {
     static id before, ours;
     if (on) {
@@ -275,6 +289,8 @@ static void symbol(NSString *name, double size, NSColor *color, double x, double
 }
 
 static void clip(OskRect r, double radius, void (^draw)(void));
+static void refresh(void);
+static void release(void);
 #import "Dictation.h"
 static NSString *symbolOf(const OskKey *k) {
     switch (k->kind) {
@@ -287,7 +303,7 @@ static NSString *symbolOf(const OskKey *k) {
         case OskPaste: return @"doc.on.clipboard";
         case OskFloat: return gMode.floating ? @"pip.exit" : @"pip.enter";
         case OskLift: return @"dock.arrow.up.rectangle";
-        case OskLayout: return gMode.nine ? @"keyboard" : @"square.grid.3x3";
+        case OskLayout: return @"keyboard";
         case OskMore: return gExpanded ? @"chevron.up" : @"chevron.down";
         case OskArrow: return @[@"arrow.left", @"arrow.right", @"arrow.down", @"arrow.up"][k->code - 0x7b];
         case OskModifier: {
@@ -298,13 +314,14 @@ static NSString *symbolOf(const OskKey *k) {
         default: return nil;
     }
 }
+#import "VoiceOnly.h"
 static void drawKey(int i) {
     const OskKey *k = &gBoard.key[i];
     if (k->kind == OskCandidates || k->kind == OskList) return;
     const NSRect r = rect(k->r);
     const double x = NSMidX(r), y = NSMidY(r), h = NSHeight(r);
     const OskSticky *s = k->kind == OskModifier ? &gMods[k->code] : NULL;
-    const bool lit = k->bar && (s ? s->on : k->kind == OskLift && gWay == InLayer);
+    const bool lit = k->bar && (s ? s->on : k->kind == OskLayout ? choosingKeyboard : k->kind == OskLift && gWay == InLayer);
     const bool idle = !gMode.composing && (k->kind == OskSplit || k->kind == OskChoose || k->kind == OskRetype);
     if (lit) fill(r, 10, shade(0x007aff, 0x0a84ff));
     else if (!k->bar) fill(r, 11, shade(0xffffff, 0x444444));
@@ -315,12 +332,16 @@ static void drawKey(int i) {
     if (k->kind == OskSpace) {
         if (gMode.nine) text(gMode.composing ? @"选定" : @"空格", 18, color, x, y, 3);
         else if (gMode.composing) text(@"选定", 18, color, x, y, 3);
-        else text(gMode.chinese ? @"拼" : @"A", 13, faint(), NSMaxX(r) - 16, NSMaxY(r) - 14, 0);
+        else if (gSystemTyping) {
+            NSString *name = sourceName();
+            if ([name sizeWithAttributes:look(15,ink(),0)].width > r.size.width-12) name = @"系统";
+            text(name,15,ink(),x,y,0);
+        } else text(gMode.chinese ? @"拼" : @"A", 13, faint(), NSMaxX(r) - 16, NSMaxY(r) - 14, 0);
         return;
     }
     if (k->kind == OskReturn && !gReading && (speech==JKReview || speech==JKListening)) {
         fill(r,11,shade(0x007aff,0x0a84ff));
-        text(speech==JKReview ? @"填入" : @"停止",18,NSColor.whiteColor,x,y,0);
+        text(gMode.voiceEditing?@"完成":speech==JKReview ? @"填入" : @"停止",18,NSColor.whiteColor,x,y,0);
         return;
     }
     if (k->kind == OskReturn && (gMode.nine || gMode.composing)) {
@@ -415,11 +436,11 @@ static void drawGrid(void) {
 }
 
 static NSString *say(NSString *english, NSString *chinese) { return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english; }
-enum { MenuVoice = 3, MenuAutoPopup, MenuSettings, MenuRows, MenuRowHeight = 40 };
+enum { MenuVoice = 3, MenuAutoPopup, MenuFollow, MenuSolo, MenuModel, MenuSettings, MenuRows, MenuRowHeight = 35 };
 static OskRect menuRect(void) {
     const OskKey *k = keyOf(OskGlobe);
     const OskRect g = k ? k->r : (OskRect){0};
-    const double w = 248, h = MenuRows * MenuRowHeight;
+    const double w = 264, h = MenuRows * MenuRowHeight;
     return (OskRect){fmin(fmax(g.x, OskMargin), gBoard.width - OskMargin - w), fmax(4.0, g.y - h - 8), w, h};
 }
 static int menuRowAt(double x, double y) {
@@ -437,28 +458,37 @@ static void drawMenu(void) {
     [shadow set];
     fill(rect(m), 16, shade(0xfafafc, 0x333335));
     [NSGraphicsContext restoreGraphicsState];
-    NSString *const names[MenuRows] = {say(@"Pinyin, 26 keys", @"拼音 26键"), say(@"Pinyin, 9 keys", @"拼音 九宫格"),
+    NSString *const names[MenuRows] = {
+        gFollowInput && speech!=JKReview ? say(@"System, 26 keys",@"系统 26 键") : say(@"Pinyin, 26 keys", @"拼音 26 键"),
+        say(@"Pinyin, 9 keys", @"拼音 九宫格"),
         @"English",
         baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice (Install)", @"语音(下载模型)"),
         say(@"Auto-show", @"自动弹出"),
-        say(@"Keyboard Settings…", @"键盘与语音设置…")};
+        say(@"Follow IME",@"跟随系统输入法"),
+        say(@"Voice only",@"单键语音"),
+        say(@"Voice AI / Lexicon…", @"语音纠错与词库…"),
+        say(@"Keyboard Settings…", @"键盘与语音设置…")
+    };
     const int now = !gChinese ? 2 : gNine ? 1 : 0;
     for (int i = 0; i < MenuRows; ++i) {
         const NSRect row = NSMakeRect(m.x, m.y + i * MenuRowHeight, m.w, MenuRowHeight);
         if (i == gMenuRow) fill(NSInsetRect(row, 5, 4), 10, shade(0xdcdde2, 0x555557));
         [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 11) withAttributes:look(17, ink(), 0)];
         if (i == now) symbol(@"checkmark", 15, ink(), m.x + 24, NSMidY(row));
-        if(i==MenuVoice || i==MenuAutoPopup){
-            const bool on=i==MenuVoice ? voiceActive() : juniorAutoPopupEnabled();
+        if(i==MenuSolo){
             fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
-            symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",15,ink(),m.x+24,NSMidY(row));
+            symbol(@"waveform",15,ink(),m.x+24,NSMidY(row));
+        } else if (i == MenuModel || i == MenuSettings) {
+            fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
+            symbol(i == MenuModel ? @"sparkles" : @"gearshape.fill", 15, ink(), m.x + 24, NSMidY(row));
+            symbol(@"chevron.right", 13, faint(), NSMaxX(row) - 22, NSMidY(row));
+        } else if(i>=MenuVoice){
+            const bool on=i==MenuVoice ? voiceActive() : i==MenuFollow ? gFollowInput : juniorAutoPopupEnabled();
+            fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
+            symbol(i==MenuVoice ? @"mic.fill" : i==MenuFollow ? @"globe" : @"keyboard",15,ink(),m.x+24,NSMidY(row));
             double x=NSMaxX(row)-56,y=NSMidY(row);
             fill(NSMakeRect(x,y-12,42,24),12,on?NSColor.systemGreenColor:shade(0xb6b6bc,0x666669));
             fill(NSMakeRect(x+(on?20:2),y-10,20,20),10,NSColor.whiteColor);
-        } else if (i == MenuSettings) {
-            fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
-            symbol(@"gearshape.fill", 15, ink(), m.x + 24, NSMidY(row));
-            symbol(@"chevron.right", 13, faint(), NSMaxX(row) - 22, NSMidY(row));
         }
     }
 }
@@ -478,7 +508,131 @@ static void drawHandles(void) {
     }
 }
 
-@implementation KeysView
+static double keyOffset(void) {
+    return gMode.voiceEditing ? OskEditorTop : 0;
+}
+@implementation KeysView {
+    id _directId[OskSlots];
+    bool _mouseDown;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.allowedTouchTypes = NSTouchTypeMaskDirect;
+    }
+    return self;
+}
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (int)directSlotForIdentity:(id)ident allocate:(BOOL)alloc {
+    if (!ident) return -1;
+    for (int i = 0; i < OskSlots; ++i) {
+        if (_directId[i] && [_directId[i] isEqual:ident]) return i;
+    }
+    if (!alloc) return -1;
+    for (int i = 0; i < OskSlots; ++i) {
+        if (!_directId[i] && gContact[i].role == RoleNone) {
+            _directId[i] = ident;
+            return i;
+        }
+    }
+    for (int i = 0; i < OskSlots; ++i) {
+        if (!_directId[i]) {
+            _directId[i] = ident;
+            return i;
+        }
+    }
+    return -1;
+}
+- (CGPoint)screenTopDownPointForTouch:(NSTouch *)t {
+    NSPoint local = [t locationInView:self];
+    NSPoint winPt = [self convertPoint:local toView:nil];
+    NSPoint scr = self.window ? [self.window convertPointToScreen:winPt] : winPt;
+    return CGPointMake(scr.x, fromTop(scr.y));
+}
+- (void)handleDirectTouches:(NSSet<NSTouch *> *)set phase:(NSTouchPhase)phase {
+    if (!set.count || gWay != InWindow || !gShown) return;
+    gFingerSeen = CFAbsoluteTimeGetCurrent();
+    for (NSTouch *t in set) {
+        if (t.type != NSTouchTypeDirect) continue;
+        CGPoint p = [self screenTopDownPointForTouch:t];
+        if (phase == NSTouchPhaseBegan) {
+            int slot = [self directSlotForIdentity:t.identity allocate:YES];
+            if (slot >= 0) contact(slot, p, true, false);
+        } else if (phase == NSTouchPhaseMoved) {
+            int slot = [self directSlotForIdentity:t.identity allocate:YES];
+            if (slot >= 0) contact(slot, p, true, false);
+        } else if (phase == NSTouchPhaseEnded || phase == NSTouchPhaseCancelled) {
+            bool cancelled = (phase == NSTouchPhaseCancelled);
+            int slot = [self directSlotForIdentity:t.identity allocate:NO];
+            if (slot >= 0) {
+                contact(slot, p, false, cancelled);
+                _directId[slot] = nil;
+            } else if (!cancelled) {
+                // Recover coalesced ultra-fast direct taps where AppKit delivers .ended without .began.
+                slot = [self directSlotForIdentity:t.identity allocate:YES];
+                if (slot >= 0) {
+                    contact(slot, p, true, false);
+                    contact(slot, p, false, false);
+                    _directId[slot] = nil;
+                }
+            }
+        }
+    }
+    [CATransaction flush];
+}
+- (void)touchesBeganWithEvent:(NSEvent *)event {
+    [self handleDirectTouches:[event touchesMatchingPhase:NSTouchPhaseBegan inView:self] phase:NSTouchPhaseBegan];
+}
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    [self handleDirectTouches:[event touchesMatchingPhase:NSTouchPhaseMoved inView:self] phase:NSTouchPhaseMoved];
+}
+- (void)touchesEndedWithEvent:(NSEvent *)event {
+    [self handleDirectTouches:[event touchesMatchingPhase:NSTouchPhaseEnded inView:self] phase:NSTouchPhaseEnded];
+}
+- (void)touchesCancelledWithEvent:(NSEvent *)event {
+    [self handleDirectTouches:[event touchesMatchingPhase:NSTouchPhaseCancelled inView:self] phase:NSTouchPhaseCancelled];
+}
+- (void)clearDirectTouches {
+    for (int i = 0; i < OskSlots; ++i) _directId[i] = nil;
+    _mouseDown = false;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    [self removeAllToolTips];
+    if(!gMode.voiceOnly || gMode.voiceEditing){
+        const OskKey *key=keyOf(OskLayout);
+        if(key){
+            NSRect r=rect(key->r);
+            r.origin.y+=keyOffset();
+            [self addToolTipRect:NSMakeRect(r.origin.x*gUnit,r.origin.y*gUnit,r.size.width*gUnit,r.size.height*gUnit)
+                           owner:self userData:(void *)(intptr_t)BubbleSwitch];
+        }
+        return;
+    }
+    for(int i=BubbleSwitch;i<=BubbleReturn;i++){
+        NSRect r=bubbleControl(i);
+        [self addToolTipRect:NSMakeRect(r.origin.x*gUnit,r.origin.y*gUnit,r.size.width*gUnit,r.size.height*gUnit)
+                       owner:self userData:(void *)(intptr_t)i];
+    }
+}
+- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)p userData:(void *)data {
+    BubbleAction action=(BubbleAction)(intptr_t)data;
+    if(action==BubbleSwitch && !gSecret)return @"切换键盘";
+    if(!gMode.voiceOnly || gMode.voiceEditing || bubbleAt(p.x/gUnit,p.y/gUnit)!=action)return nil;
+    switch(action){
+        case BubbleSwitch:return @"切换键盘";
+        case BubbleClose:return @"关闭键盘";
+        case BubbleCopy:return speech!=JKReview?@"复制":selection.length?@"复制选中文字":@"复制气泡全文";
+        case BubblePaste:return speech==JKReview?@"粘贴到气泡":@"粘贴";
+        case BubbleLeft:return @"向左";
+        case BubbleDown:return @"向下";
+        case BubbleUp:return @"向上";
+        case BubbleRight:return @"向右";
+        case BubbleDelete:return @"退格，长按连续删除";
+        case BubbleReturn:return speech==JKReview?@"填入草稿":@"回车";
+        default:return nil;
+    }
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
@@ -494,53 +648,106 @@ static void drawHandles(void) {
     NSAffineTransform *scale = [NSAffineTransform transform];
     [scale scaleBy:gUnit];
     [scale concat];
+    if(gMode.voiceOnly){
+        drawVoiceOnly();
+        drawHandles();
+        if(gMode.voiceEditing){
+            [NSGraphicsContext saveGraphicsState];
+            NSAffineTransform *shift=[NSAffineTransform transform];
+            [shift translateXBy:0 yBy:OskEditorTop];
+            [shift concat];
+            for(int i=0;i<gBoard.count;i++)if(!gExpanded || gBoard.key[i].bar)drawKey(i);
+            drawStrip();
+            if(gExpanded)drawGrid();else drawList();
+            if(gMenu)drawMenu();
+            [NSGraphicsContext restoreGraphicsState];
+        }
+        if(choosingKeyboard)drawKeyboardChooser();
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
     const NSRect part = NSMakeRect(NSMinX(dirty) / gUnit, NSMinY(dirty) / gUnit, NSWidth(dirty) / gUnit, NSHeight(dirty) / gUnit);
     // Docked, only the corners at the inner edge are round.
     NSRect all = NSMakeRect(0, 0, gBoard.width, gBoard.height);
-    if (!gBoard.block) all = NSMakeRect(0, dockedAtTop() ? -40 : 0, gBoard.width, gBoard.height + 40);
+    if (!gBoard.block) {
+        if (dockedAtTop()) all.origin.y -= 40;
+        all.size.height += 40;
+    }
     if (gWay == InLayer) all = NSInsetRect(all, 0, -40);        // there is nothing behind its corners
     fill(all, 20, board());
     drawHandles();
     for (int i = 0; i < gBoard.count; ++i)
-        if (NSIntersectsRect(rect(gBoard.key[i].r), part) && (!gExpanded || gBoard.key[i].bar)) drawKey(i);
+        if (NSIntersectsRect(rect(gBoard.key[i].r), part) && (!gExpanded || i < gBoard.digits || gBoard.key[i].bar)) drawKey(i);
     drawStrip();
     if (gExpanded) drawGrid();
     else drawList();
     if (gMenu) drawMenu();
     if(voiceActive())drawVoiceRow();
+    if(choosingKeyboard)drawKeyboardChooser();
     [NSGraphicsContext restoreGraphicsState];
 }
 
-// A mouse. macOS makes a click out of every finger as well; the finger's own report may come a moment later, so the click waits for it.
-- (void)mouse:(int)phase {
-    CGPoint p = NSEvent.mouseLocation;
-    p.y = fromTop(p.y);
-    static unsigned clicks;
-    static bool down;
-    if (phase == 1 && down && gContact[kMouse].role != RoleNone) contact(kMouse, p, true, false);
-    if (phase == 2) {
-        if (down) contact(kMouse, p, false, false);
-        down = false;
+static bool deleteAt(double x,double y){
+    if(gMenu || choosingKeyboard || gExpanded || gCursor)return false;
+    if(gMode.voiceOnly && !gMode.voiceEditing)
+        return NSPointInRect(NSMakePoint(x,y),bubbleControl(BubbleDelete));
+    int key=osk_key_at(&gBoard,x,y-(gMode.voiceEditing?OskEditorTop:0));
+    return key>=0 && gBoard.key[key].kind==OskDelete;
+}
+// Direct mouse/trackpad clicks. Direct touch is handled natively via NSTouchTypeMaskDirect above,
+// so ignore macOS-synthesized mouse events right after a finger event, and dispatch real mouse
+// clicks immediately using event.locationInWindow (NSEvent.mouseLocation is stale on lock screen
+// when NSMouseEmulationPostsMouseMoved=false).
+- (void)mouse:(int)phase event:(NSEvent *)event {
+    if (CFAbsoluteTimeGetCurrent() - gFingerSeen < 0.25) {
+        if (phase == 2) _mouseDown = false;
         return;
     }
-    if (phase) return;
-    const unsigned click = ++clicks;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (click != clicks || CFAbsoluteTimeGetCurrent() - gFingerSeen < 0.7) return;
+    NSPoint scr = event.window
+        ? [event.window convertPointToScreen:event.locationInWindow]
+        : NSEvent.mouseLocation;
+    CGPoint p = CGPointMake(scr.x, fromTop(scr.y));
+    if (phase == 0) {
+        _mouseDown = true;
         contact(kMouse, p, true, false);
-        down = NSEvent.pressedMouseButtons & 1;
-        if (!down) contact(kMouse, p, false, false);
-    });
+        [CATransaction flush];
+        return;
+    }
+    if (phase == 1) {
+        if (_mouseDown && gContact[kMouse].role != RoleNone) {
+            contact(kMouse, p, true, false);
+            [CATransaction flush];
+        }
+        return;
+    }
+    if (phase == 2) {
+        if (_mouseDown) {
+            contact(kMouse, p, false, false);
+            [CATransaction flush];
+        }
+        _mouseDown = false;
+    }
 }
 - (BOOL)voicePointer:(NSEvent *)event phase:(int)phase {
     static NSUInteger held;
-    if(!voiceActive()){held=0;return NO;}
+    if (CFAbsoluteTimeGetCurrent() - gFingerSeen < 0.25) {
+        if (phase == 2) held = 0;
+        return YES;
+    }
     NSUInteger button=1UL<<event.buttonNumber;
     NSPoint local=[self convertPoint:event.locationInWindow fromView:nil];
+    const double y=local.y/gUnit;
     if(!phase){
         if(voiceSlot>=0)return YES;
-        if(local.y/gUnit<OskVoiceTop || local.y/gUnit>=OskVoiceTop+OskVoiceHeight)return NO;
-        if(local.x/gUnit>=osk_voice(&gBoard).x && event.timestamp<=voiceMouseUntil)return YES;
+        if(deleteAt(local.x/gUnit,y)){
+            if(event.timestamp<=deleteMouseUntil)return YES;
+        }else if(!voiceActive())return NO;
+        else if(gMode.voiceOnly){
+            if(!gMode.voiceEditing && hitsSpeechButton(local.x/gUnit,y) && event.timestamp<=voiceMouseUntil)return YES;
+        }else{
+            if(y<osk_voice_top(&gBoard) || y>=osk_voice_top(&gBoard)+OskVoiceHeight)return NO;
+            if(local.x/gUnit>=osk_voice(&gBoard).x && event.timestamp<=voiceMouseUntil)return YES;
+        }
         if(gContact[kMouse].role!=RoleNone)return YES;
         held=button;
     }else if(held!=button)return NO;
@@ -551,16 +758,24 @@ static void drawHandles(void) {
     contact(kMouse,p,phase!=2,false);
     return YES;
 }
-- (void)mouseDown:(NSEvent *)event { if(![self voicePointer:event phase:0])[self mouse:0]; }
-- (void)mouseDragged:(NSEvent *)event { if(![self voicePointer:event phase:1])[self mouse:1]; }
-- (void)mouseUp:(NSEvent *)event { if(![self voicePointer:event phase:2])[self mouse:2]; }
+- (void)mouseDown:(NSEvent *)event { if(![self voicePointer:event phase:0])[self mouse:0 event:event]; }
+- (void)mouseDragged:(NSEvent *)event { if(![self voicePointer:event phase:1])[self mouse:1 event:event]; }
+- (void)mouseUp:(NSEvent *)event { if(![self voicePointer:event phase:2])[self mouse:2 event:event]; }
 - (void)rightMouseDown:(NSEvent *)event { [self voicePointer:event phase:0]; }
 - (void)rightMouseDragged:(NSEvent *)event { [self voicePointer:event phase:1]; }
 - (void)rightMouseUp:(NSEvent *)event { [self voicePointer:event phase:2]; }
-- (void)scrollWheel:(NSEvent *)event { (void)event; }
+- (void)scrollWheel:(NSEvent *)event {
+    if(!gMode.voiceOnly || speech!=JKReview)return;
+    NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+    if(bubbleAt(p.x/gUnit,p.y/gUnit)==BubbleBody)
+        scrollBubble(-event.scrollingDeltaY*(event.hasPreciseScrollingDeltas?1:16)/gUnit);
+}
 @end
 
-static void showRect(OskRect r) { [gView setNeedsDisplayInRect:NSInsetRect(NSMakeRect(r.x * gUnit, r.y * gUnit, r.w * gUnit, r.h * gUnit), -1, -1)]; }
+static void showRect(OskRect r) {
+    r.y+=keyOffset();
+    [gView setNeedsDisplayInRect:NSInsetRect(NSMakeRect(r.x * gUnit, r.y * gUnit, r.w * gUnit, r.h * gUnit), -1, -1)];
+}
 // A pressed key gets a thin grey or white sheet over it, a layer of its own: nothing is drawn again for it, so it is on its way to the screen
 // within the same millisecond.
 @interface ShadeView : NSView
@@ -592,7 +807,7 @@ static void darken(int key, bool on) {
     if (on) {
         const OskKey *k = &gBoard.key[key];
         gShadeKey[slot] = key;
-        v.frame = NSMakeRect(k->r.x * gUnit, k->r.y * gUnit, k->r.w * gUnit, k->r.h * gUnit);
+        v.frame = NSMakeRect(k->r.x * gUnit, (k->r.y+keyOffset()) * gUnit, k->r.w * gUnit, k->r.h * gUnit);
         v.layer.cornerRadius = (k->bar ? 10 : 11) * gUnit;
         v.layer.backgroundColor = [NSColor colorWithWhite:gNight ? 1 : 0.1 alpha:k->bar ? 0.12 : 0.22].CGColor;
     } else gShadeKey[slot] = -1;
@@ -709,18 +924,23 @@ static void handsOff(void) {        // the fingers that are down now do nothing 
     }
     gCursor = gDragged = false;
 }
-static int sizeNow(void) { return gMode.nine ? Nine : gMode.floating ? Floating : Docked; }
+static int sizeNow(void) { return gMode.voiceOnly ? SpeechPanel : gMode.nine ? Nine : gMode.floating ? Floating : Docked; }
 static NSSize measure(void) {        // the keys at the size the user gave them, and what that makes the panel
     const NSRect all = gSystem.screen(true);
     const int n = sizeNow();
     double scale = fmin(fmax(gScale[n], kSize[n].least), kSize[n].most);
     const double plain = fmax(all.size.width, all.size.height) / kLongSide;
-    if (n != Docked) scale = fmin(scale, (all.size.width - 16) / ((n == Nine ? OskNineWidth : OskFloatWidth) * plain));
+    if (n == SpeechPanel) {
+        osk_layout(&gBoard,gMode,0);
+        scale=fmin(scale,fmin((all.size.width-16)/gBoard.width,(NSHeight(gSystem.screen(false))-16)/gBoard.height)/plain);
+    }
+    else if (n != Docked) scale = fmin(scale, (all.size.width - 16) / ((n == Nine ? OskNineWidth : OskFloatWidth) * plain));
     gUnit = plain * scale;
     osk_layout(&gBoard, gMode, all.size.width / gUnit);
     lighten();
-    if (gWay == InLayer) return NSMakeSize(all.size.width, osk_lift_rows(gBoard.height * gUnit, layerScale(), gGlass.most) / layerScale());
-    return NSMakeSize(ceil(gBoard.width * gUnit), ceil(gBoard.height * gUnit));
+    const double height = gBoard.height * gUnit;
+    if (gWay == InLayer) return NSMakeSize(all.size.width, osk_lift_rows(height, layerScale(), gGlass.most) / layerScale());
+    return NSMakeSize(ceil(gBoard.width * gUnit), ceil(height));
 }
 static NSRect roomFor(NSSize size) {        // where the lower left corner of a block of this size may be
     const NSRect all = gSystem.screen(true), room = gSystem.screen(false);
@@ -798,7 +1018,7 @@ static void arrange(void) {                         // where the candidates are
     const OskKey *strip = keyOf(OskCandidates), *list = keyOf(OskList);
     gScroll[Strip] = (Scroll){.across = true};
     if (strip) gScroll[Strip].area = strip->r, gScroll[Strip].most = fmax(x - strip->r.w, 0);
-    const OskRect grid = {0, OskBar, gBoard.width, OskVoiceTop - OskBar};
+    const OskRect grid = {0, osk_keys_top(&gBoard), gBoard.width, OskVoiceTop - OskBar};
     gScroll[Grid] = (Scroll){.area = grid, .most = fmax(y + kRowHeight - grid.h, 0)};
     gScroll[List] = (Scroll){0};
     if (list) gScroll[List].area = list->r, gScroll[List].most = fmax(listItems().count * kCellHeight - list->r.h, 0);
@@ -837,7 +1057,7 @@ static void upBy(double top, double bottom) {       // how far the picture has t
 static void carryAtReference(bool preserve) {
     static unsigned turns;
     const bool lift = gShown && !gMode.nine && !gMode.floating && gGlass.width && !gSystem.locked() && wishes() &&
-        (osk_height(false)-(voiceActive()?0:OskVoiceHeight)) * fmin(fmax(gScale[Docked], kSize[Docked].least), kSize[Docked].most) * gSystem.screen(true).size.width / kLongSide * layerScale() <= gGlass.most;
+        (osk_height(false)-(voiceActive()?0:OskVoiceHeight)+(gMode.numberRow?OskNumberHeight:0)) * fmin(fmax(gScale[Docked], kSize[Docked].least), kSize[Docked].most) * gSystem.screen(true).size.width / kLongSide * layerScale() <= gGlass.most;
     const Way was = gWay, to = !gShown ? NotShown : lift ? InLayer : InWindow;
     const bool waited = gWaits;
     ++gPlaces;
@@ -861,17 +1081,27 @@ static void carryAtReference(bool preserve) {
 }
 static void carry(void){carryAtReference(false);}
 static void refresh(void) {         // after anything the mode depends on
-    OskMode m = {.chinese = gChinese && gPinyin.usable && !gSecret, .page = gMode.page, .composing = gReading != nil};
+    bool solo = gVoiceOnly && voiceActive() && !gSecret && !gSystem.locked();
+    bool follow = !solo && gFollowInput && gChinese && !gNine && !gSecret && speech!=JKReview;
+    if (follow != gSystemTyping) {
+        for (int i=0; i<OskMods; ++i) osk_mod_off(gMods,i,modifierChanged,NULL);
+        releaseSystemKey();
+        gSystemTyping = follow;
+    }
+    bool editing=solo && editingBubble && speech==JKReview;
+    OskMode m = {.voiceOnly=solo,.voiceEditing=editing, .chinese = (!solo || editing) && !follow && gChinese && gPinyin.usable && !gSecret, .page = gMode.page, .composing = gReading != nil};
     m.nine = m.chinese && gNine;
+    m.numberRow = gFollowInput && !solo && !m.nine;
     m.hideVoice = !voiceActive();
-    m.floating = (gFloating || gSystem.locked()) && !m.nine;
+    m.floating = (solo || gFloating || gSystem.locked()) && !m.nine;
     m.lifts = gGlass.width && !m.nine && !m.floating;
     if (!m.chinese) m.composing = false;
     if (!m.composing) gExpanded = false;
-    const bool resize = m.nine != gMode.nine || m.floating != gMode.floating || m.hideVoice != gMode.hideVoice;
+    const bool resize = m.numberRow != gMode.numberRow || m.voiceEditing!=gMode.voiceEditing || m.voiceOnly != gMode.voiceOnly || m.nine != gMode.nine || m.floating != gMode.floating || m.hideVoice != gMode.hideVoice;
     const bool other = m.chinese != gMode.chinese || resize || m.page != gMode.page;
     if (other) letGo(0, resize || m.page != gMode.page);
     else if (m.composing != gMode.composing) letGo(gBoard.keys, true);
+    if (resize || m.composing || gSecret)choosingKeyboard=NO;
     if (resize) {
         lighten();
         gMenu = false;
@@ -884,6 +1114,7 @@ static void refresh(void) {         // after anything the mode depends on
     gView.needsDisplay = YES;
 }
 static void reading(BaldurReading *r) {
+    if (r && (gSystemTyping || gSecret || (gMode.voiceOnly && !gMode.voiceEditing))) return;
     const bool before = gReading != nil, wasList = gMode.nine;
     gReading = r;
     if (before != (r != nil) || !r) {
@@ -895,17 +1126,34 @@ static void reading(BaldurReading *r) {
     else showBar();
     if (wasList && keyOf(OskList)) showRect(keyOf(OskList)->r);
 }
+static void syncInputSource(void) {
+    if (gShown) gSystem.ascii(!gMode.voiceOnly && gPinyin.usable && !(gFollowInput && gChinese && !gNine && !gSecret));
+}
 static void language(bool chinese, bool nine) {
-    if ((chinese != gChinese || nine != gNine) && gPinyin.busy) [gPinyin edit:BaldurRaw otherwise:nil];
+    if (gPinyin.busy && (chinese != gChinese || nine != gNine || gFollowInput)) {
+        if (gFollowInput && chinese && !nine) {
+            [gPinyin forget];
+            gReading = nil;
+        } else [gPinyin edit:BaldurRaw otherwise:nil];
+    }
     gChinese = chinese;
     gNine = nine;
     [gStore setBool:chinese forKey:@"Chinese"];
     [gStore setBool:nine forKey:@"NineKeys"];
     gMode.page = OskLetters;
     refresh();
+    syncInputSource();
+}
+bool juniorFollowsInput(void) { return gFollowInput; }
+void juniorToggleFollow(void) {
+    gFollowInput = !gFollowInput;
+    [gStore setBool:gFollowInput forKey:@"FollowSystemInput"];
+    if (gFollowInput && !gMode.voiceOnly && !gMode.nine) language(true,false);
+    else { refresh(); syncInputSource(); }
+    if (gChanged) gChanged();
 }
 static void checkSecret(void) {     // a password: English, no candidates, nothing learned
-    const bool secret = gSystem.secret();
+    const bool secret = gSystem.secret() || modelSettings.window.isKeyWindow;
     if (secret == gSecret) return;
     juniorCancelVoice();
     gSecret = secret;
@@ -915,6 +1163,7 @@ static void checkSecret(void) {     // a password: English, no candidates, nothi
     gReading = nil;
     gMode.page = OskLetters;
     refresh();
+    syncInputSource();
 }
 
 // ---------------------------------------------------------------- keys
@@ -927,9 +1176,32 @@ static void followText(bool anywhere) {     // what is typed may leave the part 
         if (gWay == InLayer) gTyped();
     });
 }
+static void physicalKey(uint16_t code, unsigned mods) {
+    if (!gShown || gSecret || gSystem.secret() || speech!=JKIdle) return;
+    NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || [front.bundleIdentifier isEqual:@"com.apple.loginwindow"]) return;
+    bool trial = juniorTrialFocused();
+    if (trial && front.processIdentifier!=getpid()) return;
+    if (!trial && (front.processIdentifier==getpid() || NSApp.active || !juniorCanPost())) { NSBeep(); return; }
+    if (!systemTap(code,mods)) {
+        if (trial) juniorTrialKey(code,flags(mods));
+        else stroke(code,mods,NULL,0);
+    }
+}
+static void repeatKey(int f,bool again,dispatch_block_t next){
+    static int repeats[OskFingers];
+    repeats[f]=again ? repeats[f]+1 : 0;
+    pid_t front=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    after(f,!again ? 0.4 : repeats[f]<12 ? 0.09 : 0.045,^{
+        stopTimer(f);
+        if(!gShown || (f==kMouse && !(NSEvent.pressedMouseButtons&3)) ||
+           front!=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier)return;
+        next();
+    });
+}
 static void strike(int f, int key, bool again, NSUInteger draft) {       // the ones that act at once and repeat
-    if(draft && draft!=__atomic_load_n(&editTicket,__ATOMIC_ACQUIRE))return;
     const OskKey k = gBoard.key[key];
+    if(k.kind==OskDelete && draft!=__atomic_load_n(&editTicket,__ATOMIC_ACQUIRE))return;
     const unsigned mods = osk_mods(gMods);
     dispatch_block_t send = ^{
         if(!draft){stroke(k.code, mods, NULL, 0);return;}
@@ -938,23 +1210,23 @@ static void strike(int f, int key, bool again, NSUInteger draft) {       // the 
             if(draft==__atomic_load_n(&editTicket,__ATOMIC_ACQUIRE))eraseDraft();
         });
     };
-    if (k.kind == OskDelete && gMode.chinese && !(mods & ~(1u << OskShift))) [gPinyin edit:again ? BaldurEraseAgain : BaldurErase otherwise:send];
+    if (gSystemTyping) physicalKey(k.code,mods);
+    else if (k.kind == OskDelete && gMode.chinese && !(mods & ~(1u << OskShift))) [gPinyin edit:again ? BaldurEraseAgain : BaldurErase otherwise:send];
     else emit(send);
     osk_mods_spent(gMods, modifierChanged, NULL);
     followText(k.kind == OskArrow);
-    static int repeats[OskFingers];
-    repeats[f] = again ? repeats[f] + 1 : 0;
-    after(f, !again ? 0.4 : repeats[f] < 12 ? 0.09 : 0.045, ^{ strike(f, key, true,draft); });
+    repeatKey(f,again,^{strike(f,key,true,draft);});
 }
 static void sendKey(uint16_t code, unsigned mods) {
-    emit(^{ stroke(code, mods, NULL, 0); });
+    if (gSystemTyping) physicalKey(code,mods);
+    else emit(^{ stroke(code, mods, NULL, 0); });
     osk_mods_spent(gMods, modifierChanged, NULL);
 }
 static void character(NSString *s, bool letter) {
     const unsigned mods = osk_mods(gMods);
     uint16_t code;
     bool shift;
-    if (mods & ~(1u << OskShift) && s.length == 1 && osk_ascii([s characterAtIndex:0], &code, &shift)) {    // a shortcut
+    if ((gSystemTyping || (mods & ~(1u << OskShift))) && s.length == 1 && osk_ascii([s characterAtIndex:0], &code, &shift)) {
         sendKey(code, mods | (shift ? 1u << OskShift : 0));
         return;
     }
@@ -970,10 +1242,21 @@ static void page(int name) {
     refresh();
 }
 
+static void finishBubbleEdit(void){
+    if(gReading || gPinyin.busy){NSBeep();return;}
+    if(!speechText.length){juniorCancelVoice();return;}
+    release();
+    editingBubble=NO;
+    bubbleCursor=YES;
+    gMode.page=OskLetters;
+    refresh();
+    revealBubble(selection.location);
+}
 static void typed(void *context, int f, int key, OskEvent event) {
     (void)context;
     const OskKey k = gBoard.key[key];
     if (event == OskPressed) {
+        if(k.kind!=OskLayout && speech==JKReview && correctionLabel){startDraftEdit();revealDraft(selection.location);}
         ++gPressed[key];
         darken(key, true);
         if (k.kind == OskModifier) osk_mod_down(gMods, k.code, CFAbsoluteTimeGetCurrent(), modifierChanged, NULL);
@@ -987,7 +1270,7 @@ static void typed(void *context, int f, int key, OskEvent event) {
             feel(2);
             gView.needsDisplay = YES;
         });
-        if (k.kind == OskGlobe && gPinyin.usable && !gSecret) after(f, 0.4, ^{
+        if (k.kind == OskGlobe && !gSecret && !gMode.voiceEditing) after(f, 0.4, ^{
             osk_lift(&gHand, f, true);
             gContact[f].role = RoleMenu;
             gContact[f].moved = false;
@@ -1015,6 +1298,9 @@ static void typed(void *context, int f, int key, OskEvent event) {
         return;
     }
     followText(false);
+    if(gMode.voiceEditing && (k.kind==OskDismiss || k.kind==OskFloat)){
+        finishBubbleEdit();return;
+    }
     if (event == OskTypedFlick) {
         character(@(k.flick), false);
         return;
@@ -1026,7 +1312,8 @@ static void typed(void *context, int f, int key, OskEvent event) {
         case OskSplit: [gPinyin type:@"'"]; break;
         case OskSpace: case OskReturn: {
             dispatch_block_t send = ^{ stroke(k.code, mods, NULL, 0); };
-            if (gMode.chinese) [gPinyin edit:k.kind == OskSpace ? BaldurTake : BaldurRaw otherwise:send];
+            if (gSystemTyping) physicalKey(k.code,mods);
+            else if (gMode.chinese) [gPinyin edit:k.kind == OskSpace ? BaldurTake : BaldurRaw otherwise:send];
             else emit(send);
             osk_mods_spent(gMods, modifierChanged, NULL);
             if (gMode.page != OskLetters && !gMode.nine) page(OskLetters);
@@ -1037,11 +1324,12 @@ static void typed(void *context, int f, int key, OskEvent event) {
         case OskPage: page(k.code); break;
         case OskGlobe:
             if (gSecret) break;
-            if (gPinyin.usable) language(!gChinese, gNine);
+            if (gSystemTyping) sendKey(0x31,1u<<OskControl);
+            else if (gPinyin.usable) language(!gChinese, gNine);
             else applePinyin();
             break;
         case OskFloat:
-            if (gSystem.locked()) break;
+            if (gSystem.locked() || gMode.voiceEditing) break;
             gFloating = !gMode.floating;
             [gStore setBool:gFloating forKey:@"Floating"];
             gTop = false;
@@ -1049,7 +1337,12 @@ static void typed(void *context, int f, int key, OskEvent event) {
             if (gChanged) gChanged();
             break;
         case OskLift: baldurKeysLift(gWay != InLayer); break;
-        case OskLayout: if (gPinyin.usable && !gSecret) language(true, !gMode.nine); break;
+        case OskLayout:
+            if(!gSecret && !gSystem.locked()){
+                choosingKeyboard=YES;
+                gView.needsDisplay=YES;
+            }
+            break;
         case OskDismiss: baldurKeysHide(); if (gClosed) gClosed(); break;
         case OskChoose: [gPinyin edit:BaldurCycle otherwise:nil]; break;
         case OskRetype: [gPinyin edit:BaldurDrop otherwise:nil]; break;
@@ -1106,10 +1399,11 @@ static void tapScroll(int s, double x, double y, unsigned version) {
     }
 }
 static int scrollAt(double x, double y) {
-    if (gExpanded && y >= OskBar) return Grid;
+    if (y < 0) return -1;
+    if (gExpanded && y >= osk_keys_top(&gBoard)) return Grid;
     const OskKey *strip = keyOf(OskCandidates), *list = keyOf(OskList);
     if (strip && !gExpanded && y < OskBar && x < strip->r.x + strip->r.w) return Strip;
-    return list && y >= OskBar && y < list->r.y + list->r.h + 4 && x < list->r.x + list->r.w + 4 ? List : -1;
+    return list && y >= list->r.y && y < list->r.y + list->r.h + 4 && x < list->r.x + list->r.w + 4 ? List : -1;
 }
 
 static void landed(int f, double x, double y, CGPoint p) {
@@ -1123,8 +1417,8 @@ static void landed(int f, double x, double y, CGPoint p) {
         return;
     }
     if (gCursor) { c->role = RoleIgnored; return; }
-    const OskHandle handle = osk_handle(&gBoard, x, y);
-    if (handle && (!gBoard.block || !gExpanded || y > gBoard.height - OskGripRoom)) {
+    const OskHandle handle = osk_handle(&gBoard, x, y+(gMode.voiceEditing?OskEditorTop:0));
+    if (handle && (!gBoard.block || !gExpanded || gMode.voiceEditing || y > gBoard.height - OskGripRoom)) {
         for (int o = 0; o < OskFingers; ++o) if (o != f && gContact[o].role == RoleGrip) { c->role = RoleIgnored; return; }
         osk_flush(&gHand);
         c->role = handle == OskHeight && gTop ? RoleIgnored : RoleGrip;
@@ -1145,7 +1439,7 @@ static void landed(int f, double x, double y, CGPoint p) {
         gScroll[s].speed = 0;
         return;
     }
-    if (gExpanded && y < OskBar && x < gBoard.width - 70) { c->role = RoleIgnored; return; }
+    if (gExpanded && y >= 0 && y < OskBar && x < gBoard.width - 70) { c->role = RoleIgnored; return; }
     if (osk_key_at(&gBoard, x, y) >= 0) feel(1);        // before the work that the key makes; sliding to the next key is not felt, as on iOS
     if (osk_press(&gHand, &gBoard, f, x, y) < 0) c->role = RoleIgnored;
 }
@@ -1156,6 +1450,10 @@ static void moved(int f, double x, double y, CGPoint p) {
         case RoleKey: {
             osk_move(&gHand, &gBoard, f, x, y);
             const int kind = gBoard.key[gHand.finger[f].key].kind;
+            if(kind==OskDelete && osk_key_at(&gBoard,x,y)!=gHand.finger[f].key){
+                osk_lift(&gHand,f,true);
+                c->role=RoleIgnored;
+            }
             if ((kind == OskSpace || kind == OskGlobe) && hypot(x - c->x, y - c->y) > 14 && c->timer) stopTimer(f);
             break;
         }
@@ -1210,7 +1508,88 @@ static void moved(int f, double x, double y, CGPoint p) {
             break;
         }
         case RoleDraft: if(speech==JKReview)selectDraft(x,NO);break;
+        case RoleBubble:
+            if(c->scroll==BubbleDelete){
+                if(bubbleAt(x,y)!=BubbleDelete)stopTimer(f);
+                break;
+            }
+            if(!c->moved && hypot(x-c->x,y-c->y)>6){
+                c->moved=true;
+                if(gMode.voiceEditing && c->scroll==BubbleBody && fabs(x-c->x)>fabs(y-c->y) && !gReading && !gPinyin.busy){
+                    anchor=bubbleIndex(c->x,c->y);
+                    c->scroll=BubbleSelection;
+                }
+            }
+            if(c->scroll==BubbleSelection){
+                NSUInteger i=bubbleIndex(x,y);
+                selection=NSMakeRange(MIN(i,anchor),MAX(i,anchor)-MIN(i,anchor));
+                revealDraft(i);
+            }else if(c->moved && c->scroll==BubbleBody){scrollBubble(c->lastY-y);c->lastY=y;}
+            break;
+        case RoleRerecord:
+            if(!hitsSpeechButton(x,y))stopTimer(f);
+            break;
         case RoleVoice: case RoleNone: case RoleIgnored: break;
+    }
+}
+static void tapBubbleKey(BubbleAction action){
+    if(!bubbleKeysEnabled() || gSystem.secret())return;
+    const OskKey key=bubbleKeys[action];
+    BOOL command=key.kind==OskCopy || key.kind==OskPaste;
+    if(speech==JKReview){
+        if(key.kind==OskReturn){commitVoice();return;}
+        if(key.kind!=OskCopy){
+            startDraftEdit();
+            bubbleCursor=YES;
+        }
+        editDraftKey(key.code,command,command?NSPasteboard.generalPasteboard:nil);
+        return;
+    }
+    sendKey(key.code,command?1u<<OskCommand:0);
+    if(key.kind==OskArrow || key.kind==OskDelete)followText(key.kind==OskArrow);
+}
+static void pressBubbleDelete(int f,NSUInteger ticket,bool again){
+    if(ticket!=turn || !gMode.voiceOnly || gMode.voiceEditing || choosingKeyboard ||
+       !bubbleKeysEnabled() || gSystem.secret())return;
+    tapBubbleKey(BubbleDelete);
+    // An emptied draft returns to idle. Never continue this hold in the destination app.
+    if(ticket==turn && (speech!=JKReview || selection.location || selection.length))
+        repeatKey(f,again,^{pressBubbleDelete(f,ticket,true);});
+}
+static void tapBubble(BubbleAction action,double x,double y){
+    choosingKeyboard=NO;
+    gView.needsDisplay=YES;
+    switch(action){
+        case BubbleClose:baldurKeysHide();if(gClosed)gClosed();return;
+        case BubbleCopy:case BubblePaste:case BubbleLeft:case BubbleDown:case BubbleUp:
+        case BubbleRight:case BubbleReturn:tapBubbleKey(action);return;
+        case BubbleSwitch:choosingKeyboard=YES;return;
+        case BubbleSolo:
+            if(gMode.voiceEditing)finishBubbleEdit();
+            else juniorSetVoiceOnly(true);
+            return;
+        case BubbleFull:case BubbleNine:
+            if(gMode.voiceEditing)language(true,action==BubbleNine);
+            else {
+                if(gMode.voiceOnly && action==BubbleFull)baldurKeysFloat(true);
+                baldurKeysLayout(true,action==BubbleNine);
+            }
+            return;
+        case BubbleBody:
+            if(gReading || gPinyin.busy)return;
+            startDraftEdit();
+            selection=NSMakeRange(bubbleIndex(x,y),0);
+            if(!editingBubble){editingBubble=YES;refresh();}
+            revealDraft(selection.location);
+            return;
+        case BubbleVersion:
+            if(!gReading && !gPinyin.busy)switchDraft();
+            return;
+        case BubbleCommit:
+            if(gMode.voiceEditing)finishBubbleEdit();
+            else commitVoice();
+            return;
+        default:return;
     }
 }
 static void lifted(int f, double x, double y, bool taken) {
@@ -1252,19 +1631,34 @@ static void lifted(int f, double x, double y, bool taken) {
             gMenuRow = -1;
             gView.needsDisplay = YES;
             if (row==MenuVoice) juniorToggleVoice();
+            else if(row==MenuSolo)juniorSetVoiceOnly(true);
             else if (row==MenuAutoPopup) juniorToggleAutoPopup();
+            else if (row==MenuFollow) juniorToggleFollow();
+            else if (row==MenuModel) juniorShowModelSettings();
             else if (row==MenuSettings) baldurOpenOskSettings();
             else if (row >= 0) language(row < 2, row < 2 ? row == 1 : gNine);
             break;
         }
+        case RoleRerecord: stopTimer(f);break;
         case RoleVoice:
             if(taken || speech==JKPermission)juniorCancelVoice();
             else if(speech==JKListening || speech==JKStarting)finishAudio();
+            break;
+        case RoleBubble:
+            if(c->scroll==BubbleDelete){stopTimer(f);break;}
+            if(!taken && !c->moved && hypot(x-c->x,y-c->y)<=6 && (gMode.voiceOnly || choosingKeyboard) &&
+               c->version==(unsigned)turn && bubbleAt(x,y)==c->scroll)
+                tapBubble(c->scroll,x,y);
             break;
         case RoleDraft: case RoleNone: case RoleIgnored: break;
     }
 }
 
+static void recordPress(int f){
+    juniorCancelVoice();
+    beginVoice();
+    if(speech==JKListening || speech==JKStarting || speech==JKPermission)gContact[f].role=RoleVoice;
+}
 static void contact(int f, CGPoint p, bool down, bool taken) {
     const bool was = gContact[f].role != RoleNone;
     if (!gShown) return;
@@ -1275,30 +1669,53 @@ static void contact(int f, CGPoint p, bool down, bool taken) {
         if (places != gPlaces || !gShown) return;       // it does nothing until it lands again
     }
     const NSRect frame = gPanel.frame;
-    const double x = (p.x - NSMinX(frame)) / gUnit, y = (p.y - fromTop(NSMaxY(frame))) / gUnit;
+    const double x = (p.x - NSMinX(frame)) / gUnit;
+    const double panelY = (p.y - fromTop(NSMaxY(frame))) / gUnit;
+    bool editorKeys=gMode.voiceEditing && (was ? gContact[f].role!=RoleBubble : !choosingKeyboard && panelY>=OskEditorTop);
+    double y=panelY-(editorKeys?OskEditorTop:0);
     if (down && !was) {
-        if(voiceActive() && x>=0 && x<gBoard.width && y>=OskVoiceTop && y<OskVoiceTop+OskVoiceHeight){
+        if(choosingKeyboard || (gMode.voiceOnly && !editorKeys && (gMode.voiceEditing || !hitsSpeechButton(x,y)))){
+            if(x<0 || x>=gBoard.width || y<0 || y>=gBoard.height)return;
+            if(!choosingKeyboard && osk_handle(&gBoard,x,y)){landed(f,x,y,p);return;}
+            int i=bubbleAt(x,y);
+            if(i!=BubbleNone){
+                gContact[f]=(__typeof__(gContact[0])){.role=RoleBubble,.scroll=i,.x=x,.y=y,.lastY=y,.version=(unsigned)turn};
+                if(i==BubbleDelete)pressBubbleDelete(f,turn,false);
+            }else gContact[f].role=RoleIgnored;
+            return;
+        }
+        const double voiceTop=osk_voice_top(&gBoard);
+        if(!gMode.voiceEditing && (gMode.voiceOnly || (voiceActive() && x>=0 && x<gBoard.width && y>=voiceTop && y<voiceTop+OskVoiceHeight))){
             gContact[f].role=RoleIgnored;
             if(gReading || gPinyin.busy)return;
-            if(x>=osk_voice(&gBoard).x){
-                if(speech==JKReview)commitVoice();
+            if(gMode.voiceOnly || x>=osk_voice(&gBoard).x){
+                if(speech==JKReview && !gMode.voiceOnly)commitVoice();
+                else if(speech==JKReview){
+                    NSUInteger ticket=turn;
+                    gContact[f].role=RoleRerecord;
+                    after(f,0.32,^{
+                        if(ticket==turn && speech==JKReview && gMode.voiceOnly && gContact[f].role==RoleRerecord &&
+                           (f!=kMouse || (NSEvent.pressedMouseButtons&3)) && sameTarget())recordPress(f);
+                    });
+                }
                 else if(speech==JKDenied){
                     juniorCancelVoice();
                     baldurOpenOskSettings();
-                }else if(!speech || speech==JKFailure){
-                    juniorCancelVoice();
-                    beginVoice();
-                    if(speech==JKListening || speech==JKStarting || speech==JKPermission)gContact[f].role=RoleVoice;
-                }
+                }else if(!speech || speech==JKFailure)recordPress(f);
             }else if(x<50)juniorCancelVoice();
+            else if(speech==JKReview && correctionLabel && x<draftLeft())switchDraft();
             else if(speech==JKReview){gContact[f].role=RoleDraft;selectDraft(x,YES);}
             return;
         }
         if(speech){
             int key=osk_key_at(&gBoard,x,y);
+            if(speech==JKReview && correctionLabel && (key<0 || gBoard.key[key].kind!=OskLayout)){
+                startDraftEdit();revealDraft(selection.location);
+            }
             if(key>=0 && gBoard.key[key].kind==OskReturn && !gReading){
                 gContact[f].role=RoleIgnored;
-                if(speech==JKReview)commitVoice();
+                if(gMode.voiceEditing)finishBubbleEdit();
+                else if(speech==JKReview)commitVoice();
                 else if(speech==JKListening)finishAudio();
                 return;
             }
@@ -1312,9 +1729,15 @@ static void releaseVoiceTouch(bool cancel){
     int slot=voiceSlot;
     if(slot<0)return;
     voiceSlot=-1;
+    if(directDelete){
+        directDelete=false;
+        deleteMouseUntil=NSProcessInfo.processInfo.systemUptime+0.25;
+        lifted(slot,0,0,true);
+        return;
+    }
     // A synthetic click can arrive after release, when the key already says Fill.
     voiceMouseUntil=NSProcessInfo.processInfo.systemUptime+0.25;
-    if(gContact[slot].role==RoleVoice)lifted(slot,0,0,cancel);
+    if(gContact[slot].role==RoleVoice || gContact[slot].role==RoleRerecord)lifted(slot,0,0,cancel);
 }
 static void voiceDisconnected(void *context,IOReturn result,void *sender,IOHIDDeviceRef device){
     (void)context;(void)result;(void)sender;(void)device;
@@ -1324,25 +1747,36 @@ static void voiceDisconnected(void *context,IOReturn result,void *sender,IOHIDDe
 static void voiceReport(void *context,IOReturn result,void *sender,IOHIDReportType type,
                         uint32_t rid,uint8_t *report,CFIndex length){
     (void)context;(void)sender;(void)type;(void)rid;
-    if(!voiceActive())return;
     OskContact points[OskSlots];
     if(result){releaseVoiceTouch(true);return;}
     if(!voiceContacts(points,report,length))return;
     int slot=voiceLanding(points,&voiceDown);
     if(voiceSlot>=0){
         if(!points[voiceSlot].down)releaseVoiceTouch(points[voiceSlot].taken);
+        else if(directDelete){
+            if(voiceDown!=(1u<<voiceSlot))releaseVoiceTouch(true);
+            else if(gContact[voiceSlot].role==RoleKey || gContact[voiceSlot].role==RoleBubble)
+                contact(voiceSlot,voicePoint(points[voiceSlot]),true,false);
+        }
         return;
     }
-    if(slot<0 || !gShown || gWay!=InWindow || gWaits || !gPanel.visible || gSecret || gMenu ||
-       gReading || gPinyin.busy || (speech!=JKIdle && speech!=JKFailure) ||
+    if(slot<0 || !gShown || gWay!=InWindow || gWaits || !gPanel.visible || gSecret || gMenu || choosingKeyboard ||
        gContact[kMouse].role!=RoleNone || gContact[slot].role!=RoleNone)return;
     CGPoint p=voicePoint(points[slot]);
     NSPoint screen=NSMakePoint(p.x,fromTop(p.y));
     NSPoint local=[gPanel convertPointFromScreen:screen];
     local=[gView convertPoint:local fromView:nil];
-    if(!NSPointInRect(NSMakePoint(local.x/gUnit,local.y/gUnit),rect(osk_voice(&gBoard))))return;
+    double x=local.x/gUnit,y=local.y/gUnit;
+    bool backspace=deleteAt(x,y);
+    if(!backspace){
+        if(!gVoiceEnabled || gMode.voiceEditing || gReading || gPinyin.busy ||
+           (speech!=JKIdle && speech!=JKFailure && !(gMode.voiceOnly && speech==JKReview)))return;
+        if(gMode.voiceOnly ? !hitsSpeechButton(x,y) :
+           !NSPointInRect(NSMakePoint(x,y),rect(osk_voice(&gBoard))))return;
+    }
     if([NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0]!=gPanel.windowNumber)return;
     voiceSlot=slot;
+    directDelete=backspace;
     contact(slot,p,true,false);
     if(gContact[slot].role==RoleIgnored)gContact[slot].role=RoleNone;
 }
@@ -1385,7 +1819,7 @@ static void release(void) {         // no key, no modifier and no list stays as 
     memset(gFlicked, 0, sizeof gFlicked);
     [gCoast invalidate];
     gCoast = nil;
-    gCursor = gMenu = gExpanded = false;
+    gCursor = gMenu = gExpanded = choosingKeyboard = false;
     gMenuRow = -1;
 }
 
@@ -1397,13 +1831,17 @@ static void release(void) {         // no key, no modifier and no list stays as 
 - (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen { (void)screen; return frame; }
 @end
 static void makePanel(void) {
+    gSecret = gSystem.secret();
     gPanel = [[KeysPanel alloc] initWithContentRect:NSMakeRect(0, 0, 400, 200) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                             backing:NSBackingStoreBuffered defer:NO];
     gPanel.level = baldurLocked()
         ? (NSWindowLevel)(CGShieldingWindowLevel() + 1)
-        : CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey) - 1;     // above every dialog, below the round button
+        : (CGWindowLevelForKey(kCGAssistiveTechHighWindowLevelKey) - 1);     // above every dialog, below the round button
     gPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
         NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    gPanel.canBecomeVisibleWithoutLogin = YES;
+    gPanel.floatingPanel = YES;
+    gPanel.becomesKeyOnlyIfNeeded = YES;
     gPanel.opaque = NO;
     gPanel.backgroundColor = NSColor.clearColor;
     gPanel.hidesOnDeactivate = NO;
@@ -1423,7 +1861,11 @@ static void makePanel(void) {
 static void startPinyin(void) {
     if (getuid() == 0) return;
     gPinyin = [[BaldurPinyin alloc] initWithFolder:[NSURL fileURLWithPath:[@"~/Library/Application Support/org.baldur.osk/pinyin" stringByExpandingTildeInPath] isDirectory:YES]
-                                          learning:NO send:^(NSString *s) { sendText(s); } changed:^(BaldurReading *r) { reading(r); }];
+                                          learning:YES send:^(NSString *s) { sendText(s); } changed:^(BaldurReading *r) { reading(r); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:NSApp queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        [gPinyin flushLearning];
+    }];
     // A library that is not meant for others may one day not like being called: after two starts that did not come back, go on without it once.
     const NSInteger tries = [gStore integerForKey:@"PinyinTries"];
     [gStore setInteger:tries < 2 ? tries + 1 : 0 forKey:@"PinyinTries"];
@@ -1432,15 +1874,16 @@ static void startPinyin(void) {
     }
     [gStore synchronize];
     [gPinyin start:^(BOOL usable, double ms) {
-        (void)ms;
+        (void)usable; (void)ms;
         [gStore setInteger:0 forKey:@"PinyinTries"];
-        if (usable && gShown) gSystem.ascii(true);
+        syncInputSource();
         refresh();
     }];
 }
 
 void baldurKeysRecreatePanel(void) {
     baldurKeysHide();
+    if (gView) [gView clearDirectTouches];
     if (gPanel) {
         [gPanel orderOut:nil];
         gPanel = nil;
@@ -1454,52 +1897,64 @@ void baldurKeysRecreatePanel(void) {
     gWaits = false;
     makePanel();
 }
+void baldurKeysRaiseAboveLockScreen(void) {
+    if (!gPanel || !gShown || !baldurLocked()) return;
+    gPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
+    [gPanel orderFrontRegardless];
+    (void)baldurLockRaise(gPanel, true);
+}
 bool baldurKeysFloating(void) { return gFloating; }
 bool baldurKeysNine(void) { return gNine; }
 bool baldurKeysChinese(void) { return gChinese; }
 bool baldurKeysVoicePrefEnabled(void) { return gVoiceEnabled; }
-
-static void teardownVoiceCapture(void) {
-    disableSpeech();
-    voiceDisconnected(NULL, 0, NULL, NULL);
-    if (voiceManager) {
-        IOHIDManagerUnscheduleFromRunLoop(voiceManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        IOHIDManagerClose(voiceManager, kIOHIDOptionsTypeNone);
-        CFRelease(voiceManager);
-        voiceManager = NULL;
-    }
-}
 
 static void (*gFingers)(const uint8_t *, long);
 void baldurKeysPrepareLift(void (*fingers)(const uint8_t *, long), void (^typed)(void)) {
     gFingers = fingers;
     gTyped = [typed copy];
 }
-static void enableVoiceInput(void){
+static void enableDirectTouch(void){
     if(!gShown || !voiceActive())return;
     if(!voiceManager && openVoiceScreen(voiceReport)==kIOReturnSuccess)
         IOHIDManagerRegisterDeviceRemovalCallback(voiceManager,voiceDisconnected,NULL);
-    warmInput();
+}
+static void disableDirectTouch(void){
+    voiceDisconnected(NULL,0,NULL,NULL);
+    if(!voiceManager)return;
+    IOHIDManagerUnscheduleFromRunLoop(voiceManager,CFRunLoopGetMain(),kCFRunLoopCommonModes);
+    IOHIDManagerClose(voiceManager,kIOHIDOptionsTypeNone);
+    CFRelease(voiceManager);
+    voiceManager=NULL;
 }
 void baldurKeysSetVoicePrefEnabled(bool enabled) {
+    if (!enabled && gVoiceOnly) juniorSetVoiceOnly(false);
     gVoiceEnabled = enabled;
     [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
-    if (!gVoiceEnabled || !baldurVoiceModelAvailable()) {
-        teardownVoiceCapture();
+    if (!voiceActive()) {
+        disableSpeech();
+        disableDirectTouch();
     }
     if (gShown) {
         refresh();
-        if (voiceActive()) enableVoiceInput();
+        if (voiceActive()) {
+            enableDirectTouch();
+            warmInput();
+        }
     }
     if (gChanged) gChanged();
 }
 void baldurKeysRefreshVoice(void) {
     if (!voiceActive()) {
-        teardownVoiceCapture();
+        if (gVoiceOnly) gVoiceOnly = false;
+        disableSpeech();
+        disableDirectTouch();
     }
     if (gShown) {
         refresh();
-        if (voiceActive()) enableVoiceInput();
+        if (voiceActive()) {
+            enableDirectTouch();
+            warmInput();
+        }
     }
 }
 double baldurKeysScale(double *minOut, double *maxOut) {
@@ -1534,6 +1989,22 @@ void baldurKeysResetGeometry(void) {
     if (gChanged) gChanged();
 }
 bool juniorVoiceEnabled(void){return voiceActive();}
+bool juniorVoiceOnly(void){return gVoiceOnly && voiceActive();}
+void juniorSetVoiceOnly(bool on){
+    if(on && !baldurVoiceModelAvailable()){
+        baldurPromptInstallVoiceModel();
+        return;
+    }
+    if(on==gVoiceOnly || gSystem.locked())return;
+    if(on && !gVoiceEnabled)baldurKeysSetVoicePrefEnabled(true);
+    release();
+    if(gReading || gPinyin.busy){[gPinyin forget];gReading=nil;}
+    gVoiceOnly=on;
+    choosingKeyboard=editingBubble=NO;
+    [gStore setBool:on forKey:@"VoiceOnly"];
+    if(gShown){refresh();syncInputSource();}
+    if(gChanged)gChanged();
+}
 void juniorToggleVoice(void){
     if(!baldurVoiceModelAvailable()){
         baldurPromptInstallVoiceModel();
@@ -1549,9 +2020,16 @@ void baldurKeysPrepare(void (^closed)(void), void (^changed)(void)) {
     gClosed = [closed copy];
     gChanged = [changed copy];
     gStore = NSUserDefaults.standardUserDefaults;
+    [gStore registerDefaults:@{@"FollowSystemInput":@NO, @"Chinese":@YES, @"NineKeys":@NO}];
+    gFollowInput = [gStore boolForKey:@"FollowSystemInput"];
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        (void)note;
+        if (gShown && gSystemTyping) gView.needsDisplay=YES;
+    }];
     [gStore registerDefaults:@{@"VoiceInputEnabled":@YES}];
     gVoiceEnabled=[gStore boolForKey:@"VoiceInputEnabled"];
-    [gStore registerDefaults:@{@"Chinese":@YES, @"NineKeys":@YES, @"Floating":@YES, @"FloatScale":@0.84, @"NineScale":@0.94, @"NinePlace":@[@0.5,@0.11], @"FloatPlace":@[@0.5,@0.11]}];
+    gVoiceOnly=gVoiceEnabled && baldurVoiceModelAvailable() && [gStore boolForKey:@"VoiceOnly"];
+    [gStore registerDefaults:@{@"Floating":@YES, @"FloatScale":@0.84, @"NineScale":@0.94, @"NinePlace":@[@0.5,@0.11], @"FloatPlace":@[@0.5,@0.11]}];
     gChinese = [gStore boolForKey:@"Chinese"];
     gNine = [gStore boolForKey:@"NineKeys"];
     gFloating = [gStore boolForKey:@"Floating"];
@@ -1576,9 +2054,10 @@ void baldurKeysPrepare(void (^closed)(void), void (^changed)(void)) {
         carry();
     }];
     // Another user's desktop comes to the screen, and that one's keyboard to the display driver.
+    // Keep TouchKeys visible when transitioning into the native lock screen!
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
-        if (gShown) { baldurKeysHide(); if (gClosed) gClosed(); }
+        if (!gSystem.locked() && gShown) { baldurKeysHide(); if (gClosed) gClosed(); }
         baldurLiftClose();
     }];
 }
@@ -1591,10 +2070,11 @@ void baldurKeysShow(CGPoint finger, bool hasFinger) {
     gMode.page = OskLetters;
     possible();
     refresh();
-    if (gPinyin.usable) gSystem.ascii(true);
     __atomic_store_n(&gShown, true, __ATOMIC_RELAXED);
+    syncInputSource();
     carry();
-    enableVoiceInput();
+    enableDirectTouch();
+    if(voiceActive())warmInput();
 }
 void baldurKeysFloat(bool floating) {
     if (gFloating == floating || gSystem.locked()) return;
@@ -1606,6 +2086,7 @@ void baldurKeysFloat(bool floating) {
     if (gChanged) gChanged();
 }
 void baldurKeysLayout(bool chinese, bool nine) {
+    if(gVoiceOnly)juniorSetVoiceOnly(false);
     if (gSystem.locked() || (chinese == gChinese && nine == gNine)) return;
     if (!__atomic_load_n(&gShown, __ATOMIC_RELAXED)) {          // the next show takes it
         gChinese = chinese;
@@ -1650,6 +2131,9 @@ void baldurKeysToTop(void) {
 }
 void baldurKeysDigits(void) { if (gShown && gMode.page == OskLetters && !gReading) page(OskNumbers); }
 void baldurKeysHide(void) {
+    choosingKeyboard=NO;
+    disableDirectTouch();
+    releaseSystemKey();
     juniorCancelVoice();
     preparedInput=nil;
     if (!gShown) return;

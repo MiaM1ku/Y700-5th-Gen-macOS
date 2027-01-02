@@ -591,8 +591,23 @@ static void testLockAndDisplayGuards(void) {
     guards.systemLocked = true;
     assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
     assert(state.visible && state.visibility == kBaldurOskNativeLock && !baldur_osk_should_read_focus(&state));
+    // Manual dismiss on native lock screen stays hidden until manual show or next wake/lock cycle.
     assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
-    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(!state.visible);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskShow);
+    assert(state.visible && state.visibility == kBaldurOskNativeLock);
+    // Manual-only native lock mode (e.g. PR #96 pending touch lock) must not auto-pop.
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    guards.nativeLockManualOnly = true;
+    guards.displayAsleep = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.displayAsleep = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(!state.visible);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskShow);
+    assert(state.visible && state.visibility == kBaldurOskNativeLock);
+    guards.nativeLockManualOnly = false;
     guards.displayAsleep = true;
     assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
     assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);

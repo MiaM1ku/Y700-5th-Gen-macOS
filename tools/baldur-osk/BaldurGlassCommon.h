@@ -45,11 +45,14 @@ static inline BOOL baldurIsSystemScreenLocked(void) {
 // from SkyLight's functions looked up at run time. NO when one is missing or refuses.
 static inline BOOL baldurShowAboveLockScreen(NSArray<NSWindow *> *windows) {
     typedef int (*MainConnectionFn)(void);
-    typedef int (*SpaceCreateFn)(int cid, int options, int flags);
-    typedef int (*SetLevelFn)(int cid, int space, int level);
+    typedef uint64_t (*SpaceCreateFn)(int cid, int type, CFDictionaryRef options);
+    typedef int (*SetLevelFn)(int cid, uint64_t space, int level);
     typedef int (*ShowSpacesFn)(int cid, CFArrayRef spaces);
-    typedef int (*AddWindowsFn)(int cid, int space, CFArrayRef windows, int mask);
-    static int cid = 0, space = 0;
+    typedef int (*AddWindowsFn)(int cid, uint64_t space, CFArrayRef windows, int mask);
+    static int cid = 0;
+    static uint64_t space = 0;
+    static SetLevelFn setLevelFn = NULL;
+    static ShowSpacesFn showSpacesFn = NULL;
     static AddWindowsFn addWindows = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -62,13 +65,18 @@ static inline BOOL baldurShowAboveLockScreen(NSArray<NSWindow *> *windows) {
         AddWindowsFn add = (AddWindowsFn)dlsym(sl, "SLSSpaceAddWindowsAndRemoveFromSpaces");
         if (!mainConnection || !create || !setLevel || !show || !add) return;
         cid = mainConnection();
-        space = create(cid, 1, 0);
+        space = create(cid, 1, NULL);
         if (!space) return;
         setLevel(cid, space, 400);
         show(cid, (__bridge CFArrayRef)@[ @(space) ]);
+        setLevelFn = setLevel;
+        showSpacesFn = show;
         addWindows = add;
     });
-    if (!addWindows) return NO;
+    if (!addWindows || !space) return NO;
+    // Re-assert absolute level and visibility on every lock cycle in case WindowServer hid the space.
+    if (setLevelFn) setLevelFn(cid, space, 400);
+    if (showSpacesFn) showSpacesFn(cid, (__bridge CFArrayRef)@[ @(space) ]);
     NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
     for (NSWindow *w in windows) {
         if (w.windowNumber > 0) [ids addObject:@(w.windowNumber)];

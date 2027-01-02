@@ -65,7 +65,7 @@ static BOOL load(void) {
 
 @implementation BaldurPinyin {
     NSURL *_folder;
-    BOOL _learning, _heldComposing;
+    BOOL _learning, _heldComposing, _needsFlush;
     void (^_send)(NSString *);
     void (^_changed)(BaldurReading *);
     dispatch_queue_t _queue;
@@ -251,8 +251,14 @@ static NSString *plain(NSString *s) { return [s stringByReplacingOccurrencesOfSt
     [self clear];
     if (text.length) _send(text);
     if (!_learning) return;
-    const unsigned saves = ++_saves;                // learned words reach the disk only with this
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), _queue, ^{ if (saves == self->_saves) lib.flush(self->_engine); });
+    _needsFlush = YES;
+    const unsigned saves = ++_saves;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), _queue, ^{ if (saves == self->_saves) [self saveIfNeeded]; });
+}
+- (void)saveIfNeeded {
+    if (!_needsFlush) return;
+    lib.flush(_engine);
+    _needsFlush = NO;
 }
 
 - (void)choose:(NSUInteger)index {
@@ -397,5 +403,8 @@ static NSString *plain(NSString *s) { return [s stringByReplacingOccurrencesOfSt
         if (self->_context) lib.resetHistory(self->_context);
         if (composing) [self show];
     }];
+}
+- (void)flushLearning {
+    dispatch_sync(_queue, ^{ [self saveIfNeeded]; });
 }
 @end

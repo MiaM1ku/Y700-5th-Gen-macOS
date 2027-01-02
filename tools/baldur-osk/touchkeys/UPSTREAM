@@ -1,9 +1,10 @@
 Upstream sources for tools/baldur-osk/touchkeys/:
 
-- liouly/TouchKeys (https://github.com/liouly/TouchKeys, BSD-2-Clause-Patent):
+- liouly/TouchKeys (https://github.com/liouly/TouchKeys, v1.10.0 / commit edec9c3, BSD-2-Clause-Patent):
   Desktop virtual keyboard engine (BaldurKeys.{h,m}, BaldurPinyin.{h,m}, BaldurKeyBoard.h,
   BaldurOskFocus.h, BaldurLock.h, BaldurLift.h, PanelLiftMessage.h, VoiceTouch.h,
-  VoiceInput.h, Dictation.h, Draft.h, Recognize.h).
+  VoiceInput.h, Dictation.h, Draft.h, Recognize.h, SystemKeys.h, VoiceOnly.h,
+  VoiceMemory.h, ModelClient.h, ModelSettings.h).
 - juniorWee/y700-gen5-macos (BaldurDesktop/osk, BSD-2-Clause-Patent):
   Original keyboard layout, drawing, libmecabra Pinyin, and lock-screen hooks.
 - Nothing1024/y700-gen3-macos (commit e0b0047):

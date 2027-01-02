@@ -13,6 +13,7 @@ typedef struct {
     BOOL externalKeyboard;
     BOOL secureInput;
     BOOL visible;
+    BOOL nativeLockManualOnly;
 } BaldurOskFocusPolicy;
 
 #if BALDUR_TEST_HARNESS

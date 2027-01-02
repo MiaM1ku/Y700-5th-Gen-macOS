@@ -209,7 +209,7 @@ jobs:
                 -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
                 -framework ApplicationServices -framework IOKit -framework QuartzCore \
                 -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
-                -framework AudioToolbox -framework CoreText \
+                -framework AudioToolbox -framework CoreText -framework Security -lcurl \
                 -Wl,-sectcreate,__TEXT,__info_plist,/repo/tools/baldur-osk/Info.plist \
                 -Wl,-dead_strip \
                 -o /repo/build/baldur-fw/userland/baldur-osk

@@ -383,6 +383,7 @@ typedef struct {
     bool automaticEnabled;
     bool externalKeyboard;
     bool secureInput;
+    bool nativeLockManualOnly;
 } BaldurOskGuards;
 
 typedef struct {
@@ -393,6 +394,7 @@ typedef struct {
     bool unresolvedFocusEvent;
     bool dismissed;
     bool secureDismissed;
+    bool nativeLockDismissed;
     bool visible;
     BaldurOskVisibility visibility;
 } BaldurOskState;
@@ -459,8 +461,16 @@ static inline BaldurOskAction baldur_osk_apply_guards(BaldurOskState *state, Bal
         baldur_osk_cancel_pending_dismissal(state);
     }
     if (!guards.secureInput || !previous.secureInput) state->secureDismissed = false;
+    if (!guards.systemLocked || !previous.systemLocked || guards.displayAsleep || previous.displayAsleep) {
+        state->nativeLockDismissed = false;
+    }
     if (guards.displayAsleep) return baldur_osk_set_visibility(state, kBaldurOskHidden);
-    if (guards.systemLocked) return baldur_osk_set_visibility(state, kBaldurOskNativeLock);
+    if (guards.systemLocked) {
+        if (guards.nativeLockManualOnly || state->nativeLockDismissed) {
+            return kBaldurOskNoChange;
+        }
+        return baldur_osk_set_visibility(state, kBaldurOskNativeLock);
+    }
     if (guards.touchLocked || (guards.externalKeyboard && !previous.externalKeyboard)) {
         return baldur_osk_set_visibility(state, kBaldurOskHidden);
     }
@@ -515,11 +525,14 @@ static inline BaldurOskAction baldur_osk_manual_show(BaldurOskState *state) {
         return kBaldurOskNoChange;
     }
     baldur_osk_cancel_pending_dismissal(state);
+    if (state->guards.systemLocked) state->nativeLockDismissed = false;
     return baldur_osk_set_visibility(state, state->guards.systemLocked ? kBaldurOskNativeLock : kBaldurOskManual);
 }
 
 static inline BaldurOskAction baldur_osk_manual_dismiss(BaldurOskState *state) {
-    if (!state->guards.systemLocked) {
+    if (state->guards.systemLocked) {
+        state->nativeLockDismissed = true;
+    } else {
         if (state->focusPID > 0) state->dismissed = true;
         if (state->guards.secureInput) state->secureDismissed = true;
     }

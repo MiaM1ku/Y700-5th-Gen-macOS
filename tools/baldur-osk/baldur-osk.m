@@ -333,6 +333,7 @@ static void baldurOskFocusNotification(AXObserverRef observer, AXUIElementRef el
         .automaticEnabled = policy.autoEnabled,
         .externalKeyboard = policy.externalKeyboard,
         .secureInput = policy.secureInput,
+        .nativeLockManualOnly = policy.nativeLockManualOnly,
     };
     BaldurOskAction action = baldur_osk_apply_guards(&_state, guards);
     BOOL canRead = baldur_osk_should_read_focus(&_state);
@@ -763,7 +764,9 @@ enum {
     IOHIDManagerRef _mgr;
     IOHIDDeviceRef _dev;
     BOOL _keyDown;
+    BOOL _draining;
     uint64_t _tapSeq;
+    NSMutableArray<NSNumber *> *_pendingKeys;
     int _logCount;
 }
 
@@ -847,20 +850,28 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (!_dev) return kIOReturnNotAttached;
     uint8_t pkt[8] = { 7, mods, hid, 0, 0, 0, 0, 0 };
     IOReturn rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt, sizeof(pkt));
+    if (rc == kIOReturnNotOpen) {
+        (void)IOHIDDeviceOpen(_dev, kIOHIDOptionsTypeNone);
+        rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt, sizeof(pkt));
+    }
     if (rc != kIOReturnSuccess) {
         rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt + 1, sizeof(pkt) - 1);
     }
     return rc;
 }
 
-- (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
+- (void)drainQueueOnMain {
+    if (_draining) return;
+    if (!_pendingKeys.count) return;
     if (!_dev) {
-        if (_logCount < 20) {
-            _logCount++;
-            oskLog("BaldurHidKbd: tap dropped (no device) mods=0x%02x hid=0x%02x", mods, hid);
-        }
+        [_pendingKeys removeAllObjects];
         return;
     }
+    uint16_t packed = _pendingKeys.firstObject.unsignedShortValue;
+    [_pendingKeys removeObjectAtIndex:0];
+    uint8_t mods = (uint8_t)((packed >> 8) & 0xFF);
+    uint8_t hid  = (uint8_t)(packed & 0xFF);
+    _draining = YES;
     if (_keyDown) {
         (void)[self writeReportMods:0 key:0];
         _keyDown = NO;
@@ -873,13 +884,44 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     _keyDown = YES;
     uint64_t seq = ++_tapSeq;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         BaldurHidKbd *s = weakSelf;
-        if (!s || s->_tapSeq != seq || !s->_keyDown) return;
-        (void)[s writeReportMods:0 key:0];
-        s->_keyDown = NO;
+        if (!s || s->_tapSeq != seq) return;
+        if (s->_keyDown) {
+            (void)[s writeReportMods:0 key:0];
+            s->_keyDown = NO;
+        }
+        // Keep a brief 6 ms release gap so consecutive identical characters (e.g. "aa" / "11")
+        // are never coalesced by IOHIDKeyboard on the lock screen or LoginWindow.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            BaldurHidKbd *s2 = weakSelf;
+            if (!s2 || s2->_tapSeq != seq) return;
+            s2->_draining = NO;
+            [s2 drainQueueOnMain];
+        });
     });
+}
+
+- (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
+    void (^enqueue)(void) = ^{
+        if (!self->_dev) {
+            if (self->_logCount < 20) {
+                self->_logCount++;
+                oskLog("BaldurHidKbd: tap dropped (no device) mods=0x%02x hid=0x%02x", mods, hid);
+            }
+            return;
+        }
+        if (!self->_pendingKeys) self->_pendingKeys = [NSMutableArray array];
+        if (self->_pendingKeys.count < 64) {
+            uint16_t packed = (uint16_t)(((uint16_t)mods << 8) | (uint16_t)hid);
+            [self->_pendingKeys addObject:@(packed)];
+        }
+        [self drainQueueOnMain];
+    };
+    if ([NSThread isMainThread]) enqueue();
+    else dispatch_async(dispatch_get_main_queue(), enqueue);
 }
 @end
 
@@ -1327,13 +1369,13 @@ void baldurOpenOskSettings(void) {
 bool baldurLocked(void) {
     if (getuid() == 0) return true;
     BaldurOskApp *app = gBaldurOskApp;
-    return app && [app isSystemScreenLocked];
+    if (app && [app isSystemScreenLocked]) return true;
+    return baldurIsSystemScreenLocked() ? true : false;
 }
 
 bool baldurLockRaise(NSWindow *w, bool up) {
     if (!up || !w || getuid() == 0) return false;
-    BaldurOskApp *app = gBaldurOskApp;
-    if (!app || ![app isSystemScreenLocked]) return false;
+    if (!baldurLocked()) return false;
     w.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
     return baldurShowAboveLockScreen(@[ w ]) ? true : false;
 }
@@ -1362,6 +1404,14 @@ bool juniorCanPost(void) {
     return CGPreflightPostEventAccess() ? true : false;
 }
 
+bool juniorTrialFocused(void) {
+    return false;
+}
+
+void juniorTrialKey(uint16_t code, CGEventFlags flags) {
+    (void)code; (void)flags;
+}
+
 BOOL juniorInsertTrialVoice(NSString *text) {
     (void)text;
     return NO;
@@ -1371,7 +1421,7 @@ void juniorPost(CGEventRef ev) {
     if (!ev) return;
     CFRetain(ev);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (CGPreflightPostEventAccess()) {
+        if (!juniorSettingsKey(ev) && CGPreflightPostEventAccess()) {
             CGEventPost(kCGHIDEventTap, ev);
         }
         CFRelease(ev);
@@ -2667,6 +2717,7 @@ static BOOL baldurRestartMenuEnabled(void) {
         .externalKeyboard = [self shouldSuppressAutoOskForExternalKeyboard],
         .secureInput = baldurIsSecureEventInputEnabled(),
         .visible = _visible,
+        .nativeLockManualOnly = (_nativeKeyboardMode != kBaldurNativeKeyboardAuto),
     };
 }
 
@@ -2964,6 +3015,7 @@ static BOOL baldurRestartMenuEnabled(void) {
         BOOL ok = baldurShowAboveLockScreen(@[ _pillPanel ]);
         if (!ok) oskLog("baldur-osk: no space above the lock screen (SkyLight)");
     }
+    baldurKeysRaiseAboveLockScreen();
 }
 
 // Suppress both the keyboard and its summon button during a passwordless transition.

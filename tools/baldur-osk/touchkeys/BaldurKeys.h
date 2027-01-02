@@ -2,17 +2,26 @@
 #pragma once
 #include <stdbool.h>
 void juniorCancelVoice(void);
+void juniorShowModelSettings(void);
 bool juniorCanPost(void);
 bool juniorVoiceEnabled(void);
+bool juniorVoiceOnly(void);
+void juniorSetVoiceOnly(bool on);
 void juniorToggleVoice(void);
+bool juniorFollowsInput(void);
+void juniorToggleFollow(void);
+bool juniorTrialFocused(void);
 bool juniorAutoPopupEnabled(void);
 void juniorToggleAutoPopup(void);
 #import <AppKit/AppKit.h>
+bool juniorSettingsKey(CGEventRef event);
+void juniorTrialKey(uint16_t code, CGEventFlags flags);
 NSString *baldurVoiceModelFolder(void);
 bool baldurVoiceModelAvailable(void);
 void baldurPromptInstallVoiceModel(void);
 void baldurOpenOskSettings(void);
 void baldurKeysRecreatePanel(void);
+void baldurKeysRaiseAboveLockScreen(void);
 bool baldurKeysFloating(void);
 bool baldurKeysNine(void);
 bool baldurKeysChinese(void);
@@ -28,24 +37,22 @@ void baldurKeysResetGeometry(void);
 #include "BaldurOskFocus.h"
 
 void baldurKeysPrepare(void (^closed)(void), void (^changed)(void));
-    // closed: by its own key; changed: another size or form, by the user
-void baldurKeysShow(CGPoint finger, bool hasFinger);        // finger: the small nine-key one takes a corner that leaves it visible (desktop, from the top left)
-bool baldurKeysWide(void);                                  // it takes the whole width, at the bottom (BaldurRoom.h)
-CGRect baldurKeysFrame(double *top);                        // from the top left; top: the menu bar's lower edge
-void baldurKeysToTop(void);                                 // until it is hidden: the field at the bottom cannot be moved
-bool baldurKeysLifted(void);                                // no window: the whole picture is up instead (BaldurLift.h)
-void baldurKeysKeep(CGRect mark);                           // then: what must not be cut off (desktop, from the top left)
-void baldurKeysLift(bool lift);                             // the user's choice between the two, kept
-void baldurKeysFloat(bool floating);                        // floating or docked, as the key on the keyboard chooses
-void baldurKeysLayout(bool chinese, bool nine);             // the language and the 26 or nine keys, as the globe and the nine-key keys choose
-void baldurKeysDigits(void);                                // shown for a code: it starts with the digits
+// The keyboard as a layer the display driver draws under macOS's picture: a full-width keyboard gives up its window to the driver,
+// which moves the screen up when the keyboard would cover the text. Prepare before baldurKeysPrepare().
+void baldurKeysPrepareLift(void (*fingers)(const uint8_t *report, long length), void (^typed)(void));
+void baldurKeysShow(CGPoint finger, bool hasFinger);            // finger: in display points, y down; puts the keyboard away from it
 void baldurKeysHide(void);
-void baldurKeysPicture(void);                               // Shift-Command-3, as from a real keyboard: what it does stays the user's to set
+void baldurKeysFloat(bool floating);                            // 26 keys: floating block or full-width
+void baldurKeysLayout(bool chinese, bool nine);                 // false: English; true, true: nine-key Pinyin
+void baldurKeysLift(bool lift);                                 // whether a full-width keyboard takes the driver's layer
+void baldurKeysKeep(CGRect mark);                               // what must stay visible while the keyboard is in the layer (display points)
+bool baldurKeysWide(void);                                      // the full-width keyboard is on the screen
+bool baldurKeysLifted(void);                                    // ... and the display driver has it
+CGRect baldurKeysFrame(double *top);                            // display points; *top: where the menu bar ends
+void baldurKeysToTop(void);                                     // moves the full-width keyboard to the upper edge
+void baldurKeysDigits(void);                                    // switch to the number page (for a field that wants them)
+void baldurKeysTouches(const CGPoint at[OskSlots], const OskContact now[OskSlots]);
+void baldurKeysGlass(const CGPoint at[OskSlots], const OskContact now[OskSlots]);
 bool baldurKeysShown(void);
 bool baldurKeysAt(CGPoint p);
-// Every report, also while hidden: a finger that is down already when the keyboard appears must not type.
-void baldurKeysTouches(const CGPoint at[OskSlots], const OskContact contact[OskSlots]);
-void baldurKeysPrepareLift(void (*fingers)(const uint8_t *report, long bytes), void (^typed)(void));     // before baldurKeysPrepare; without it there is only the window
-    // fingers: the reports of those on the lifted keyboard, for baldurKeysGlass(); typed: some time after a key, when what is being typed into may have
-    // left the part of the picture that can be seen
-void baldurKeysGlass(const CGPoint at[OskSlots], const OskContact contact[OskSlots]);       // at: as if the picture were where it always is
+void baldurKeysPicture(void);                                   // a screenshot, as Command-Shift-4
