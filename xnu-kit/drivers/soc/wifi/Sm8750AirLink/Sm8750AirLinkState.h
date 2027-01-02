@@ -77,6 +77,81 @@ constexpr uint32_t kActFrmHdrBytes = 0x48u;       // 72 B apple80211_act_frm_hdr
 constexpr uint32_t kMaxActionBodyBytes = 2048u;   // Covers AirDrop/Continuity MIF frames (~1.5 KiB)
 constexpr uint32_t kBpfTapTypeAction = 12u;       // IO80211VirtualInterface::bpfTapInput action tap
 
+// AWDL Availability Window (AW) keepalive & watchdog cadence constants.
+// CoreCapture dumps on tablet_logs triggered after 4,037-4,396 ms without AW Start progress;
+// keepalive runs at 250 ms and bounded stall recovery triggers at 3,500 ms before the 4,000 ms floor.
+constexpr uint32_t kAwPeriodTu = 16u;
+constexpr uint32_t kAwSlotCount = 16u;
+constexpr uint32_t kAwKeepaliveIntervalMs = 250u;
+constexpr uint32_t kAwWarnThresholdMs = 1000u;
+constexpr uint32_t kAwStallThresholdMs = 3500u;
+constexpr uint32_t kAwMaxConsecutiveStalls = 3u;
+
+enum class AwPhase : uint8_t {
+  Idle = 0,
+  Active = 1,
+  Suspended = 2,
+  Draining = 3,
+  Quiesced = 4,
+};
+
+inline const char *awPhaseName(AwPhase p)
+{
+  switch (p) {
+    case AwPhase::Idle: return "idle";
+    case AwPhase::Active: return "active";
+    case AwPhase::Suspended: return "suspended";
+    case AwPhase::Draining: return "draining";
+    case AwPhase::Quiesced: return "quiesced";
+    default: return "unknown";
+  }
+}
+
+// Opt-out boot-arg `sm8750-airlink-aw-fix=0` restores legacy behavior cleanly.
+constexpr bool parseAwFixBootArg(bool present, uint32_t value)
+{
+  return !present || value != 0u;
+}
+
+constexpr uint32_t selectedWifiMedium(bool awFixEnabled)
+{
+  return awFixEnabled ? kMediaWifiAuto : 0u;
+}
+
+struct AwWatchdog {
+  AwPhase phase = AwPhase::Idle;
+  bool fixEnabled = true;
+  uint8_t slotIdx = 0u;
+  uint8_t consecutiveStalls = 0u;
+  uint32_t activeChannel = 0u;
+  uint32_t awCount = 0u;
+  uint32_t keepalives = 0u;
+  uint32_t rxProgress = 0u;
+  uint32_t stallWarnings = 0u;
+  uint32_t stallRecoveries = 0u;
+  uint32_t quiesceCount = 0u;
+  uint32_t sleepResets = 0u;
+  uint32_t wakeRestores = 0u;
+  uint64_t enabledAtMs = 0u;
+  uint64_t lastAwStartMs = 0u;
+  uint64_t lastProgressMs = 0u;
+};
+
+struct AwAction {
+  bool armTimer = false;
+  bool cancelTimer = false;
+  bool pushRadioUp = false;
+  bool pushRadioDown = false;
+  bool pushSync = false;
+  bool pushMif = false;
+  bool clearPeers = false;
+  bool clearTemplates = false;
+  bool emitAwStart = false;
+  bool refreshDiag = false;
+  uint32_t nextDelayMs = 0u;
+  uint8_t slotIdx = 0u;
+};
+
 // Capability bit indices (APPLE80211_CAP_*).
 constexpr unsigned kCapAes = 2u;                  // capabilities[0] bit 2 (checked by AWDLPeerManager::configure)
 constexpr unsigned kCapAesCcm = 3u;
@@ -640,6 +715,9 @@ struct State {
 
   // Bounded peer cache (<= 8 peers).
   PeerCache peers{};
+
+  // Availability Window (AW) keepalive & watchdog state.
+  AwWatchdog aw{};
 
   // Sanitized counters.
   uint32_t bssidSet = 0;
@@ -1387,6 +1465,226 @@ inline size_t formatSummary(const State &s, char *out, size_t cap)
       unsigned(s.bssidNz), s.masterChannel, s.secondaryMasterChannel, s.syncEnabled,
       s.syncState, s.presenceMode, s.tplSet, s.syncTemplateLen, s.oobAutoSet, s.mifTemplateLen,
       s.oobReqSet, s.peers.count, s.nullArgs);
+  return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;
+}
+
+// Configure AW stability state machine (`sm8750-airlink-aw-fix=0` opts out cleanly).
+inline void awConfigure(State &s, bool fixEnabled)
+{
+  s.aw.fixEnabled = fixEnabled;
+  if (!fixEnabled && s.aw.phase != AwPhase::Draining) {
+    s.aw.phase = AwPhase::Idle;
+    s.aw.consecutiveStalls = 0u;
+    s.aw.slotIdx = 0u;
+  }
+}
+
+// Reconcile AW keepalive state on syncEnabled / interface enable / disable transitions.
+inline AwAction awOnStateChange(State &s, bool ifaceEnabled, bool radioReady, uint64_t nowMs)
+{
+  AwAction act{};
+  if (!s.aw.fixEnabled || s.aw.phase == AwPhase::Draining) return act;
+
+  const bool wantActive = ifaceEnabled && radioReady && (s.syncEnabled != 0u);
+  if (wantActive) {
+    if (s.aw.phase != AwPhase::Active) {
+      s.aw.phase = AwPhase::Active;
+      s.aw.slotIdx = 0u;
+      s.aw.consecutiveStalls = 0u;
+      s.aw.enabledAtMs = nowMs;
+      s.aw.lastAwStartMs = nowMs;
+      s.aw.lastProgressMs = nowMs;
+      s.aw.activeChannel = selectOperatingChannel(s);
+      ++s.aw.awCount;
+      act.armTimer = true;
+      act.pushRadioUp = true;
+      act.pushSync = (s.syncTemplateLen > 0u);
+      act.pushMif = (s.mifTemplateLen > 0u);
+      act.emitAwStart = true;
+      act.refreshDiag = true;
+      act.nextDelayMs = kAwKeepaliveIntervalMs;
+      act.slotIdx = 0u;
+    } else {
+      s.aw.activeChannel = selectOperatingChannel(s);
+    }
+    return act;
+  }
+
+  const bool wasActive = (s.aw.phase == AwPhase::Active);
+  s.aw.consecutiveStalls = 0u;
+  if (!radioReady) {
+    s.aw.phase = (wasActive || s.syncEnabled != 0u) ? AwPhase::Suspended : AwPhase::Idle;
+    act.cancelTimer = true;
+    act.refreshDiag = wasActive;
+    return act;
+  }
+
+  s.aw.phase = AwPhase::Idle;
+  s.aw.slotIdx = 0u;
+  if (!ifaceEnabled) s.aw.activeChannel = 0u;
+  act.cancelTimer = true;
+  act.pushRadioDown = true;
+  act.clearTemplates = !ifaceEnabled;
+  act.refreshDiag = wasActive || !ifaceEnabled;
+  return act;
+}
+
+// Advance one deterministic AW keepalive tick on the workLoop timer.
+inline AwAction awOnTimerTick(State &s, bool ifaceEnabled, bool radioReady, uint64_t nowMs)
+{
+  AwAction act{};
+  if (!s.aw.fixEnabled || s.aw.phase != AwPhase::Active) {
+    act.cancelTimer = true;
+    return act;
+  }
+  if (!ifaceEnabled || !radioReady || s.syncEnabled == 0u) {
+    act = awOnStateChange(s, ifaceEnabled, radioReady, nowMs);
+    act.cancelTimer = true;
+    return act;
+  }
+
+  s.aw.slotIdx = static_cast<uint8_t>((s.aw.slotIdx + 1u) % kAwSlotCount);
+  s.aw.lastAwStartMs = nowMs;
+  ++s.aw.awCount;
+  ++s.aw.keepalives;
+  act.slotIdx = s.aw.slotIdx;
+
+  const uint64_t stalledMs = (nowMs >= s.aw.lastProgressMs) ? (nowMs - s.aw.lastProgressMs) : 0u;
+  if (stalledMs >= kAwStallThresholdMs) {
+    ++s.aw.consecutiveStalls;
+    if (s.aw.consecutiveStalls <= kAwMaxConsecutiveStalls) {
+      ++s.aw.stallRecoveries;
+      s.aw.lastProgressMs = nowMs;
+      act.pushRadioUp = true;
+      act.pushSync = (s.syncTemplateLen > 0u);
+      act.pushMif = (s.mifTemplateLen > 0u);
+      act.emitAwStart = true;
+      act.armTimer = true;
+      act.nextDelayMs = kAwKeepaliveIntervalMs;
+      act.refreshDiag = true;
+    } else {
+      // Persistent zero-progress stall: quiesce VDEV 1 cleanly instead of wedging at 100% duty cycle.
+      s.aw.phase = AwPhase::Quiesced;
+      ++s.aw.quiesceCount;
+      act.cancelTimer = true;
+      act.pushRadioDown = true;
+      act.emitAwStart = false;
+      act.refreshDiag = true;
+    }
+    return act;
+  }
+
+  if (stalledMs >= kAwWarnThresholdMs) {
+    ++s.aw.stallWarnings;
+  }
+  act.emitAwStart = true;
+  act.armTimer = true;
+  act.nextDelayMs = kAwKeepaliveIntervalMs;
+  return act;
+}
+
+// Record real AWDL control/RX/channel progress (resets stall streak and wakes from Quiesced).
+inline AwAction awOnProgress(State &s, bool ifaceEnabled, bool radioReady, uint32_t channel, uint64_t nowMs)
+{
+  AwAction act{};
+  if (!s.aw.fixEnabled || s.aw.phase == AwPhase::Draining) return act;
+
+  s.aw.lastProgressMs = nowMs;
+  s.aw.lastAwStartMs = nowMs;
+  s.aw.consecutiveStalls = 0u;
+  ++s.aw.rxProgress;
+  if (channel != 0u) s.aw.activeChannel = channel;
+
+  if (s.aw.phase == AwPhase::Quiesced && ifaceEnabled && radioReady && s.syncEnabled != 0u) {
+    s.aw.phase = AwPhase::Active;
+    s.aw.slotIdx = 0u;
+    s.aw.enabledAtMs = nowMs;
+    ++s.aw.awCount;
+    act.armTimer = true;
+    act.pushRadioUp = true;
+    act.pushSync = (s.syncTemplateLen > 0u);
+    act.pushMif = (s.mifTemplateLen > 0u);
+    act.emitAwStart = true;
+    act.refreshDiag = true;
+    act.nextDelayMs = kAwKeepaliveIntervalMs;
+    act.slotIdx = 0u;
+  }
+  return act;
+}
+
+// Handle s2idle / radio power transitions deterministically without re-arming disabled AWDL.
+inline AwAction awOnRadioState(State &s, bool radioReady, bool ifaceEnabled, uint64_t nowMs)
+{
+  AwAction act{};
+  if (!s.aw.fixEnabled || s.aw.phase == AwPhase::Draining) return act;
+
+  if (!radioReady) {
+    s.aw.phase = AwPhase::Suspended;
+    s.aw.consecutiveStalls = 0u;
+    s.aw.slotIdx = 0u;
+    ++s.aw.sleepResets;
+    act.cancelTimer = true;
+    act.clearPeers = true;
+    act.refreshDiag = true;
+    return act;
+  }
+
+  if (ifaceEnabled && s.syncEnabled != 0u) {
+    s.aw.phase = AwPhase::Active;
+    s.aw.slotIdx = 0u;
+    s.aw.consecutiveStalls = 0u;
+    s.aw.enabledAtMs = nowMs;
+    s.aw.lastAwStartMs = nowMs;
+    s.aw.lastProgressMs = nowMs;
+    s.aw.activeChannel = selectOperatingChannel(s);
+    ++s.aw.wakeRestores;
+    ++s.aw.awCount;
+    act.armTimer = true;
+    act.pushRadioUp = true;
+    act.pushSync = (s.syncTemplateLen > 0u);
+    act.pushMif = (s.mifTemplateLen > 0u);
+    act.emitAwStart = true;
+    act.refreshDiag = true;
+    act.nextDelayMs = kAwKeepaliveIntervalMs;
+    act.slotIdx = 0u;
+    return act;
+  }
+
+  s.aw.phase = AwPhase::Idle;
+  s.aw.consecutiveStalls = 0u;
+  s.aw.slotIdx = 0u;
+  act.cancelTimer = true;
+  act.pushRadioDown = true;
+  act.refreshDiag = true;
+  return act;
+}
+
+// Terminal drain during retire()/stop(): cancels timer, quiesces radio, prevents any later re-arm.
+inline AwAction awOnTeardown(State &s, uint64_t nowMs)
+{
+  AwAction act{};
+  s.aw.phase = AwPhase::Draining;
+  s.aw.consecutiveStalls = 0u;
+  s.aw.slotIdx = 0u;
+  s.aw.lastAwStartMs = nowMs;
+  act.cancelTimer = true;
+  act.pushRadioDown = true;
+  act.clearPeers = true;
+  act.clearTemplates = true;
+  return act;
+}
+
+// Sanitized AW health string (never emits raw MAC, BSSID, or kernel pointers).
+inline size_t formatAwHealth(const State &s, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  const int n = snprintf(
+      out, cap,
+      "fix=%u phase=%s slot=%u ch=%u aw=%u ka=%u prog=%u warn=%u rec=%u quiesce=%u slp=%u wake=%u",
+      unsigned(s.aw.fixEnabled), awPhaseName(s.aw.phase), unsigned(s.aw.slotIdx),
+      s.aw.activeChannel, s.aw.awCount, s.aw.keepalives, s.aw.rxProgress,
+      s.aw.stallWarnings, s.aw.stallRecoveries, s.aw.quiesceCount,
+      s.aw.sleepResets, s.aw.wakeRestores);
   return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;
 }
 

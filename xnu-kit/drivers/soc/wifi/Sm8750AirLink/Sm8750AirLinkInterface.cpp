@@ -3,11 +3,14 @@
 #include "Sm8750AirLinkInterface.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <LogLine.h>
+#include <kern/clock.h>
 #include <net/if.h>
 #include <net/if_media.h>
 #include <net/kpi_interface.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kpi_mbuf.h>
 
@@ -52,6 +55,124 @@ const char kAwdlPrefix[] = "awdl";
 constexpr uint32_t kDisableOffloadCaps =
     IFCAP_HWCSUM | IFCAP_TSO | IFCAP_CSUM_PARTIAL | IFCAP_CSUM_ZERO_INVERT;
 
+uint64_t monotonicNowMs()
+{
+  uint64_t ns = 0u;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000ULL;
+}
+
+// Per-interface AW keepalive timer registry (kept file-local so Sm8750AirLinkInterface.h ABI stays unchanged).
+// All attach/detach/arm/cancel operations run serialized on Sm8750AirLinkController's single IO80211WorkQueue.
+struct AwTimerSlot {
+  Sm8750AirLinkInterface *owner = nullptr;
+  IOTimerEventSource *timer = nullptr;
+  IOInterruptEventSource *wake = nullptr;
+  uint32_t awMsgCode = 0u;
+  bool added = false;
+  bool tickPending = false;
+};
+
+constexpr size_t kMaxAwTimerSlots = 2u;
+AwTimerSlot gAwTimerSlots[kMaxAwTimerSlots]{};
+
+AwTimerSlot *findAwTimerSlot(Sm8750AirLinkInterface *owner)
+{
+  if (!owner) return nullptr;
+  for (size_t i = 0u; i < kMaxAwTimerSlots; ++i) {
+    if (gAwTimerSlots[i].owner == owner) return &gAwTimerSlots[i];
+  }
+  return nullptr;
+}
+
+void onAwTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+  auto *iface = static_cast<Sm8750AirLinkInterface *>(owner);
+  AwTimerSlot *slot = findAwTimerSlot(iface);
+  if (!slot) return;
+  __atomic_store_n(&slot->tickPending, true, __ATOMIC_RELEASE);
+  if (slot->wake) slot->wake->interruptOccurred(nullptr, nullptr, 0);
+}
+
+bool attachAwTimer(Sm8750AirLinkInterface *owner, IOWorkLoop *loop, IOInterruptEventSource *wake, uint32_t awMsgCode)
+{
+  if (!owner || !loop || !wake) return false;
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  if (!slot) {
+    for (size_t i = 0u; i < kMaxAwTimerSlots; ++i) {
+      if (gAwTimerSlots[i].owner == nullptr) {
+        slot = &gAwTimerSlots[i];
+        break;
+      }
+    }
+  }
+  if (!slot) return false;
+  if (slot->timer) {
+    slot->wake = wake;
+    slot->awMsgCode = awMsgCode;
+    return true;
+  }
+  IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(owner, &onAwTimerFired);
+  if (!timer) return false;
+  if (loop->addEventSource(timer) != kIOReturnSuccess) {
+    timer->release();
+    return false;
+  }
+  slot->owner = owner;
+  slot->timer = timer;
+  slot->wake = wake;
+  slot->awMsgCode = awMsgCode;
+  slot->added = true;
+  __atomic_store_n(&slot->tickPending, false, __ATOMIC_RELEASE);
+  return true;
+}
+
+void cancelAwTimer(Sm8750AirLinkInterface *owner)
+{
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  if (!slot) return;
+  __atomic_store_n(&slot->tickPending, false, __ATOMIC_RELEASE);
+  if (slot->timer) slot->timer->cancelTimeout();
+}
+
+void armAwTimer(Sm8750AirLinkInterface *owner, uint32_t delayMs)
+{
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  if (!slot || !slot->timer) return;
+  const uint32_t ms = delayMs ? delayMs : sm8750_airlink::kAwKeepaliveIntervalMs;
+  (void)slot->timer->setTimeoutMS(ms);
+}
+
+bool takeAwTickPending(Sm8750AirLinkInterface *owner)
+{
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  if (!slot) return false;
+  return __atomic_exchange_n(&slot->tickPending, false, __ATOMIC_ACQ_REL);
+}
+
+uint32_t awMsgCodeFor(Sm8750AirLinkInterface *owner)
+{
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  return slot ? slot->awMsgCode : 0u;
+}
+
+void detachAwTimer(Sm8750AirLinkInterface *owner, IOWorkLoop *loop)
+{
+  AwTimerSlot *slot = findAwTimerSlot(owner);
+  if (!slot) return;
+  __atomic_store_n(&slot->tickPending, false, __ATOMIC_RELEASE);
+  if (slot->timer) {
+    slot->timer->cancelTimeout();
+    if (slot->added && loop) loop->removeEventSource(slot->timer);
+    slot->added = false;
+    slot->timer->release();
+    slot->timer = nullptr;
+  }
+  slot->wake = nullptr;
+  slot->awMsgCode = 0u;
+  slot->owner = nullptr;
+}
+
 void configureAwdlIfnet(ifnet_t ifp)
 {
   if (!ifp) return;
@@ -81,6 +202,7 @@ OSDefineMetaClassAndStructors(Sm8750AirLinkInterface, IO80211AWDLProtocol)
 
 void Sm8750AirLinkInterface::free()
 {
+  detachAwTimer(this, loop_);
   queues_.close();
   releaseRxResources();
   IO80211VirtualInterface::free();
@@ -217,6 +339,18 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   if (loop_->addEventSource(rxWake_) != kIOReturnSuccess) return failActivate(9u, kIOReturnNoMemory);
   rxWakeAdded_ = true;
 
+  uint32_t awFixArg = 1u;
+  const bool hasAwFixArg = PE_parse_boot_argn("sm8750-airlink-aw-fix", &awFixArg, sizeof(awFixArg));
+  const bool awFixEnabled = sm8750_airlink::parseAwFixBootArg(hasAwFixArg, awFixArg);
+  uint32_t awMsgCode = 0u;
+  (void)PE_parse_boot_argn("sm8750-airlink-aw-msg", &awMsgCode, sizeof(awMsgCode));
+  sm8750_airlink::awConfigure(state_, awFixEnabled);
+  if (awFixEnabled && !attachAwTimer(this, loop_, rxWake_, awMsgCode)) {
+    baldur_log::logf("Sm8750AirLinkInterface: ", "AW timer unavailable; degrading cleanly to legacy mode");
+    sm8750_airlink::awConfigure(state_, false);
+  }
+  setProperty("Sm8750AirLinkAwFix", state_.aw.fixEnabled);
+
   sm8750_wifi_awdl_ops ops{};
   ops.version = SM8750_WIFI_AWDL_VERSION;
   ops.radio_state = &Sm8750AirLinkInterface::onRadioState;
@@ -252,7 +386,14 @@ void Sm8750AirLinkInterface::retire()
 {
   __atomic_store_n(&retiring_, true, __ATOMIC_RELEASE);
 
+  const auto awTear = sm8750_airlink::awOnTeardown(state_, monotonicNowMs());
+  detachAwTimer(this, loop_);
+
   if (radioAttached_) {
+    if (awTear.clearTemplates) {
+      (void)sm8750_wifi_awdl_set_sync_template(nullptr, 0u, 0u);
+      (void)sm8750_wifi_awdl_set_mif_template(nullptr, 0u, 0u);
+    }
     pushRadioConfig(false);
     // Detach first so Sm8750Wifi's gAwdlCallLock drains all in-flight callbacks (onPeerState/onActionRx/
     // onChannelChanged) and disables VDEV 1 (flushing/deleting all peers) before touching state_.peers.
@@ -400,8 +541,32 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
 
   const bool syncReq = __atomic_exchange_n(&self->syncNeeded_, false, __ATOMIC_ACQ_REL);
   const uint32_t radioEv = __atomic_exchange_n(&self->pendingRadioEvent_, 0u, __ATOMIC_ACQ_REL);
+  const bool awTick = takeAwTickPending(self);
+  const uint64_t nowMs = monotonicNowMs();
+  const bool ifaceEnabled = __atomic_load_n(&self->bsdUp_, __ATOMIC_ACQUIRE) && appleInterfaceIsEnabled(self);
+
+  auto runAwAction = [self](const sm8750_airlink::AwAction &act) {
+    if (act.cancelTimer) cancelAwTimer(self);
+    if (act.clearTemplates && self->radioAttached_) {
+      (void)sm8750_wifi_awdl_set_sync_template(nullptr, 0u, 0u);
+      (void)sm8750_wifi_awdl_set_mif_template(nullptr, 0u, 0u);
+    }
+    if (act.pushRadioDown) self->pushRadioConfig(false);
+    if (act.pushRadioUp) self->pushRadioConfig(true);
+    if (act.pushSync) self->pushSyncFrame();
+    if (act.pushMif) self->pushMifFrame();
+    if (act.emitAwStart) {
+      const uint32_t msgCode = awMsgCodeFor(self);
+      if (msgCode != 0u) self->postMessage(msgCode, nullptr, 0u, false);
+    }
+    if (act.armTimer) armAwTimer(self, act.nextDelayMs);
+  };
+
   if (radioEv == 1u) {
-    // Radio went down (e.g. s2idle suspend): clear transient peers and report link down.
+    // Radio went down (e.g. s2idle suspend): reset AW cadence, clear transient peers, and report link down.
+    if (self->state_.aw.fixEnabled) {
+      runAwAction(sm8750_airlink::awOnRadioState(self->state_, false, ifaceEnabled, nowMs));
+    }
     if (self->rxLock_) {
       IOLockLock(self->rxLock_);
       self->state_.peers.clear();
@@ -410,8 +575,10 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
     self->syncQueuesAndLink();
     self->publishDiagnostics();
   } else if (radioEv == 2u) {
-    // Radio came back up (e.g. s2idle resume): re-push active config and saved PSF/MIF templates.
-    if (self->radioAttached_) {
+    // Radio came back up (e.g. s2idle resume): only re-arm AWDL when interface and sync are actually enabled.
+    if (self->state_.aw.fixEnabled) {
+      runAwAction(sm8750_airlink::awOnRadioState(self->state_, true, ifaceEnabled, nowMs));
+    } else if (self->radioAttached_) {
       self->pushRadioConfig(true);
       self->pushSyncFrame();
       self->pushMifFrame();
@@ -421,6 +588,13 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
   } else if (syncReq) {
     self->syncQueuesAndLink();
     self->publishDiagnostics();
+  }
+
+  if (awTick && radioEv == 0u && self->state_.aw.fixEnabled) {
+    const bool radioOk = __atomic_load_n(&self->radioReady_, __ATOMIC_ACQUIRE);
+    const auto tickAct = sm8750_airlink::awOnTimerTick(self->state_, ifaceEnabled, radioOk, nowMs);
+    runAwAction(tickAct);
+    if (tickAct.refreshDiag) self->publishDiagnostics();
   }
 
   if (!self->rxLock_ || !self->rxRing_) return;
@@ -448,6 +622,13 @@ void Sm8750AirLinkInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *
       if (mbuf_copyback(m, 0, slot.bodyLen, slot.body, MBUF_DONTWAIT) == 0) {
         appleBpfTapInput(self, m, sm8750_airlink::kBpfTapTypeAction, slot.actHdr, sm8750_airlink::kActFrmHdrBytes);
         ++self->rxInjected_;
+        if (self->state_.aw.fixEnabled) {
+          const auto progAct = sm8750_airlink::awOnProgress(
+              self->state_, ifaceEnabled, __atomic_load_n(&self->radioReady_, __ATOMIC_ACQUIRE),
+              __atomic_load_n(&self->radioChannel_, __ATOMIC_ACQUIRE), monotonicNowMs());
+          runAwAction(progAct);
+          if (progAct.refreshDiag) self->publishDiagnostics();
+        }
       } else {
         ++self->rxMbufFail_;
       }
@@ -511,6 +692,24 @@ void Sm8750AirLinkInterface::syncQueuesAndLink()
   } else if (act.reportLinkDown) {
     (void)appleReportLinkStatus(this, IFM_AVALID, sm8750_airlink::kMediaWifiAuto);
     linkReportedUp_ = false;
+  }
+
+  if (state_.aw.fixEnabled) {
+    const auto awAct = sm8750_airlink::awOnStateChange(state_, enabled, radioOk, monotonicNowMs());
+    if (awAct.cancelTimer) cancelAwTimer(this);
+    if (awAct.clearTemplates && radioAttached_) {
+      (void)sm8750_wifi_awdl_set_sync_template(nullptr, 0u, 0u);
+      (void)sm8750_wifi_awdl_set_mif_template(nullptr, 0u, 0u);
+    }
+    if (awAct.pushRadioDown) pushRadioConfig(false);
+    if (awAct.pushRadioUp) pushRadioConfig(true);
+    if (awAct.pushSync) pushSyncFrame();
+    if (awAct.pushMif) pushMifFrame();
+    if (awAct.emitAwStart) {
+      const uint32_t msgCode = awMsgCodeFor(this);
+      if (msgCode != 0u) postMessage(msgCode, nullptr, 0u, false);
+    }
+    if (awAct.armTimer) armAwTimer(this, awAct.nextDelayMs);
   }
 }
 
@@ -577,6 +776,10 @@ void Sm8750AirLinkInterface::publishDiagnostics()
            __atomic_load_n(&rxDataOk_, __ATOMIC_RELAXED), __atomic_load_n(&rxDataDrop_, __ATOMIC_RELAXED),
            qst.txAccepted, qst.txDropped, qst.rxDelivered, qst.rxDropped);
   setProperty("Sm8750AirLinkDatapath", dpText);
+
+  char awText[192]{};
+  sm8750_airlink::formatAwHealth(state_, awText, sizeof(awText));
+  setProperty("Sm8750AirLinkAwHealth", awText);
 }
 
 // ---------------------------------------------------------------------- Slot 504: setMacAddress
@@ -680,7 +883,28 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params
 IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *arg)
 {
   if (!sm8750_airlink::handleSetSyncEnabled(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  if (state_.aw.fixEnabled) {
+    const bool enabled = __atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE) && appleInterfaceIsEnabled(this);
+    const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
+    const auto awAct = sm8750_airlink::awOnStateChange(state_, enabled, radioOk, monotonicNowMs());
+    if (awAct.cancelTimer) cancelAwTimer(this);
+    if (awAct.clearTemplates && radioAttached_) {
+      (void)sm8750_wifi_awdl_set_sync_template(nullptr, 0u, 0u);
+      (void)sm8750_wifi_awdl_set_mif_template(nullptr, 0u, 0u);
+    }
+    if (awAct.pushRadioDown) pushRadioConfig(false);
+    else if (awAct.pushRadioUp) pushRadioConfig(true);
+    else pushRadioConfig(true);
+    if (awAct.pushSync) pushSyncFrame();
+    if (awAct.pushMif) pushMifFrame();
+    if (awAct.emitAwStart) {
+      const uint32_t msgCode = awMsgCodeFor(this);
+      if (msgCode != 0u) postMessage(msgCode, nullptr, 0u, false);
+    }
+    if (awAct.armTimer) armAwTimer(this, awAct.nextDelayMs);
+  } else {
+    pushRadioConfig(true);
+  }
   publishDiagnostics();
   return kIOReturnSuccess;
 }
@@ -720,6 +944,12 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
   const uint32_t prevCh = sm8750_airlink::selectOperatingChannel(state_);
   if (!sm8750_airlink::handleSetChanSeq(state_, arg)) return kIOReturnBadArgument;
   const uint32_t nextCh = sm8750_airlink::selectOperatingChannel(state_);
+  if (state_.aw.fixEnabled) {
+    const bool enabled = __atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE) && appleInterfaceIsEnabled(this);
+    const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
+    const auto progAct = sm8750_airlink::awOnProgress(state_, enabled, radioOk, nextCh, monotonicNowMs());
+    if (progAct.armTimer) armAwTimer(this, progAct.nextDelayMs);
+  }
   pushSyncFrame();
   pushMifFrame();
   if (nextCh != prevCh) {
@@ -783,6 +1013,14 @@ IOReturn Sm8750AirLinkInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request
 IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *arg)
 {
   if (!sm8750_airlink::handleSetSyncFrameTemplate(state_, arg)) return kIOReturnBadArgument;
+  if (state_.aw.fixEnabled) {
+    const bool enabled = __atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE) && appleInterfaceIsEnabled(this);
+    const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
+    const auto progAct = sm8750_airlink::awOnProgress(
+        state_, enabled, radioOk, sm8750_airlink::selectOperatingChannel(state_), monotonicNowMs());
+    if (progAct.pushRadioUp) pushRadioConfig(true);
+    if (progAct.armTimer) armAwTimer(this, progAct.nextDelayMs);
+  }
   pushSyncFrame();
   publishDiagnostics();
   return kIOReturnSuccess;
@@ -791,6 +1029,14 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_syn
 IOReturn Sm8750AirLinkInterface::setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *arg)
 {
   if (!sm8750_airlink::handleSetElectionParams(state_, arg)) return kIOReturnBadArgument;
+  if (state_.aw.fixEnabled) {
+    const bool enabled = __atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE) && appleInterfaceIsEnabled(this);
+    const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
+    const auto progAct = sm8750_airlink::awOnProgress(
+        state_, enabled, radioOk, sm8750_airlink::selectOperatingChannel(state_), monotonicNowMs());
+    if (progAct.pushRadioUp) pushRadioConfig(true);
+    if (progAct.armTimer) armAwTimer(this, progAct.nextDelayMs);
+  }
   pushSyncFrame();
   pushMifFrame();
   return kIOReturnSuccess;

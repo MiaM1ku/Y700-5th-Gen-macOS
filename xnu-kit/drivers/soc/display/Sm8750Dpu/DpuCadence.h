@@ -80,4 +80,175 @@ constexpr Band cleanBand(uint64_t bytes, unsigned i, unsigned n, uint64_t line)
   return Band{boundary(i), boundary(i + 1)};
 }
 
+// ----------------------------------------------------------------------------- HBLANK & cadence diagnostics (Track H)
+// Reference: joonhoekim/tb323fu-linux docs/hardware-status.md:199-200:
+//   - Vendor 165 Hz timing on Y700 5th Gen (baldur, 3040x1904) has overly tight HBLANK and underruns every frame.
+//   - 164 Hz (using 120 Hz horizontal blanking) and 144 Hz (164 Hz horizontal timing + longer VFP) run clean.
+// Zero allocation, no floating point; safe for kernel and host tests.
+constexpr uint32_t kPeriod60HzUs = 16667u;
+constexpr uint32_t kPeriod90HzUs = 11111u;
+constexpr uint32_t kPeriod120HzUs = 8333u;
+constexpr uint32_t kPeriod144HzUs = 6944u;
+constexpr uint32_t kPeriod164HzUs = 6098u;
+constexpr uint32_t kPeriod165HzUs = 6061u;
+constexpr uint32_t kCadenceIdleGapUs = 100000u;
+constexpr uint32_t kCadenceCopyStallUs = 18000u;   // 18-23 ms CPU-copy fallback stall observed in ioreg telemetry
+constexpr uint32_t kMinSafeHblankPixels = 120u;    // Minimum HBLANK pixel margin for underrun-free high-Hz scanout
+constexpr uint32_t kMinSafeHblankPermille = 60u;   // Minimum HBLANK / HACTIVE ratio (6.0%)
+
+enum class RefreshTimingClass : uint8_t {
+  Unknown = 0,
+  SafeStandard = 1,
+  Safe144Hz = 2,
+  Safe164Hz = 3,
+  TightHblank165Hz = 4,
+  UnderrunProne = 5,
+};
+
+inline const char *refreshTimingClassName(RefreshTimingClass c)
+{
+  switch (c) {
+    case RefreshTimingClass::SafeStandard: return "safe-standard";
+    case RefreshTimingClass::Safe144Hz: return "safe-144hz";
+    case RefreshTimingClass::Safe164Hz: return "safe-164hz";
+    case RefreshTimingClass::TightHblank165Hz: return "tight-hblank-165hz";
+    case RefreshTimingClass::UnderrunProne: return "underrun-prone";
+    default: return "unknown";
+  }
+}
+
+struct PanelTimingSpec {
+  uint32_t hActive = 0;
+  uint32_t hTotal = 0;
+  uint32_t vActive = 0;
+  uint32_t vTotal = 0;
+  uint32_t refreshHz = 0;
+  uint32_t pixelClockKhz = 0;
+};
+
+constexpr uint32_t hblankPixels(const PanelTimingSpec &t)
+{
+  return t.hTotal > t.hActive ? (t.hTotal - t.hActive) : 0u;
+}
+
+constexpr uint32_t hblankPermille(const PanelTimingSpec &t)
+{
+  return (t.hActive != 0u && t.hTotal > t.hActive)
+             ? static_cast<uint32_t>((uint64_t(t.hTotal - t.hActive) * 1000u) / t.hActive)
+             : 0u;
+}
+
+constexpr uint32_t targetFramePeriodUs(uint32_t refreshHz)
+{
+  return refreshHz != 0u ? (1000000u + refreshHz / 2u) / refreshHz : 0u;
+}
+
+// Classify panel horizontal blanking margin & 165 Hz vs 164 Hz / 144 Hz underrun tolerance.
+inline RefreshTimingClass classifyPanelTiming(const PanelTimingSpec &t)
+{
+  if (t.hActive == 0u || t.hTotal <= t.hActive || t.vActive == 0u || t.vTotal <= t.vActive || t.refreshHz == 0u) {
+    return RefreshTimingClass::Unknown;
+  }
+  const uint32_t hb = hblankPixels(t);
+  const uint32_t hbPm = hblankPermille(t);
+  const bool tightHblank = (hb < kMinSafeHblankPixels) || (hbPm < kMinSafeHblankPermille);
+  if (t.refreshHz >= 165u && tightHblank) return RefreshTimingClass::TightHblank165Hz;
+  if (tightHblank) return RefreshTimingClass::UnderrunProne;
+  if (t.refreshHz == 164u || t.refreshHz == 163u) return RefreshTimingClass::Safe164Hz;
+  if (t.refreshHz == 144u) return RefreshTimingClass::Safe144Hz;
+  return RefreshTimingClass::SafeStandard;
+}
+
+// Tracks frame cadence jitter, missed vblank deadlines, HBLANK/underrun anomalies,
+// and CPU-copy fallback vs zero-copy flip ratio without touching NativeGopDisplay.cpp.
+struct CadenceAnomalyTracker {
+  uint32_t targetHz = 120u;
+  uint32_t targetPeriodUs = kPeriod120HzUs;
+  uint32_t jitterToleranceUs = 833u;
+  RefreshTimingClass timingClass = RefreshTimingClass::Unknown;
+  bool optEnabled = true;
+
+  uint64_t framesTotal = 0;
+  uint64_t framesFlipped = 0;
+  uint64_t framesCopied = 0;
+  uint64_t idleGaps = 0;
+  uint64_t jitterAnomalies = 0;
+  uint64_t missedDeadlines = 0;
+  uint64_t severeStalls = 0;
+  uint64_t underrunEvents = 0;
+  uint64_t hblankUnderrunSuspects = 0;
+  uint64_t consecutiveUnderruns = 0;
+  uint64_t maxConsecutiveUnderruns = 0;
+  uint64_t maxJitterUs = 0;
+
+  void reset()
+  {
+    framesTotal = framesFlipped = framesCopied = idleGaps = 0;
+    jitterAnomalies = missedDeadlines = severeStalls = 0;
+    underrunEvents = hblankUnderrunSuspects = 0;
+    consecutiveUnderruns = maxConsecutiveUnderruns = maxJitterUs = 0;
+  }
+
+  void configure(const PanelTimingSpec &spec, uint32_t jitterTolUs = 0u, bool enabled = true)
+  {
+    optEnabled = enabled;
+    targetHz = spec.refreshHz ? spec.refreshHz : 120u;
+    targetPeriodUs = targetFramePeriodUs(targetHz);
+    const uint32_t defaultTol = targetPeriodUs >= 10u ? (targetPeriodUs / 10u) : 1u;
+    jitterToleranceUs = jitterTolUs ? jitterTolUs : defaultTol;
+    timingClass = classifyPanelTiming(spec);
+  }
+
+  void recordFrame(uint64_t intervalUs, bool zeroCopyFlip, uint32_t underrunBits)
+  {
+    ++framesTotal;
+    if (zeroCopyFlip) ++framesFlipped;
+    else ++framesCopied;
+
+    if (underrunBits != 0u) {
+      ++underrunEvents;
+      ++consecutiveUnderruns;
+      if (consecutiveUnderruns > maxConsecutiveUnderruns) {
+        maxConsecutiveUnderruns = consecutiveUnderruns;
+      }
+      if (optEnabled && (timingClass == RefreshTimingClass::TightHblank165Hz ||
+                         timingClass == RefreshTimingClass::UnderrunProne)) {
+        ++hblankUnderrunSuspects;
+      }
+    } else {
+      consecutiveUnderruns = 0;
+    }
+
+    if (!optEnabled) return;
+
+    if (intervalUs >= kCadenceIdleGapUs) {
+      ++idleGaps;
+      return;
+    }
+    const uint64_t diff = intervalUs >= targetPeriodUs
+                              ? (intervalUs - targetPeriodUs)
+                              : (targetPeriodUs - intervalUs);
+    if (diff > maxJitterUs) maxJitterUs = diff;
+    if (diff > jitterToleranceUs) ++jitterAnomalies;
+    if (intervalUs > uint64_t(targetPeriodUs) + uint64_t(targetPeriodUs) / 2u) {
+      ++missedDeadlines;
+    }
+    if (intervalUs >= kCadenceCopyStallUs) {
+      ++severeStalls;
+    }
+  }
+
+  uint32_t copyFallbackPct() const
+  {
+    if (framesTotal == 0u) return 0u;
+    return static_cast<uint32_t>((framesCopied * 100u) / framesTotal);
+  }
+
+  bool recommend164HzFallback() const
+  {
+    return optEnabled && timingClass == RefreshTimingClass::TightHblank165Hz &&
+           (hblankUnderrunSuspects >= 3u || maxConsecutiveUnderruns >= 2u);
+  }
+};
+
 }  // namespace sm8750dpu

@@ -12,8 +12,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/network/IONetworkMedium.h>
 #include <LogLine.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 #include <net/if.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -138,6 +140,8 @@ private:
   bool bridgeRegistered_ = false;
   bool stopping_ = false;
   bool pendingCreate_ = false;
+  bool awFixEnabled_ = true;
+  bool mediumPublished_ = false;
   uint8_t pendingMac_[6]{};
   char pendingParent_[IFNAMSIZ]{};
 
@@ -203,6 +207,28 @@ bool Sm8750AirLinkController::start(IOService *provider)
     return startFailed("missing-controller-resources");
   }
 
+  uint32_t awFixArg = 1u;
+  const bool hasAwFixArg = PE_parse_boot_argn("sm8750-airlink-aw-fix", &awFixArg, sizeof(awFixArg));
+  awFixEnabled_ = sm8750_airlink::parseAwFixBootArg(hasAwFixArg, awFixArg);
+  mediumPublished_ = false;
+
+  // Publish IEEE 802.11 Auto medium dictionary so SIOCGIFMEDIA and IOgPTPPlugin identify awdl0
+  // as a Wi-Fi interface instead of reporting isWiFiInterface:0 with empty IOSelectedMedium.
+  if (awFixEnabled_) {
+    const uint32_t mediumType = sm8750_airlink::selectedWifiMedium(awFixEnabled_);
+    OSDictionary *media = OSDictionary::withCapacity(1);
+    IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(mediumType), 0);
+    const bool mediumOk = media && medium && IONetworkMedium::addMedium(media, medium) &&
+                          publishMediumDictionary(media) && setSelectedMedium(medium);
+    OSSafeReleaseNULL(media);
+    OSSafeReleaseNULL(medium);
+    if (!mediumOk) {
+      IO80211Controller::stop(provider);
+      return startFailed("medium-unavailable");
+    }
+    mediumPublished_ = true;
+  }
+
   auto *infra = new Sm8750AirLinkInfra;
   if (!infra || !infra->initShadow(this)) {
     if (infra) infra->release();
@@ -259,8 +285,11 @@ bool Sm8750AirLinkController::start(IOService *provider)
   // Deliberately omit IOInterfaceName="en*" and IO80211InterfaceRole="Infrastructure" so
   // CoreWiFi / airportd keep en0 exclusively on Sm8750Wifi80211.
   setProperty("Sm8750AirLinkState", "ready");
+  setProperty("Sm8750AirLinkAwFix", awFixEnabled_);
+  setProperty("Sm8750AirLinkMediumPublished", mediumPublished_);
   registerService();
-  baldur_log::logf("Sm8750AirLinkController: ", "started and registered VIRTUAL_IF_CREATE handoff");
+  baldur_log::logf("Sm8750AirLinkController: ", "started and registered VIRTUAL_IF_CREATE handoff (aw_fix=%u medium=%u)",
+                   unsigned(awFixEnabled_), unsigned(mediumPublished_));
   return true;
 }
 
@@ -284,6 +313,12 @@ void Sm8750AirLinkController::stop(IOService *provider)
   if (bridgeRegistered_) {
     sm8750_wifi_airlink_unregister_create(this);
     bridgeRegistered_ = false;
+  }
+
+  if (createLock_) {
+    IOLockLock(createLock_);
+    pendingCreate_ = false;
+    IOLockUnlock(createLock_);
   }
 
   IOWorkLoop *loop = getWorkLoop();
