@@ -11,24 +11,41 @@ static void testDefaultsAndBasicModes(void) {
   assert(cfg.acHz == 165);
   assert(cfg.batQuietHz == 120);
   assert(cfg.lpmHz == 120);
-  assert(!cfg.idleHzEnable);
+  assert(cfg.idleHzEnable);
+  assert(cfg.idleVblHz == 1);
+  assert(cfg.idleOnAc);
   assert(cfg.asleepPollMs == 10000u);
 
-  // AC active -> 165 Hz
-  BaldurHzInput in = {true, false, false, false, 12.0};
+  // AC active (hidIdleSec < timeout) -> 165 Hz
+  BaldurHzInput in = {true, false, false, false, 1.0, false};
   BaldurHzDecision d = baldurHzPolicyDecide(&cfg, &in);
   assert(d.targetHz == 165);
   assert(!d.isIdleDropped);
-  assert(d.nextSleepMs == 2000u);
+  assert(d.kernelIdleVblHz == 0);
 
-  // Battery quiet -> 120 Hz (idle drop off by default)
+  // AC idle >= 5 s with no media -> 60 Hz + 1 Hz kernel VBL throttle
+  in.hidIdleSec = 12.0;
+  d = baldurHzPolicyDecide(&cfg, &in);
+  assert(d.targetHz == 60);
+  assert(d.isIdleDropped);
+  assert(d.kernelIdleVblHz == 1);
+
+  // AC idle >= 5 s WITH media playing -> stays 165 Hz, VBL throttle off
+  in.mediaActive = true;
+  d = baldurHzPolicyDecide(&cfg, &in);
+  assert(d.targetHz == 165);
+  assert(!d.isIdleDropped);
+  assert(d.kernelIdleVblHz == 0);
+
+  // Battery quiet (active input) -> 120 Hz
   in.externalPower = false;
+  in.mediaActive = false;
+  in.hidIdleSec = 1.0;
   d = baldurHzPolicyDecide(&cfg, &in);
   assert(d.targetHz == 120);
   assert(!d.isIdleDropped);
-  assert(d.nextSleepMs == 2000u);
 
-  // Manual LPM on AC -> LPM_HZ (120 Hz)
+  // Manual LPM on AC (active input) -> LPM_HZ (120 Hz)
   in.externalPower = true;
   in.lowPowerMode = true;
   d = baldurHzPolicyDecide(&cfg, &in);
@@ -42,7 +59,7 @@ static void testSleepAndManualPauseSuppression(void) {
   cfg.idleHzEnable = true;
 
   // Display asleep -> never switch modes and back off poll to 10 s
-  BaldurHzInput in = {false, false, true, false, 60.0};
+  BaldurHzInput in = {false, false, true, false, 60.0, false};
   BaldurHzDecision d = baldurHzPolicyDecide(&cfg, &in);
   assert(d.targetHz == 0);
   assert(!d.isIdleDropped);
@@ -66,7 +83,7 @@ static void testOptInIdleRefreshDropAndFastWake(void) {
   assert(baldurHzPolicyApplyKV(&cfg, "IDLE_WAKE_POLL_MS", "250"));
 
   // Battery, active input (0.5 s idle): stays 120 Hz, sleeps normal 2000 ms
-  BaldurHzInput in = {false, false, false, false, 0.5};
+  BaldurHzInput in = {false, false, false, false, 0.5, false};
   BaldurHzDecision d = baldurHzPolicyDecide(&cfg, &in);
   assert(d.targetHz == 120);
   assert(!d.isIdleDropped);
@@ -93,6 +110,7 @@ static void testOptInIdleRefreshDropAndFastWake(void) {
   assert(!d.isIdleDropped);
 
   // On AC with IDLE_HZ_ON_AC=0: stays 165 Hz even after 30 s idle
+  assert(baldurHzPolicyApplyKV(&cfg, "IDLE_HZ_ON_AC", "0"));
   in.externalPower = true;
   in.hidIdleSec = 30.0;
   d = baldurHzPolicyDecide(&cfg, &in);

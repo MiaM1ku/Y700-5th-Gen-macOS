@@ -56,6 +56,7 @@
 #include "GopDpTransaction.h"
 #include "BaldurTouchClient.h"
 #include "GopRefresh.h"                        // the fixed refresh contract (tests/gop_host.cpp)
+#include "GopIdleThrottle.h"                   // idle 1 Hz VBL throttling when static & media-idle
 #include "GopExtDisplay.h"                     // secondary external DP display contract & mode table
 #include "SwapChainTimeline.h"                 // swap_wait retirement & VBlank timeline
 #include "GopColorLog.h"                       // the Night Shift observer (native-gop-display-color-log=1; tests/gop_host.cpp)
@@ -93,6 +94,33 @@ static int nativeGopCopyThreadsSysctl(struct sysctl_oid *oidp, void *, int, stru
 // machdep.native_gop_display_beam: 1 writes each row once the panel's beam has passed it, 0 writes at once (tears); live A/B.
 static uint32_t gBeamPacing = 1;
 static struct sysctl_oid gBeamOid;
+// machdep.native_gop_display_idle_vbl_hz: 0 = off, 1..60 = idle VBL wakeup rate (e.g. 1 Hz when static & no media).
+static volatile uint32_t gIdleVblHz = 0;
+static struct sysctl_oid gIdleVblHzOid;
+// machdep.native_gop_display_media_active: 1 blocks idle VBL throttling while audio/video playback is active.
+static volatile uint32_t gMediaActive = 0;
+static struct sysctl_oid gMediaActiveOid;
+
+static int nativeGopIdleVblHzSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gIdleVblHz, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    const uint32_t clamped = value <= 0 ? 0u : goprefresh::sanitizeIdleVblHz(static_cast<uint32_t>(value));
+    __atomic_store_n(&gIdleVblHz, clamped, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int nativeGopMediaActiveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gMediaActive, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    __atomic_store_n(&gMediaActive, value ? 1u : 0u, __ATOMIC_RELEASE);
+    return 0;
+}
 
 static void registerNativeGopCopyThreadsSysctl()
 {
@@ -119,6 +147,26 @@ static void registerNativeGopCopyThreadsSysctl()
     gCopyThreadsOid.oid_descr = "NativeGopDisplay parallel row-copy workers (1..6)";
     gCopyThreadsOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gCopyThreadsOid);
+    bzero(&gIdleVblHzOid, sizeof gIdleVblHzOid);
+    gIdleVblHzOid.oid_parent = &sysctl__machdep_children;
+    gIdleVblHzOid.oid_number = OID_AUTO;
+    gIdleVblHzOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gIdleVblHzOid.oid_name = "native_gop_display_idle_vbl_hz";
+    gIdleVblHzOid.oid_handler = nativeGopIdleVblHzSysctl;
+    gIdleVblHzOid.oid_fmt = "I";
+    gIdleVblHzOid.oid_descr = "NativeGopDisplay idle VBL cadence in Hz (0=off, 1..60)";
+    gIdleVblHzOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gIdleVblHzOid);
+    bzero(&gMediaActiveOid, sizeof gMediaActiveOid);
+    gMediaActiveOid.oid_parent = &sysctl__machdep_children;
+    gMediaActiveOid.oid_number = OID_AUTO;
+    gMediaActiveOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMediaActiveOid.oid_name = "native_gop_display_media_active";
+    gMediaActiveOid.oid_handler = nativeGopMediaActiveSysctl;
+    gMediaActiveOid.oid_fmt = "I";
+    gMediaActiveOid.oid_descr = "NativeGopDisplay media playback active flag (blocks idle VBL throttle)";
+    gMediaActiveOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMediaActiveOid);
     gCopyThreadsRegistered = true;
 }
 
@@ -126,6 +174,8 @@ static void unregisterNativeGopCopyThreadsSysctl()
 {
     if (!gCopyThreadsRegistered)
         return;
+    sysctl_unregister_oid(&gMediaActiveOid);
+    sysctl_unregister_oid(&gIdleVblHzOid);
     sysctl_unregister_oid(&gCopyThreadsOid);
     sysctl_unregister_oid(&gBeamOid);
     gCopyThreadsRegistered = false;
@@ -559,6 +609,7 @@ private:
     BaldurTraceRing *fTrace = &gDisplayTraceIdle;   // gDisplayTrace for the panel
     uint64_t fLastFrameTime, fSecondStart, fSecondFrames, fPeakFps;
     uint64_t fCopyRequestTime, fWakeMaxNs, fWakeLate, fVBLDue, fVBLLateMaxNs, fVBLLate;
+    uint64_t fLastFrameNs = 0;
     // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn). Since 2026-11-12 a surface's
     // memory is prepared once, when it is mapped, and completed when its map is dropped (it was prepared and completed around every
     // job: the ~300 us "prepare" of each copy, which would be most of a small damage copy's cost).
@@ -2014,7 +2065,21 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
     }
     uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / safeHz, &period);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (fFrames != frames) {
+        fLastFrameNs = nowNs;
+        fVBLDue = 0;
+    }
+    const goprefresh::IdleThrottleResult idleRes = goprefresh::evaluateIdleThrottle({
+        .panelHz = safeHz,
+        .idleVblHz = __atomic_load_n(&gIdleVblHz, __ATOMIC_ACQUIRE),
+        .mediaActive = __atomic_load_n(&gMediaActive, __ATOMIC_ACQUIRE) != 0u,
+        .hasPendingWork = (fFrames != frames),
+        .nowNs = nowNs,
+        .lastSwapNs = fLastFrameNs,
+    });
+    nanoseconds_to_absolutetime(1000000000ULL / idleRes.effectiveHz, &period);
     fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
     return fVBL->wakeAtTime(fVBLDue);
 }
