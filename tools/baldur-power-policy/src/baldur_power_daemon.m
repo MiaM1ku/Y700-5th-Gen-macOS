@@ -4,11 +4,13 @@
 //   2. Wi-Fi PS-poll enforcement (machdep.sm8750_wifi_ps=1) + awdl0 down via BSD ioctl (0 subprocesses).
 //   3. Optional BaldurPower battery charge limit (CHARGE_LIMIT_PCT) and hot-AC bypass charging
 //      (AC_HOT_INPUT_SUSPEND_MC) via IORegistryEntrySetCFProperty.
+#import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #include <ctype.h>
+#include <libproc.h>
 #include <net/if.h>
 #include <signal.h>
 #include <spawn.h>
@@ -16,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -24,6 +27,7 @@
 #include <unistd.h>
 
 #include "power_policy.h"
+#include "process_freeze.h"
 
 extern char **environ;
 
@@ -201,6 +205,92 @@ static void sleepInterruptibleSec(unsigned sec) {
     nanosleep(&req, NULL);
 }
 
+static uint32_t queryHidIdleSecIokit(void) {
+    io_service_t hid = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
+    if (!hid) return 0u;
+    uint32_t idleSec = 0u;
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(hid, CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0);
+    if (ref) {
+        int64_t ns = 0;
+        if (CFGetTypeID(ref) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &ns) && ns > 0) {
+            idleSec = (uint32_t)(ns / 1000000000LL);
+        } else if (CFGetTypeID(ref) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)ref) == (CFIndex)sizeof(int64_t)) {
+            CFDataGetBytes((CFDataRef)ref, CFRangeMake(0, sizeof(int64_t)), (UInt8 *)&ns);
+            if (ns > 0) idleSec = (uint32_t)(ns / 1000000000LL);
+        }
+        CFRelease(ref);
+    }
+    IOObjectRelease(hid);
+    return idleSec;
+}
+
+static bool queryAudioPlaying(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev) != noErr ||
+        dev == kAudioObjectUnknown) {
+        return false;
+    }
+    AudioObjectPropertyAddress runAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 running = 0;
+    size = sizeof(running);
+    if (AudioObjectGetPropertyData(dev, &runAddr, 0, NULL, &size, &running) != noErr) {
+        return false;
+    }
+    return running != 0;
+}
+
+static bool queryDisplayStandby(void) {
+    io_service_t btn = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
+    if (btn) {
+        bool off = false;
+        CFTypeRef ref = IORegistryEntryCreateCFProperty(btn, CFSTR("baldur-screen-off"), kCFAllocatorDefault, 0);
+        if (ref && CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+            off = CFBooleanGetValue((CFBooleanRef)ref) ? true : false;
+        }
+        if (ref) CFRelease(ref);
+        IOObjectRelease(btn);
+        if (off) return true;
+    }
+    return false;
+}
+
+static void freezeNonEssentialUserProcs(BaldurFrozenList *frozen) {
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return;
+    size_t cap = (size_t)n + 64u;
+    pid_t *pids = (pid_t *)calloc(cap, sizeof(pid_t));
+    if (!pids) return;
+    int got = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
+    const int32_t selfPid = (int32_t)getpid();
+    for (int i = 0; i < got; ++i) {
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != (int)sizeof(info)) continue;
+        if (!baldurShouldFreezeProcess((int32_t)pids[i], selfPid, info.pbi_uid, info.pbi_comm, false)) continue;
+        if (kill(pids[i], SIGSTOP) == 0) {
+            (void)baldurFrozenListAdd(frozen, (int32_t)pids[i]);
+        }
+    }
+    free(pids);
+}
+
+static void thawFrozenUserProcs(BaldurFrozenList *frozen) {
+    for (size_t i = 0; i < frozen->count; ++i) {
+        if (frozen->pids[i] > 1) (void)kill((pid_t)frozen->pids[i], SIGCONT);
+    }
+    baldurFrozenListClear(frozen);
+}
+
 static int runDaemon(const char *configPath) {
     signal(SIGTERM, handleSignal);
     signal(SIGINT, handleSignal);
@@ -216,6 +306,11 @@ static int runDaemon(const char *configPath) {
     int lastDisplaySleepMin = -1;
     int appliedChargeLimit = -1;
     bool hotInputSuspended = false;
+    int lastWifiExtHint = -1;
+    bool standbyFrozen = false;
+    time_t lastDeepSleepReq = 0;
+    BaldurFrozenList frozenList = {{0}, 0};
+    (void)writeSysctlInt("machdep.sm8750_wifi_sleepoff_policy", 3);
     time_t lastWifiCheck = 0;
 
     while (!gStop) {
@@ -290,6 +385,40 @@ static int runDaemon(const char *configPath) {
                     }
                 }
 
+                const int extHint = ext ? 1 : 0;
+                if (extHint != lastWifiExtHint) {
+                    (void)writeSysctlInt("machdep.sm8750_wifi_external_power", extHint);
+                    lastWifiExtHint = extHint;
+                }
+                const bool displayOff = queryDisplayStandby();
+                const bool audioPlaying = queryAudioPlaying();
+                const uint32_t hidIdleSec = queryHidIdleSecIokit();
+                const BaldurDeepSleepDecision ds =
+                    baldurEvaluateStandbyAndDeepSleep(displayOff, ext, false, audioPlaying, hidIdleSec,
+                                                      BALDUR_DEEP_SLEEP_IDLE_SEC);
+                if (ds.shouldFreezeStandby && !standbyFrozen) {
+                    freezeNonEssentialUserProcs(&frozenList);
+                    standbyFrozen = true;
+                } else if (!ds.shouldFreezeStandby && standbyFrozen && !ds.shouldTriggerDeepSleep) {
+                    thawFrozenUserProcs(&frozenList);
+                    standbyFrozen = false;
+                }
+                if (ds.shouldTriggerDeepSleep) {
+                    const time_t nowSec = time(NULL);
+                    if (nowSec - lastDeepSleepReq >= 60) {
+                        if (!ext && !standbyFrozen) {
+                            freezeNonEssentialUserProcs(&frozenList);
+                            standbyFrozen = true;
+                        }
+                        formatNow(ts, sizeof(ts));
+                        printf("%s deep-sleep: idle=%us EXT=%s -> pmset sleepnow (bypassing user assertions)\n",
+                               ts, hidIdleSec, ext ? "Yes" : "No");
+                        char *const sleepArgs[] = {"pmset", "sleepnow", NULL};
+                        runPmsetArgs(sleepArgs);
+                        lastDeepSleepReq = nowSec;
+                    }
+                }
+
                 sleepInterruptibleSec(dec.nextSleepSec);
             } else {
                 sleepInterruptibleSec(ext ? cfg.acPollSec : cfg.batPollSec);
@@ -299,6 +428,9 @@ static int runDaemon(const char *configPath) {
 
     if (hotInputSuspended) {
         (void)setBaldurPowerProperty(CFSTR("baldur-input-suspend"), 0);
+    }
+    if (standbyFrozen) {
+        thawFrozenUserProcs(&frozenList);
     }
     return 0;
 }

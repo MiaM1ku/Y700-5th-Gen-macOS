@@ -25,7 +25,7 @@ clang -O2 -Wall -Wextra -fobjc-arc -framework CoreGraphics -framework CoreFounda
   "$SCRIPT_DIR/src/baldur_set_hz.m" -o /usr/local/bin/baldur-set-hz
 chmod 755 /usr/local/bin/baldur-set-hz
 
-clang -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework IOKit \
+clang -O2 -Wall -Wextra -fobjc-arc -framework CoreAudio -framework Foundation -framework IOKit \
   "$SCRIPT_DIR/src/baldur_power_daemon.m" -o /usr/local/sbin/baldur-power-daemon
 chmod 755 /usr/local/sbin/baldur-power-daemon
 
@@ -70,9 +70,9 @@ chmod 644 /etc/baldur_power_policy.conf
 echo "==> [3/5] 写入系统电源设置 (pmset) 并关闭高耗电后台索引"
 mdutil -a -i off >/dev/null 2>&1 || true
 tmutil disable >/dev/null 2>&1 || true
-# 连接电源：默认档位（不开启低电量模式）
-pmset -c lowpowermode 0 displaysleep 10 sleep 0 powernap 0 tcpkeepalive 0 proximitywake 0 ttyskeepawake 0
-# 脱离电源：默认 Quiet（不强制开低电量模式，留给用户手动切换）
+# 连接电源：10 分钟无操作进入深睡，保留 Wi-Fi tcpkeepalive 确保推送正常
+pmset -c lowpowermode 0 displaysleep 10 sleep 10 powernap 0 tcpkeepalive 1 proximitywake 0 ttyskeepawake 0
+# 脱离电源：10 分钟无操作进入深睡，关闭 tcpkeepalive 并由驱动断开 Wi-Fi 供电轨
 pmset -b lowpowermode 0 displaysleep 3 sleep 10 powernap 0 tcpkeepalive 0 proximitywake 0 ttyskeepawake 0 lessbright 1
 
 echo "==> [4/5] 安装原生零 fork 系统电源与 Wi-Fi 守护进程: local.baldur.power-auto"

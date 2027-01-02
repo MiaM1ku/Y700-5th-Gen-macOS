@@ -111,6 +111,7 @@ void baldur_wifi_release_firmware();
 #include <Sm8750SmmuLock.h>
 #include "WifiSta.h"
 #include "WifiNameScan.h"
+#include "WifiSleepPolicy.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
@@ -3516,6 +3517,42 @@ int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidPs;
 
+// machdep.sm8750_wifi_sleepoff_policy: 0 keep on, 1 off permanent, 2 off+rejoin, 3 auto (AC keep on / battery off+rejoin).
+volatile uint32_t gSleepOffPolicy = uint32_t(sm8750wifi::SleepOffPolicy::AutoByPowerSource);
+volatile uint32_t gWifiExternalPower = 0;
+volatile uint32_t gLastSleepOffEffective = 2;
+
+int sysctlSleepOffPolicy(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gSleepOffPolicy, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming < 0 || incoming > 3) return EINVAL;
+  __atomic_store_n(&gSleepOffPolicy, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("Sm8750Wifi: machdep.sm8750_wifi_sleepoff_policy=%d\n", incoming);
+  return 0;
+}
+struct sysctl_oid gOidSleepOffPolicy;
+
+int sysctlExternalPower(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gWifiExternalPower, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming != 0 && incoming != 1) return EINVAL;
+  __atomic_store_n(&gWifiExternalPower, uint32_t(incoming), __ATOMIC_RELEASE);
+  return 0;
+}
+struct sysctl_oid gOidExternalPower;
+
 // machdep.sm8750_wifi_link: how deep the PCIe link may rest (sm8750-wifi-link); the ladder's thread sets it at its next turn.
 extern volatile uint32_t gLinkRestWanted;
 int sysctlLinkRest(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -3807,6 +3844,30 @@ void registerPsSysctl()
   gOidLinkRest.oid_version = SYSCTL_OID_VERSION;
   gOidLinkRest.oid_refcnt = 0;
   sysctl_register_oid(&gOidLinkRest);
+  gOidSleepOffPolicy.oid_parent = &sysctl__machdep_children;
+  gOidSleepOffPolicy.oid_number = OID_AUTO;
+  gOidSleepOffPolicy.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidSleepOffPolicy.oid_arg1 = nullptr;
+  gOidSleepOffPolicy.oid_arg2 = 0;
+  gOidSleepOffPolicy.oid_name = "sm8750_wifi_sleepoff_policy";
+  gOidSleepOffPolicy.oid_handler = sysctlSleepOffPolicy;
+  gOidSleepOffPolicy.oid_fmt = "I";
+  gOidSleepOffPolicy.oid_descr = "Sm8750Wifi sleep power policy: 0 keep-on, 1 off, 2 off+rejoin, 3 auto(AC keep-on/Bat off)";
+  gOidSleepOffPolicy.oid_version = SYSCTL_OID_VERSION;
+  gOidSleepOffPolicy.oid_refcnt = 0;
+  sysctl_register_oid(&gOidSleepOffPolicy);
+  gOidExternalPower.oid_parent = &sysctl__machdep_children;
+  gOidExternalPower.oid_number = OID_AUTO;
+  gOidExternalPower.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidExternalPower.oid_arg1 = nullptr;
+  gOidExternalPower.oid_arg2 = 0;
+  gOidExternalPower.oid_name = "sm8750_wifi_external_power";
+  gOidExternalPower.oid_handler = sysctlExternalPower;
+  gOidExternalPower.oid_fmt = "I";
+  gOidExternalPower.oid_descr = "Sm8750Wifi external power state hint: 0 battery, 1 AC";
+  gOidExternalPower.oid_version = SYSCTL_OID_VERSION;
+  gOidExternalPower.oid_refcnt = 0;
+  sysctl_register_oid(&gOidExternalPower);
 }
 
 void registerJoinSysctl()
@@ -7816,23 +7877,25 @@ void Sm8750Wifi::thread(void *self, wait_result_t)
 IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
 {
   if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
-  // sm8750-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
-  // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
-  // association as the firmware kept it, or ended (then the rejoin takes it up again).
-  if (gArgs.level >= 8 && !gArgs.sleepOff && !gRadioStopped) {
+  const uint32_t effSleepOff = (state == sm8750power::kOff)
+      ? sm8750wifi::resolveSleepOffMode(__atomic_load_n(&gSleepOffPolicy, __ATOMIC_ACQUIRE), gArgs.sleepOff,
+                                        __atomic_load_n(&gWifiExternalPower, __ATOMIC_ACQUIRE) != 0u,
+                                        gArgs.level >= 8 && gArgs.restart)
+      : __atomic_load_n(&gLastSleepOffEffective, __ATOMIC_ACQUIRE);
+  if (state == sm8750power::kOff) __atomic_store_n(&gLastSleepOffEffective, effSleepOff, __ATOMIC_RELEASE);
+  // sm8750-wifi-sleepoff=0 (or AC keep-on under policy 3): the radio stays on for push notifications.
+  if (gArgs.level >= 8 && !effSleepOff && !gRadioStopped) {
     if (state == sm8750power::kOff) {
       __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
-      IOLog("Sm8750Wifi: power: a system sleep (%u): the radio stays on (sm8750-wifi-sleepoff=0)\n", gSleeps);
+      IOLog("Sm8750Wifi: power: a system sleep (%u): the radio stays on (effective sleepoff=0)\n", gSleeps);
     } else if (state == sm8750power::kOn && gSleeps) {
       __atomic_add_fetch(&gWakes, 1u, __ATOMIC_ACQ_REL);
       IOLog("Sm8750Wifi: power: the wake (%u): the ladder looks at the association\n", gWakes);
     }
     return sm8750power::kAckNow;
   }
-  // Level 8's default (sm8750-wifi-sleepoff=2, after boot 10k): at a system sleep the ladder's thread stops the join, powers the
-  // radio down and parks it (a thread of this driver's waits for that, the acknowledgement late); at the wake the ladder runs
-  // again from level 2 (the restart).
-  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !gRadioStopped) {
+  // Level 8's default (sleepoff=2, or battery under policy 3): power down radio and PCIe0 during sleep, rejoin on wake.
+  if (gArgs.level >= 8 && effSleepOff == 2 && !gRadioStopped) {
     if (state == sm8750power::kOff) {
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_SEQ_CST);
       IOLog("Sm8750Wifi: power: a system sleep (%u): the radio is stopped and powered down; the wake brings it up again "
