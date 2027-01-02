@@ -137,7 +137,7 @@ adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su 
 
 `--require-sync` 用于拒绝不会检查 GPT 同步和关闭错误的旧工具。若出现用法提示，请更新工具，切勿删除参数重试。预检成功只输出当前启动盘路径。工具先确认 `boot_a`、`boot_b` 是同一启动盘上的不同块设备，再读取 `xbl_b`、`xbl_config_b`、`uefi_b`、`abl_b`、`tz_b`、`init_boot_b` 各自开头最多 1 MiB。缺失、无法完整读取、小于 4 KiB、样本全零或全为 `0xff` 都会中止。**抽样无法证明固件版本匹配或一定能启动。** 失败时请留在 Android 排查，切勿跳过检查。
 
-7. 按下节更新 `macos_esp`，确认单次启动设置成功后再重启，从图形菜单选择 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
+7. 按下节为这台平板生成并写入独立身份，同时更新 `macos_esp`；确认单次启动设置成功后再重启，从图形菜单选择 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
 
 ---
 
@@ -152,11 +152,27 @@ adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" 
 
 保留 `-T` 和 `<`，用 Windows CMD 直接传入压缩包。请确保 `/data` 有足够空间暂存一份压缩包。装有旧版 KernelSU 菜单模块时，先[更新或停用自动预置](DUALBOOT_BOOT_GUI.md)，防止它在更新中断后重新选择 B。
 
+### 每台平板的本机身份
+
+通用 ESP 镜像里的 `macOS` 型号、MLB、ECID 与网络地址是构建占位值。每台平板的 v2 身份由主机在安装时随机生成（ECID、Wi-Fi MAC/ROM、10 位序列号、17 位 MLB，附 CRC-32），保存在 ESP 的 `EFI/DARWIN/IDENTITY.BIN`。启动时由支持该文件的 DarwinLoader 读取并注入设备树与 NVRAM；更换 ECID 会使 `IOPlatformUUID`、蓝牙配对、钥匙串和公平播放状态失效。
+
+首次安装或已有 `identity/IDENTITY.BIN` 的工作目录，在运行上面的 ESP 命令**之前**先在电脑上执行：
+
+```bat
+python tools/baldur-identity.py ensure -o identity/IDENTITY.BIN
+adb push identity/IDENTITY.BIN /data/local/tmp/baldur-identity.new
+```
+
+`ensure` 在原文件存在时先验证并继续使用，缺失时才生成新的 v2 文件；主机副本以仅当前用户可读写的方式保存，不要提交或分享。随后照常运行 `baldur-arm-once.sh --update-esp-stdin`。脚本在覆盖前从旧 ESP 保存已有身份；新镜像写入并回读一致后，优先原样写回旧身份并输出 `IDENTITY_PRESERVED`，全新安装才写入暂存的新身份并输出 `IDENTITY_INSTALLED`。身份写入、同步和逐字节回读都成功后才清除不完整标记并预置 B 槽；失败时保持下一次启动为 A，不要重启。
+
+以后升级继续使用同一个 `identity/IDENTITY.BIN`，仍然先 `ensure` 再推送暂存。即使主机副本丢失，只要旧 ESP 的身份有效，更新脚本也会保留原身份。**此流程要求 `boot_b` 使用包含运行时身份注入的 UEFI；不读取 `IDENTITY.BIN` 的旧预编译 UEFI 会忽略该文件并保留构建占位值。**
+
 手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。
 
 1. 脚本检查当前系统运行在 A，预检 B 槽固件，确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度。校验、写入和回读使用同一份私有压缩包。
 2. **覆盖 ESP 前必须确认下一次启动为 A。** 如果菜单已经预置 B，脚本先请求切回 A，同步并重新查询。查询失败、结果不明确或未切回 A 时不会写入 ESP。
 3. 写入前创建 `/data/adb/baldur-esp-incomplete`，同步并逐字节比对写入的 1 GiB 内容后才清除。出现写入或回读错误时，留在 Android，排查后重做完整更新。新版菜单模块发现标记会拒绝预置 B，请勿手动删除标记。
+4. 覆盖前暂存旧 ESP 的 `EFI/DARWIN/IDENTITY.BIN`；新镜像回读通过后，原样恢复旧身份，或为首次安装写入主机暂存的新身份并再次回读。没有旧身份也未暂存新文件时保留上游占位值并给出提示。
 
 若出现 `Cannot acquire`，请停止操作，检查是否有其他更新或菜单预置正在运行。正常退出和可处理的错误都会释放锁。若断电或进程被强制终止后锁仍存在，请先核实所有更新进程均已结束、下一次启动槽位安全，再检查残留目录，切勿在运行中强行解锁。
 

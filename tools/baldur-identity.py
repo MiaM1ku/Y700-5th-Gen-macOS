@@ -23,6 +23,7 @@ per tablet across ESP upgrades.
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import struct
 import subprocess
@@ -126,6 +127,18 @@ def format_summary(data: bytes) -> str:
     return f"v2 ECID=0x{ecid_u64:016x} MAC={mac_s} Serial={serial} MLB={mlb}"
 
 
+def write_new_identity(path: Path, data: bytes) -> None:
+    """Publish a complete, synced identity without exposing a partial file at PATH."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(path.name + ".new")
+    with pending.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(pending, 0o600)
+    pending.replace(path)
+
+
 def install_via_adb(identity_path: Path, force: bool = False) -> None:
     data = identity_path.read_bytes()
     unpack_identity(data)
@@ -176,6 +189,9 @@ def main() -> int:
     g.add_argument("--mlb", help="17-char uppercase alphanumeric MLB")
     g.add_argument("--force", action="store_true", help="Overwrite existing output file")
 
+    e = sub.add_parser("ensure", help="Reuse an existing host identity or generate it when missing")
+    e.add_argument("-o", "--output", type=Path, required=True)
+
     v = sub.add_parser("verify", help="Verify an existing IDENTITY.BIN")
     v.add_argument("path", type=Path)
 
@@ -189,8 +205,17 @@ def main() -> int:
             print(f"Refusing to overwrite existing {args.output} (pass --force)", file=sys.stderr)
             return 1
         data = generate_identity(args.ecid, args.mac, args.serial, args.mlb)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_bytes(data)
+        write_new_identity(args.output, data)
+        print(f"Wrote {args.output} ({len(data)} bytes): {format_summary(data)}")
+        return 0
+    if args.cmd == "ensure":
+        if args.output.exists():
+            data = args.output.read_bytes()
+            unpack_identity(data)
+            print(f"Reusing {args.output} ({len(data)} bytes): {format_summary(data)}")
+            return 0
+        data = generate_identity()
+        write_new_identity(args.output, data)
         print(f"Wrote {args.output} ({len(data)} bytes): {format_summary(data)}")
         return 0
     if args.cmd == "verify":
