@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "VideoHw.h"
 #include "VideoGeometry.h"
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(VIDEO_BUFFERS_HOST_TEST)
+#if defined(__has_include)
+#if __has_include(<pexpert/pexpert.h>)
+#include <pexpert/pexpert.h>
+#endif
+#endif
+#endif
 
 namespace sm8750video
 {
@@ -24,6 +31,19 @@ constexpr uint32_t scratchBytes(unsigned i, unsigned n)
 {
   return i == 0 ? 5652480 : i == 1 ? comvBytes(n) : i == 2 ? 557056 : i == 3 ? 685824 : i == 4 ? 196608 : 0;
 }
+// Linux iris patch 0255 ("only allocate the IBC buffer for AV1 decode"):
+// Iris VPU 4.0 wastes up to 66.7 MB of SMMU IOVA per session allocating BUF_PARTIAL (AV1 IBC)
+// on H.264/HEVC/VP9 sessions. Enabled by default on VPU 4.0; opt-out: baldur-video-av1-buf-opt=0.
+inline bool defaultAv1PartialOnly(bool vpu4)
+{
+  if (!vpu4) return false;
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(VIDEO_BUFFERS_HOST_TEST)
+  uint32_t opt = 1u;
+  if (PE_parse_boot_argn("baldur-video-av1-buf-opt", &opt, sizeof(opt)))
+    return opt != 0u;
+#endif
+  return true;
+}
 struct Buffer {
   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
   uint32_t extIova = 0;
@@ -36,6 +56,7 @@ struct Layout {
   unsigned used = 0;
   uint32_t bytes = 0;
   bool general = false;
+  bool av1PartialOnly = false;
   caps::CodecId codec = caps::CodecId::Avc;
   unsigned dpbCount = kMaxN;
   unsigned rawCount = kMaxN;
@@ -47,11 +68,16 @@ struct Layout {
     const uint64_t span = (uint64_t(bytes) + 0x1fffffull) & ~0x1fffffull;
     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
   }
-  unsigned scratchCount() const { return 5; }
+  bool needsPartialBuffer() const { return !av1PartialOnly || !general || codec == caps::CodecId::Av1; }
+  unsigned scratchCount() const { return needsPartialBuffer() ? 5u : 4u; }
   unsigned maxN() const { return general ? dpbCount : kMaxN; }
   uint32_t scratchSize(unsigned i, unsigned n, unsigned set = 1) const {
     if (!general) return scratchBytes(i, n);
+    if (i == 4u && !needsPartialBuffer()) return 0u;
     return set == 0 ? initGeo.scratchBytes(i, n) : geo.scratchBytes(i, n);
+  }
+  uint32_t partialSavingsBytes() const {
+    return (!needsPartialBuffer() && general) ? (initGeo.partial + geo.partial) : 0u;
   }
   uint32_t rawBytes() const { return general ? geo.raw : kRawBytes; }
   uint32_t dpbBytes() const { return general ? geo.dpb : kDpbBytes; }
@@ -78,6 +104,7 @@ struct Layout {
   bool init()
   {
     general = false;
+    av1PartialOnly = false;
     codec = caps::CodecId::Avc;
     dpbCount = rawCount = kMaxN;
     geo = CodecGeometry{};
@@ -87,8 +114,14 @@ struct Layout {
   bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0,
                  bool vpu4 = false)
   {
+    return initCodecWithPolicy(id, codedWidth, codedHeight, depth, minDpb, vpu4, defaultAv1PartialOnly(vpu4));
+  }
+  bool initCodecWithPolicy(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth,
+                           uint32_t minDpb, bool vpu4, bool av1OnlyPartial)
+  {
     used = bytes = 0;
     general = false;
+    av1PartialOnly = false;
     codec = id;
     if (!geo.configure(id, codedWidth, codedHeight, depth, vpu4) ||
         !initGeo.configure(id, kDefaultWidth, kDefaultHeight, depth, vpu4)) {
@@ -97,6 +130,7 @@ struct Layout {
       return false;
     }
     general = true;
+    av1PartialOnly = av1OnlyPartial;
 
     // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
     // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)
@@ -135,6 +169,7 @@ struct Layout {
     }
     used = bytes = 0;
     general = false;
+    av1PartialOnly = false;
     geo = CodecGeometry{};
     initGeo = CodecGeometry{};
     return false;

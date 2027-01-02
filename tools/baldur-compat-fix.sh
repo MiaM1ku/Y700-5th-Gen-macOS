@@ -49,10 +49,12 @@ while [ $# -gt 0 ]; do
 Usage: baldur-compat-fix [--apply | --boot | --revert-touch | --status] [--user NAME] [--home DIR]
 
 Applies idempotent compatibility fixes for Y700 5th Gen (baldur) macOS:
-  - Ensures NMAdrenoMetal AIR shader cache subdirectories are sticky world-writable (1777)
+  - Ensures NMAdrenoMetal AIR shader cache directories (tmp/system/user fallback) are writable
+    (opt-out: BALDUR_COMPAT_SKIP_CACHE=1)
   - Installs Preview.app CoreImage Metal header shim when Preview container exists
   - Sets NSMouseEmulationPostsMouseMoved=false (keeping true for com.asklink.AskLink)
   - Creates ~/Applications/QQ 兼容启动.app when /Applications/QQ.app is installed
+  - Reports read-only --status for AIR cache, baldur-pen-bridge TCC, Sm8750Video zc-hits, and app GPU compat
 EOF
             exit 0
             ;;
@@ -100,13 +102,53 @@ fix_owner_rec() {
     fi
 }
 
-# 1. NMAdrenoMetal AIR shader cache directory + shard subdirectory permissions
+# 1. NMAdrenoMetal AIR shader cache directories + shard subdirectory permissions
+#    Opt-out: BALDUR_COMPAT_SKIP_CACHE=1
+repair_air_shard_dir() {
+    _root="$1"
+    _air="$_root/air-v3"
+    _mode="$2"
+    _own_user="$3"
+    mkdir -p "$_air" 2>/dev/null || return 1
+    chmod "$_mode" "$_root" "$_air" 2>/dev/null || :
+    if [ "$_own_user" = "1" ]; then
+        fix_owner "$_root" "$_air"
+        find "$_air" -maxdepth 1 -type d -exec chmod "$_mode" {} + 2>/dev/null || :
+        fix_owner_rec "$_root"
+    else
+        find "$_air" -maxdepth 1 -type d -exec chmod "$_mode" {} + 2>/dev/null || :
+    fi
+    return 0
+}
+
 fix_metal_cache() {
-    _cache=/private/var/tmp/NMAdrenoMetal.cache
-    _air="$_cache/air-v3"
-    /bin/mkdir -p "$_air" 2>/dev/null || return 0
-    /bin/chmod 1777 "$_cache" "$_air" 2>/dev/null || :
-    /usr/bin/find "$_air" -maxdepth 1 -type d -exec /bin/chmod 1777 {} + 2>/dev/null || :
+    if [ "${BALDUR_COMPAT_SKIP_CACHE:-0}" = "1" ]; then
+        say "skipping AIR shader cache repair (BALDUR_COMPAT_SKIP_CACHE=1)"
+        return 0
+    fi
+
+    # 1a. Primary runtime shared AIR cache (/private/var/tmp/NMAdrenoMetal.cache/air-v3)
+    _tmp_cache="${BALDUR_METAL_TMP_CACHE:-/private/var/tmp/NMAdrenoMetal.cache}"
+    repair_air_shard_dir "$_tmp_cache" 1777 0 || :
+
+    # 1b. System GPUBundles AIR cache (/Library/GPUBundles/NMAdrenoMetal.cache/air-v3)
+    #     Only attempt when parent /Library/GPUBundles exists and is writable.
+    _sys_cache="${BALDUR_METAL_SYS_CACHE:-/Library/GPUBundles/NMAdrenoMetal.cache}"
+    _sys_parent=$(dirname "$_sys_cache")
+    if [ -d "$_sys_parent" ] && [ -w "$_sys_parent" ]; then
+        repair_air_shard_dir "$_sys_cache" 1777 0 || :
+    fi
+
+    # 1c. Per-user shared Metal & AIR fallback caches (mode 0700 required by SharedShaderCache.h)
+    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
+        _ucaches="$USER_HOME/Library/Caches"
+        if mkdir -p "$_ucaches/org.baldur.metal/ir3" 2>/dev/null; then
+            chmod 700 "$_ucaches/org.baldur.metal" "$_ucaches/org.baldur.metal/ir3" 2>/dev/null || :
+            fix_owner "$_ucaches"
+            fix_owner_rec "$_ucaches/org.baldur.metal"
+        fi
+        repair_air_shard_dir "$_ucaches/NMAdrenoMetal.cache" 700 1 || :
+    fi
 }
 
 # 2. Preview.app CoreImage runtime Metal header compatibility shim
@@ -311,6 +353,22 @@ SCRIPT
     say "ensured $_bundle"
 }
 
+report_cache_dir() {
+    _label="$1"
+    _dir="$2"
+    if [ -d "$_dir" ]; then
+        _w="no"
+        if [ -w "$_dir" ]; then
+            _w="yes"
+        fi
+        _cnt=$(find "$_dir" -maxdepth 2 -type f 2>/dev/null | wc -l | tr -d ' ')
+        _perm=$(ls -ld "$_dir" 2>/dev/null | awk '{print $1, $3 ":" $4}')
+        echo "AIR cache [$_label]: present dir=$_dir writable=$_w entries=${_cnt:-0} perm=[${_perm:-?}]"
+    else
+        echo "AIR cache [$_label]: missing dir=$_dir writable=no entries=0"
+    fi
+}
+
 show_status() {
     echo "=== Baldur Compat Status (home=$USER_HOME) ==="
     _pdata="$USER_HOME/Library/Containers/com.apple.Preview/Data"
@@ -320,10 +378,14 @@ show_status() {
     else
         echo "Preview CoreImage shim: not installed (container exists=$([ -d "$_pdata" ] && echo yes || echo no))"
     fi
-    if [ "$IS_ROOT" = "1" ]; then
-        _gval=$(/usr/bin/defaults read "$USER_HOME/Library/Preferences/.GlobalPreferences" NSMouseEmulationPostsMouseMoved 2>/dev/null || echo "<unset>")
+    if command -v defaults >/dev/null 2>&1; then
+        if [ "$IS_ROOT" = "1" ]; then
+            _gval=$(defaults read "$USER_HOME/Library/Preferences/.GlobalPreferences" NSMouseEmulationPostsMouseMoved 2>/dev/null || echo "<unset>")
+        else
+            _gval=$(defaults read -g NSMouseEmulationPostsMouseMoved 2>/dev/null || echo "<unset>")
+        fi
     else
-        _gval=$(/usr/bin/defaults read -g NSMouseEmulationPostsMouseMoved 2>/dev/null || echo "<unset>")
+        _gval="<defaults-unavailable>"
     fi
     echo "Touch menu NSMouseEmulationPostsMouseMoved (global): $_gval"
     if [ -d "$USER_HOME/Applications/QQ 兼容启动.app" ]; then
@@ -331,9 +393,54 @@ show_status() {
     else
         echo "QQ compat launcher: not installed (/Applications/QQ.app exists=$([ -d /Applications/QQ.app ] && echo yes || echo no))"
     fi
-    if [ -d /private/var/tmp/NMAdrenoMetal.cache/air-v3 ]; then
-        /bin/ls -ld /private/var/tmp/NMAdrenoMetal.cache /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
+
+    # Read-only AIR shader cache diagnostics
+    echo "AIR cache opt-out (BALDUR_COMPAT_SKIP_CACHE): ${BALDUR_COMPAT_SKIP_CACHE:-0}"
+    _tmp_cache="${BALDUR_METAL_TMP_CACHE:-/private/var/tmp/NMAdrenoMetal.cache}"
+    _sys_cache="${BALDUR_METAL_SYS_CACHE:-/Library/GPUBundles/NMAdrenoMetal.cache}"
+    report_cache_dir "tmp-air-v3" "$_tmp_cache/air-v3"
+    report_cache_dir "sys-air-v3" "$_sys_cache/air-v3"
+    report_cache_dir "user-metal" "$USER_HOME/Library/Caches/org.baldur.metal"
+    report_cache_dir "user-air-v3" "$USER_HOME/Library/Caches/NMAdrenoMetal.cache/air-v3"
+
+    # Read-only baldur-pen-bridge TCC PostEvent diagnostic
+    _pen_log="${BALDUR_PEN_LOG:-/var/log/baldur-pen-bridge.log}"
+    if [ -f "$_pen_log" ]; then
+        if grep -Fq "Missing kTCCServicePostEvent" "$_pen_log" 2>/dev/null; then
+            echo "Pen bridge TCC (kTCCServicePostEvent): MISSING (grant Accessibility to baldur-pen-bridge in System Settings -> Privacy & Security)"
+        elif grep -Fq "BALDUR_PEN_BRIDGE_READY" "$_pen_log" 2>/dev/null; then
+            echo "Pen bridge TCC (kTCCServicePostEvent): ready (log=$_pen_log)"
+        else
+            echo "Pen bridge TCC (kTCCServicePostEvent): unknown (log=$_pen_log)"
+        fi
+    else
+        echo "Pen bridge TCC (kTCCServicePostEvent): log not found ($_pen_log)"
     fi
+
+    # Read-only Sm8750Video hardware decode/encode & zc-hits status
+    _vstats=""
+    if [ -n "${BALDUR_VIDEO_STATS_FILE:-}" ] && [ -f "${BALDUR_VIDEO_STATS_FILE:-}" ]; then
+        _vstats=$(grep -m1 "baldur-video-stats" "$BALDUR_VIDEO_STATS_FILE" 2>/dev/null || true)
+    elif command -v ioreg >/dev/null 2>&1; then
+        _vstats=$(ioreg -rc Sm8750Video -w0 2>/dev/null | grep -m1 "baldur-video-stats" || true)
+    fi
+    if [ -n "$_vstats" ]; then
+        _zc=$(printf '%s\n' "$_vstats" | sed -n 's/.*zc-hits=\([0-9][0-9]*\).*/\1/p')
+        echo "Sm8750Video stats: $_vstats"
+        echo "Sm8750Video zc-hits: ${_zc:-unknown}"
+    else
+        echo "Sm8750Video stats: unavailable (ioreg/Sm8750Video not present)"
+    fi
+
+    # Read-only productivity app GPU compatibility overview
+    _apps_found=""
+    for _app in "Google Chrome.app" "Visual Studio Code.app" "WeChat.app" "QQ.app"; do
+        if [ -d "/Applications/$_app" ]; then
+            _apps_found="${_apps_found:+$_apps_found, }$_app"
+        fi
+    done
+    echo "Productivity apps detected: ${_apps_found:-none}"
+    echo "Chromium/Electron GPU compat flags: --use-gl=angle --use-angle=metal --enable-gpu-rasterization"
 }
 
 case "$MODE" in

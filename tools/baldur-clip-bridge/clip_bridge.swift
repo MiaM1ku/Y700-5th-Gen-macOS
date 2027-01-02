@@ -28,6 +28,10 @@ struct Config {
     var peerHost: String = ""
     var port: UInt16 = 24802
     var intervalMs: Int = 250
+    var idleIntervalMs: Int = 2000
+    var adaptivePoll: Bool = true
+    var maxBackoffSec: Int = 30
+    var fixedBackoff: Bool = false
     var pskPath: String = NSString(string: "~/.config/clip-bridge/psk").expandingTildeInPath
     var maxBytes: Int = 64 * 1024 * 1024
     var verbose: Bool = false
@@ -249,6 +253,14 @@ func parseArgs() -> Config {
     var peerHost = ""
     var port: UInt16 = 24802
     var intervalMs = 250
+    var idleIntervalMs = 2000
+    var adaptivePoll = ProcessInfo.processInfo.environment["CLIP_BRIDGE_ADAPTIVE_POLL"] != "0"
+    var maxBackoffSec = 30
+    if let envMax = ProcessInfo.processInfo.environment["CLIP_BRIDGE_MAX_BACKOFF_SEC"],
+       let v = Int(envMax), v >= 1, v <= 300 {
+        maxBackoffSec = v
+    }
+    var fixedBackoff = ProcessInfo.processInfo.environment["CLIP_BRIDGE_FIXED_BACKOFF"] == "1"
     var pskPath = NSString(string: "~/.config/clip-bridge/psk").expandingTildeInPath
     var verbose = false
 
@@ -263,12 +275,20 @@ func parseArgs() -> Config {
             if i + 1 < args.count, let v = UInt16(args[i + 1]) { port = v; i += 1 }
         case "--interval":
             if i + 1 < args.count, let v = Int(args[i + 1]), v >= 50 { intervalMs = v; i += 1 }
+        case "--idle-interval":
+            if i + 1 < args.count, let v = Int(args[i + 1]), v >= 250 { idleIntervalMs = v; i += 1 }
+        case "--no-adaptive-poll":
+            adaptivePoll = false
+        case "--max-backoff":
+            if i + 1 < args.count, let v = Int(args[i + 1]), v >= 1, v <= 300 { maxBackoffSec = v; i += 1 }
+        case "--fixed-backoff":
+            fixedBackoff = true
         case "--psk-file":
             if i + 1 < args.count { pskPath = NSString(string: args[i + 1]).expandingTildeInPath; i += 1 }
         case "--verbose":
             verbose = true
         case "--help", "-h":
-            print("Usage: clip_bridge --mode server|client [--peer <ip>] [--port 24802] [--interval 250] [--psk-file <path>] [--verbose]")
+            print("Usage: clip_bridge --mode server|client [--peer <ip>] [--port 24802] [--interval 250] [--idle-interval 2000] [--no-adaptive-poll] [--max-backoff 30] [--fixed-backoff] [--psk-file <path>] [--verbose]")
             exit(0)
         default:
             fputs("Unknown arg: \(args[i])\n", stderr)
@@ -285,11 +305,18 @@ func parseArgs() -> Config {
         fputs("Error: --peer <ip> is required in client mode\n", stderr)
         exit(2)
     }
+    if idleIntervalMs < intervalMs {
+        idleIntervalMs = intervalMs
+    }
     return Config(
         mode: m,
         peerHost: peerHost,
         port: port,
         intervalMs: intervalMs,
+        idleIntervalMs: idleIntervalMs,
+        adaptivePoll: adaptivePoll,
+        maxBackoffSec: maxBackoffSec,
+        fixedBackoff: fixedBackoff,
         pskPath: pskPath,
         verbose: verbose
     )
@@ -325,10 +352,24 @@ func sha256Hex(_ data: Data) -> String {
     return digest.map { String(format: "%02x", $0) }.joined()
 }
 
+let logLock = NSLock()
+let logFormatter = ISO8601DateFormatter()
+
 func logMsg(_ msg: String) {
-    let formatter = ISO8601DateFormatter()
-    print("[\(formatter.string(from: Date()))] \(msg)")
+    logLock.lock()
+    let ts = logFormatter.string(from: Date())
+    print("[\(ts)] \(msg)")
     fflush(stdout)
+    logLock.unlock()
+}
+
+func configureSocket(_ fd: Int32) {
+    var one: Int32 = 1
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var keepIdle: Int32 = 60
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
 }
 
 func writeAll(fd: Int32, data: Data) -> Bool {
@@ -370,8 +411,7 @@ func connectTCP(host: String, port: UInt16, timeoutSec: Int = 3) -> Int32 {
     let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return -1 }
 
-    var noDelay: Int32 = 1
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+    configureSocket(fd)
     var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -436,11 +476,65 @@ final class ClipBridge {
     var lastChangeCount: Int
     var lastHash: String = ""
     var timer: DispatchSourceTimer?
+    var currentPollMs: Int = 0
+    var lastActivityNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    var peerConnected: Bool = false
+    var sigIntSrc: DispatchSourceSignal?
+    var sigTermSrc: DispatchSourceSignal?
 
     init(config: Config, key: SymmetricKey) {
         self.config = config
         self.key = key
         self.lastChangeCount = pb.changeCount
+    }
+
+    func desiredPollIntervalMs() -> (interval: Int, leeway: Int) {
+        if !config.adaptivePoll {
+            return (config.intervalMs, 50)
+        }
+        if !peerConnected {
+            return (config.idleIntervalMs, min(500, config.idleIntervalMs / 4))
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let idleNs: UInt64 = 15_000_000_000
+        if nowNs >= lastActivityNs && (nowNs - lastActivityNs) >= idleNs {
+            let gentle = min(max(config.intervalMs * 4, 1000), config.idleIntervalMs)
+            return (gentle, min(250, gentle / 4))
+        }
+        return (config.intervalMs, min(25, config.intervalMs / 4))
+    }
+
+    func updatePollCadenceOnMain() {
+        let (wantMs, wantLeeway) = desiredPollIntervalMs()
+        if wantMs == currentPollMs { return }
+        currentPollMs = wantMs
+        timer?.schedule(deadline: .now() + .milliseconds(wantMs),
+                        repeating: .milliseconds(wantMs),
+                        leeway: .milliseconds(wantLeeway))
+        if config.verbose {
+            logMsg("POLL cadence -> \(wantMs)ms (connected=\(peerConnected ? 1 : 0))")
+        }
+    }
+
+    func notePeerState(connected: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.peerConnected = connected
+            if connected {
+                self.lastActivityNs = DispatchTime.now().uptimeNanoseconds
+            }
+            self.updatePollCadenceOnMain()
+        }
+    }
+
+    func shutdownActiveSocket() {
+        connLock.lock()
+        let fd = activeFd
+        activeFd = -1
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        connLock.unlock()
     }
 
     // readLoop(fd:) is the sole owner of Darwin.close(fd). Replacement/error paths only call
@@ -539,6 +633,8 @@ final class ClipBridge {
                 if self.pb.writeObjects(urls) {
                     self.lastHash = h
                     self.lastChangeCount = self.pb.changeCount
+                    self.lastActivityNs = DispatchTime.now().uptimeNanoseconds
+                    self.updatePollCadenceOnMain()
                     logMsg("RECV \(summary)")
                 } else {
                     logMsg("RECV writeObjects(file-url) failed for \(summary)")
@@ -568,6 +664,8 @@ final class ClipBridge {
             if self.pb.writeObjects(objects) {
                 self.lastHash = h
                 self.lastChangeCount = self.pb.changeCount
+                self.lastActivityNs = DispatchTime.now().uptimeNanoseconds
+                self.updatePollCadenceOnMain()
                 logMsg("RECV \(summary)")
             } else {
                 logMsg("RECV writeObjects failed for \(summary)")
@@ -613,6 +711,7 @@ final class ClipBridge {
     func readLoop(fd: Int32, label: String) {
         logMsg("CONNECTED \(label)")
         setActiveFd(fd)
+        notePeerState(connected: true)
         while true {
             guard let lenData = readExact(fd: fd, count: 4) else { break }
             let msgLen = lenData.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
@@ -630,6 +729,10 @@ final class ClipBridge {
         }
         logMsg("DISCONNECTED \(label)")
         clearActiveFdIfMatch(fd)
+        connLock.lock()
+        let stillConnected = (activeFd >= 0)
+        connLock.unlock()
+        notePeerState(connected: stillConnected)
     }
 
     func startServer() {
@@ -638,7 +741,7 @@ final class ClipBridge {
             fputs("Error: failed to bind port \(config.port)\n", stderr)
             exit(1)
         }
-        logMsg("SERVER listening on 0.0.0.0:\(config.port) (raw lossless, interval \(config.intervalMs)ms, AES-256-GCM)")
+        logMsg("SERVER listening on 0.0.0.0:\(config.port) (raw lossless, interval \(config.intervalMs)ms, adaptive=\(config.adaptivePoll ? 1 : 0), AES-256-GCM)")
 
         DispatchQueue.global(qos: .utility).async {
             while true {
@@ -649,10 +752,13 @@ final class ClipBridge {
                         Darwin.accept(listenFd, $0, &addrLen)
                     }
                 }
-                if cfd < 0 { continue }
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    usleep(100_000)
+                    continue
+                }
 
-                var noDelay: Int32 = 1
-                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+                configureSocket(cfd)
 
                 var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                 var addrCopy = clientAddr.sin_addr
@@ -667,39 +773,73 @@ final class ClipBridge {
     }
 
     func startClient() {
-        logMsg("CLIENT connecting to \(config.peerHost):\(config.port) (raw lossless, interval \(config.intervalMs)ms, AES-256-GCM)")
+        logMsg("CLIENT connecting to \(config.peerHost):\(config.port) (raw lossless, interval \(config.intervalMs)ms, maxBackoff \(config.maxBackoffSec)s, adaptive=\(config.adaptivePoll ? 1 : 0), AES-256-GCM)")
         DispatchQueue.global(qos: .utility).async {
+            var backoffSec = self.config.fixedBackoff ? 2 : 1
             while true {
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 let fd = connectTCP(host: self.config.peerHost, port: self.config.port, timeoutSec: 3)
                 if fd >= 0 {
                     self.readLoop(fd: fd, label: "\(self.config.peerHost):\(self.config.port)")
+                    let livedNs = DispatchTime.now().uptimeNanoseconds &- startNs
+                    if !self.config.fixedBackoff && livedNs >= 5_000_000_000 {
+                        backoffSec = 1
+                    }
                 }
-                sleep(2)
+                if self.config.verbose {
+                    logMsg("RECONNECT sleeping \(backoffSec)s before retry")
+                }
+                sleep(UInt32(backoffSec))
+                if !self.config.fixedBackoff {
+                    backoffSec = min(backoffSec * 2, self.config.maxBackoffSec)
+                }
             }
         }
     }
 
     func startPolling() {
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + .milliseconds(config.intervalMs),
-                   repeating: .milliseconds(config.intervalMs),
-                   leeway: .milliseconds(50))
+        self.timer = t
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
             let cc = self.pb.changeCount
-            if cc == self.lastChangeCount { return }
+            if cc == self.lastChangeCount {
+                self.updatePollCadenceOnMain()
+                return
+            }
             self.lastChangeCount = cc
+            self.lastActivityNs = DispatchTime.now().uptimeNanoseconds
+            self.updatePollCadenceOnMain()
             guard let (payload, summary) = self.extractRawPayload() else { return }
             let h = sha256Hex(payload)
             if h == self.lastHash { return }
             self.lastHash = h
             self.sendPayload(payload, summary: summary)
         }
+        updatePollCadenceOnMain()
         t.resume()
-        self.timer = t
+    }
+
+    func installSignalHandlers() {
+        let handleExit: () -> Void = { [weak self] in
+            logMsg("SHUTDOWN signal received")
+            self?.shutdownActiveSocket()
+            exit(0)
+        }
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sInt.setEventHandler(handler: handleExit)
+        sInt.resume()
+        self.sigIntSrc = sInt
+        let sTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sTerm.setEventHandler(handler: handleExit)
+        sTerm.resume()
+        self.sigTermSrc = sTerm
     }
 
     func run() {
+        installSignalHandlers()
         switch config.mode {
         case .server:
             startServer()

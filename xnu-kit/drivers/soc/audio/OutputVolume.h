@@ -3,6 +3,13 @@
 #define BALDUR_AUDIO_OUTPUT_VOLUME_H
 
 #include <stdint.h>
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(BALDUR_AUDIO_HOST_TEST)
+#if defined(__has_include)
+#if __has_include(<pexpert/pexpert.h>)
+#include <pexpert/pexpert.h>
+#endif
+#endif
+#endif
 
 /* Built-in speaker output shares one -60..0 dB linear-in-dB curve between
  * the IOAudio2 range map published to the HAL (0.6 dB/step, transfer
@@ -34,9 +41,55 @@ static inline int32_t baldur_output_volume_q15(int percent)
     return gain[percent];
 }
 
+static inline int16_t baldur_output_scale_sample_trunc(int16_t sample, int32_t gain_q15)
+{
+    if (gain_q15 <= 0)
+        return 0;
+    if (gain_q15 >= BALDUR_OUTPUT_VOLUME_Q15_ONE)
+        return sample;
+    return (int16_t)(((int32_t)sample * gain_q15) / BALDUR_OUTPUT_VOLUME_Q15_ONE);
+}
+
+static inline int16_t baldur_output_scale_sample_round(int16_t sample, int32_t gain_q15)
+{
+    int32_t product;
+    int32_t half;
+    if (gain_q15 <= 0)
+        return 0;
+    if (gain_q15 >= BALDUR_OUTPUT_VOLUME_Q15_ONE)
+        return sample;
+    product = (int32_t)sample * gain_q15;
+    half = BALDUR_OUTPUT_VOLUME_Q15_ONE / 2;
+    return (int16_t)((product + (product < 0 ? -half : half)) / BALDUR_OUTPUT_VOLUME_Q15_ONE);
+}
+
+static inline int baldur_output_pcm_rounding_enabled(void)
+{
+#if defined(BALDUR_OUTPUT_PCM_ROUND) && (BALDUR_OUTPUT_PCM_ROUND == 0)
+    return 0;
+#elif (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(BALDUR_AUDIO_HOST_TEST)
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        uint32_t arg = 1u;
+        v = (!PE_parse_boot_argn("baldur-audio-pcm-round", &arg, (int)sizeof(arg)) || arg != 0u) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    return 1;
+#endif
+}
+
+static inline int16_t baldur_output_scale_sample_ex(int16_t sample, int32_t gain_q15, int symmetric_round)
+{
+    return symmetric_round ? baldur_output_scale_sample_round(sample, gain_q15)
+                           : baldur_output_scale_sample_trunc(sample, gain_q15);
+}
+
 static inline int16_t baldur_output_scale_sample(int16_t sample, int32_t gain_q15)
 {
-    return (int16_t)(((int32_t)sample * gain_q15) / BALDUR_OUTPUT_VOLUME_Q15_ONE);
+    return baldur_output_scale_sample_ex(sample, gain_q15, baldur_output_pcm_rounding_enabled());
 }
 
 #ifdef __cplusplus
