@@ -21,7 +21,7 @@ CONSOLE_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{pri
 
 echo "==> [1/5] 编译并安装原生零 fork 工具: baldur-set-hz & baldur-power-daemon"
 mkdir -p /usr/local/bin /usr/local/sbin
-clang -O2 -Wall -Wextra -fobjc-arc -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework IOKit \
+clang -O2 -Wall -Wextra -fobjc-arc -framework CoreAudio -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework IOKit \
   "$SCRIPT_DIR/src/baldur_set_hz.m" -o /usr/local/bin/baldur-set-hz
 chmod 755 /usr/local/bin/baldur-set-hz
 
@@ -52,11 +52,12 @@ POLL_INTERVAL=2
 BAT_POLL_INTERVAL=5
 WIFI_FIX_INTERVAL=15
 ASLEEP_POLL_SEC=10
-# Optional ProMotion-style HID-idle refresh-rate drop (0 = off by default; 1 = drop to IDLE_HZ after IDLE_HZ_TIMEOUT_SEC)
-IDLE_HZ_ENABLE=0
+# Idle media-aware refresh drop: drop panel to 60 Hz and throttle kernel NativeGopDisplay VBL to 1 Hz
+IDLE_HZ_ENABLE=1
 IDLE_HZ=60
+IDLE_VBL_HZ=1
 IDLE_HZ_TIMEOUT_SEC=5
-IDLE_HZ_ON_AC=0
+IDLE_HZ_ON_AC=1
 IDLE_WAKE_POLL_MS=250
 # Optional BaldurPower battery protection (0 = off by default):
 #   CHARGE_LIMIT_PCT=80              -> cap charging at 80% (valid 55..100, 0 = disabled)

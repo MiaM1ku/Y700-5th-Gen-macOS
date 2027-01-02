@@ -2,8 +2,10 @@
 // baldur-set-hz.m — Switch built-in display refresh rate while preserving current HiDPI
 // logical & pixel resolution, and optionally run as a zero-fork native LaunchAgent daemon
 // (--daemon) with display-sleep backoff and opt-in HID-idle adaptive refresh rate.
+#import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include <ctype.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,6 +60,35 @@ static double queryHidIdleSeconds(void) {
         kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
     if (!isfinite(idle) || idle < 0.0) return -1.0;
     return (double)idle;
+}
+
+static bool queryAudioPlaying(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev) != noErr ||
+        dev == kAudioObjectUnknown) {
+        return false;
+    }
+    AudioObjectPropertyAddress runAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 running = 0;
+    size = sizeof(running);
+    if (AudioObjectGetPropertyData(dev, &runAddr, 0, NULL, &size, &running) != noErr) {
+        return false;
+    }
+    return running != 0;
+}
+
+static void writeKernelIntSysctl(const char *name, int val) {
+    (void)sysctlbyname(name, NULL, NULL, &val, sizeof(val));
 }
 
 static void trimLine(char *s) {
@@ -184,6 +216,8 @@ static int runDaemon(const char *configPath) {
     baldurHzPolicyDefaults(&cfg);
     time_t lastMtime = 0;
     int lastAppliedHz = 0;
+    int lastKernelIdleVblHz = -1;
+    int lastKernelMedia = -1;
 
     while (!gStopRequested) {
         @autoreleasepool {
@@ -195,17 +229,28 @@ static int runDaemon(const char *configPath) {
             in.displayAsleep = (!d || CGDisplayIsAsleep(d)) ? true : false;
             in.externalPower = false;
             in.lowPowerMode = false;
+            in.mediaActive = false;
             in.hidIdleSec = -1.0;
 
             if (!in.manualPaused && !in.displayAsleep) {
                 in.externalPower = queryExternalPower();
                 in.lowPowerMode = queryLowPowerMode();
                 if (cfg.idleHzEnable) {
+                    in.mediaActive = queryAudioPlaying();
                     in.hidIdleSec = queryHidIdleSeconds();
                 }
             }
 
             BaldurHzDecision dec = baldurHzPolicyDecide(&cfg, &in);
+            const int wantMedia = dec.kernelMediaActive ? 1 : 0;
+            if (wantMedia != lastKernelMedia) {
+                writeKernelIntSysctl("machdep.native_gop_display_media_active", wantMedia);
+                lastKernelMedia = wantMedia;
+            }
+            if (dec.kernelIdleVblHz != lastKernelIdleVblHz) {
+                writeKernelIntSysctl("machdep.native_gop_display_idle_vbl_hz", dec.kernelIdleVblHz);
+                lastKernelIdleVblHz = dec.kernelIdleVblHz;
+            }
             if (dec.targetHz > 0 && dec.targetHz != lastAppliedHz && d) {
                 if (applyRefreshRate(d, dec.targetHz, false) == 0) {
                     time_t now = time(NULL);
