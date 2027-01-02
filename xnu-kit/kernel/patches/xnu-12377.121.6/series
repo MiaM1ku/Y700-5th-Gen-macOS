@@ -165,3 +165,4 @@ local/baldur-s2idle-power-key-backstop.patch
 local/baldur-s2idle-touch-dt2w.patch
 local/baldur-shared-auth-cache.patch
 local/baldur-video-plugin-view.patch
+local/baldur-no-soccp-path-vote-asleep.patch
