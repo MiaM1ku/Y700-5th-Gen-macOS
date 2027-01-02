@@ -1,5 +1,40 @@
 # 更新日志 (Changelog)
 
+## [v0.3.9] - 2027-01-02
+
+> `v0.3.9` 合入 **11 项经审查与验证的 PR（`#100` / `#101` / `#102` / `#105` / `#106` / `#107` / `#108` / `#110` / `#115` / `#116` / `#117`）**，覆盖 **SM8850 `s2idle` 深度休眠全套硬件修复（PCIe0 复位/状态管理器、UFS SM8850 参考时钟、唤醒重投 `cx.lvl` NOM、LLCC `ISLAND1` 修正与移除 SoCCP 休眠总线投票）、GPU `AppleARMIODevice`/`sgx` 契约修复（UE4 游戏兼容）、电源键唤醒死锁修复、以及 Adreno 840 NativeMetal Wave 1–3 性能与容量优化（`0024`–`0036`）**；同时同步合并上游 **`liouly/TouchKeys v1.10.0`** 并彻底修复 **TouchKeys 在原生锁屏与 LoginWindow 下无法显示、触控点不动/错位及连击吞键等解锁问题**。全量宿主机检查、ASan/UBSan 单元测试与 `xnu-kit` 新增内核/驱动单测已通过，已重编并签名 `kernelcollection.bin`、`NMAdrenoMetal.bundle`（`tag=e59c2d13c91e`，0 个残余 `x30` PAC 分支）与 `baldur-osk`，刷新 `baldur.trustcache`（13 Mach-Os）与 Project APFS，重新打包 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### TouchKeys 升级至 v1.10.0 与锁屏解锁彻底修复
+- **同步上游 `liouly/TouchKeys v1.10.0`（`edec9c3`，`tools/baldur-osk/touchkeys/`）**：
+  - 合入 **单键语音模式（`VoiceOnly.h`）**、**数字行（`numberRow`）**、**可选语音 AI 纠错与本地个人词库（`ModelClient.h` / `ModelSettings.h` / `VoiceMemory.h`）**、**跟随系统输入法模式（`SystemKeys.h`）** 与拼音自学习落盘，同时完整保留 Baldur 按需下载语音模型检测、长按菜单设置入口、`BaldurHaptics` 震动反馈与零 TCC 硬件 HID 注入；同步更新 `.github/workflows/build-baldur.yml` 与 `docs/BUILD_FROM_SOURCE.md` 链接参数（`-framework Security -lcurl`）。
+- **彻底修复 TouchKeys 无法正常用于解锁原生锁屏与 LoginWindow（`BaldurKeys.m`、`BaldurGlassCommon.h`、`BaldurOskCore.h`、`BaldurOskAXFocus.h`、`baldur-osk.m`、`baldur_osk_core_test.c`）**：
+  - **LoginWindow（`uid=0`）可见性修复**：为 `KeysPanel` 补齐 `canBecomeVisibleWithoutLogin = YES`、`floatingPanel = YES`、`becomesKeyOnlyIfNeeded = YES`，并在 `makePanel()` 刷新 `gSecret = gSystem.secret()`，修复重启后登录界面键盘完全不可见的问题。
+  - **原生 10 指直触（`NSTouchTypeMaskDirect`）与坐标修复**：在 `KeysView` 实现 AppKit 原生 10 指直触追踪（零额外 TCC 依赖、支持快速轻触合并事件补发与 `[CATransaction flush]`），并移除 `mouse:` 中的 50 ms `dispatch_after`、`NSEvent.pressedMouseButtons` 门控与陈旧的 `NSEvent.mouseLocation`（改用 `convertPointToScreen:event.locationInWindow` 并屏蔽 250 ms 内直触合成的伪鼠标事件），彻底修复锁屏下点不动、坐标错位、50 ms 内连击吞字及长按/拖动失效问题。
+  - **锁屏空间与生命周期修复**：锁屏切出触发 `NSWorkspaceSessionDidResignActiveNotification` 时不再隐藏 TouchKeys；修正 `baldurShowAboveLockScreen()` 的 64-bit `SLSSpaceID` ABI 并在每次锁屏循环重新置顶 `SLSSpaceSetAbsoluteLevel(400)` 与 `SLSShowSpaces`，在 `raisePanelsAboveLockScreen` 同步提升 `gPanel`；`baldurLocked()` 实时回退检查 `baldurIsSystemScreenLocked()` 消除通知延迟窗口。
+  - **零 TCC 硬件 HID 连续输入加固**：将 `BaldurHidKbd` 改为串行主队列 FIFO 队列（14 ms 按下 + 6 ms 释放间隔 + `kIOReturnNotOpen` 自动重开重试），修复密码中连续相同字符（如 `aa`、`11`）被 `IOHIDKeyboard` 吞键及多线程竞态问题。
+  - **锁屏守卫与手动收起协调**：在 `BaldurOskGuards` / `BaldurOskFocusPolicy` 新增 `nativeLockManualOnly` 与 `nativeLockDismissed`，修复 PR `#96` 手动召唤模式被 `pollTextFocus` 强行弹开以及锁屏上无法手动收起键盘的问题，并补齐 `baldur_osk_core_test.c` 回归单测。
+
+### SM8850 深度休眠（s2idle）硬件修复系列（PR `#100` / `#101` / `#105` / `#106` / `#107` / `#115`）
+- **Wi-Fi PCIe0 休眠下电复位与状态管理器覆写（PR `#100` / `#101`，`Sm8750Wifi`）**：
+  - 在 `pciePowerDown` 停掉 `pipe` / `phy_aux` 时钟后执行 2 ms `GCC_PCIE_0_BCR` 复位（释放 `gcc_ddrss_pcie_sf_qtb_clk` 内存侧请求）并置位 `PARF_PHY_CTRL.PHY_TEST_PWR_DOWN`；初始化阶段在确认 RSCC 时钟就绪后覆写 SM8850 PCIe State Manager（`0x01d08040` / `0x01d08048`），解除阻塞整片进入 `aosd` 的挂起条件。
+- **UFS 参考时钟与唤醒 `cx.lvl` NOM 恢复（PR `#105` / `#106`，`NativeUfs` / XNU RPMh）**：
+  - 将 UFS TCSR 参考时钟开关地址由旧 SM8750 地址 `0x0f205008` 修正为 SM8850 地址 `0x01fd5054`；每次深度休眠唤醒后重新在 RPMh 为存储投票 `cx.lvl` NOM（`256`）并修正 SoCCP proxy 释放目标。
+- **LLCC `ISLAND1` SM8850 参数修正与移除 SoCCP 休眠总线投票（PR `#107` / `#115`，XNU `s2idle` / `Sm8750Adsp`）**：
+  - 将 `baldur-sm8850-s2idle.patch` 中误用的 `eliza_data` 参数修正为 SM8850（`kaanapali`）真实 `LLCC_ISLAND1` 配置（`res_ways=0`、`bonus_ways=0x7fffffff`、`max_cap=7936 KiB`、`MRU0`/`ALLOC3`）；移除 SM8850 上永远无法打开的 SoCCP 休眠总线门控投票，释放休眠期内存总线投票。
+
+### GPU、NativeMetal Wave 1–3 与电源键修复（PR `#102` / `#108` / `#110` / `#116` / `#117`）
+- **GPU `AppleARMIODevice` + `sgx` 设备类型发布（PR `#102`，`BaldurAgxAccelerator.cpp`、`Sm8750Gpu.json`）**：
+  - 让 `NativeAdrenoGpuPublished` 继承自 `ARMPlatformStandIn` 的 `AppleARMIODevice` 并设置 `device_type = "sgx\0"`，修复 UE4（如鸣潮等）通过 `IOServiceMatching("AppleARMIODevice")` 枚举 GPU 失败崩溃的问题。
+- **电源键唤醒死锁修复与背光重试（PR `#110`，`BaldurButtons`、`ScreenKey.h`）**：
+  - 修复 WindowServer 灭屏（`display_ == 0`）后按电源键置位 `lit_` 却未唤醒显示宿主导致的唤醒死锁，新增 `1200 ms` 唤醒确认自愈超时、时间戳下溢保护、`IOPMrootDomain::requestUserActive()` 唤醒请求及 `BaldurBacklightDisplay(1)` 瞬态重试。
+- **Adreno 840 NativeMetal Wave 1–3 优化（PR `#108` / `#116` / `#117`，`patches/nativemetal/0024`–`0036`）**：
+  - **Wave 1（`0024`–`0027`）**：结构化 AIR DAG/switch CFG 发射、只读 SSBO preamble 提升、动态扩容 OQ scratch BO（1 MiB 默认 / 4 MiB 上限 + O(1) 槽位查找 + GMEM 溢出回退 SYSMEM，同步规范化 `0026` 的 GNU `patch` hunk 行号头）、多层渲染通道 SYSMEM 回退与全层清除。
+  - **Wave 2（`0028`–`0031`）**：Adreno 840 计算着色器 `THREAD128` 双 wave 调度、计算 UAV-disjoint 只读 SSBO preamble 提升与 A8XX 未绑定 UBO 槽 SMMU 零地址修复、零绘制持久化 pass 直走 SYSMEM 与非 WindowServer 纹理池扩容（192 MiB / 256 / 10s）、OQ 结束屏障模式支持。
+  - **Wave 3（`0032`–`0036`）**：A840 FS W64 占用率无 spill 重试、CS→CS 轻量屏障与 UAV/UBWC 脏追踪、LRZ stencil-tag 与精确 MRT 掩码评估、高 MRT（≥ 5）持久化 pass 直走 SYSMEM、8 槽异步 profiler 环与 OQ mode 2 默认启用（保留各环境变量即时回退开关）。
+
+### 镜像与验证
+- 重编并签名 `kernelcollection.bin`（`sha256=c67774c4...`）、`NMAdrenoMetal.bundle`（`sha256=148177b1...`，`tag=e59c2d13c91e`）与 `baldur-osk`（`sha256=a0d48766...`），刷新 `baldur.trustcache`（13 Mach-Os）与 Project APFS，重新打包 `12 / 16 / 24 GB` 三版本 `baldur-macos-esp-*.img.gz` 并更新 `SHA256SUMS.txt`。
+
 ## [v0.3.8] - 2027-01-02
 
 > `v0.3.8` 修复 **外接 DisplayPort `stage 3`（`mode 0 format 1 failed at stage 3`, `stm=6 s6=0x20 q=1`）无画面与 quarantine 问题**，对齐 SM8850（DPU 13.0）原厂 `msm_drm.ko` 的 `MDP_DP_PHY_INTF_SEL`、`CTL_PERIPH_FLUSH` 与 `VBIF_XIN_HALT_CTRL1` 硬件寄存器契约，并补全 `activeScanoutValid()` 细分诊断位。全量宿主机 ASan/UBSan 单元测试与 `check-repo.sh` 已通过，已重编 `kernelcollection.bin` 并重打 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
