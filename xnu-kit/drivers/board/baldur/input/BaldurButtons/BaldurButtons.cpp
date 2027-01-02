@@ -559,7 +559,7 @@ void BaldurButtons::poll()
       if (!fBaldurPwrSince) {
         fBaldurPwrSince = at ? at : 1;
         fBaldurPwrLongSent = false;
-        if (!gArgs.sleepTrigger) screen(fScreen.press());
+        if (!gArgs.sleepTrigger) screen(fScreen.press(at));
       } else if (!fBaldurPwrLongSent && (at >= fBaldurPwrSince) && (at - fBaldurPwrSince >= kBaldurLongMs)) {
         fBaldurPwrLongSent = true;
         note("baldur: power key long-press (>= %llu ms) -> forwarding HID Power to macOS", (unsigned long long)kBaldurLongMs);
@@ -610,6 +610,7 @@ void BaldurButtons::screen(ScreenStep step)
 {
   if (step == ScreenStep::none) return;
   const bool on = step == ScreenStep::turnOn;
+  const bool wakeHost = on && fScreen.consumeHostWake();
   const auto find = [](IOService *&service, const char *name) {
     if (service) return;
     if (OSDictionary *match = IOService::serviceMatching(name)) {
@@ -620,14 +621,28 @@ void BaldurButtons::screen(ScreenStep step)
   find(fBaldurBacklight, "BaldurBacklight");
   find(fBaldurTouch, "BaldurTouchHID");
   IOReturn light = kIOReturnNotFound, touch = kIOReturnNotFound;
-  if (fBaldurBacklight)
+  uint32_t retries = 0;
+  if (fBaldurBacklight) {
     light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)), nullptr,
                                                    nullptr, reinterpret_cast<void *>(uintptr_t(1)));
+    while (on && light != kIOReturnSuccess && retries < 2) {
+      ++retries;
+      IOSleep(10);
+      light = fBaldurBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(1)), nullptr,
+                                                     nullptr, reinterpret_cast<void *>(uintptr_t(1)));
+    }
+  }
   if (fBaldurTouch)
     touch = fBaldurTouch->callPlatformFunction("BaldurTouchMute", false, reinterpret_cast<void *>(uintptr_t(!on)), nullptr, nullptr,
                                                nullptr);
+  if (wakeHost) {
+    if (IOPMrootDomain *root = IOService::getPMRootDomain())
+      root->requestUserActive(this, "BaldurButtons power key wake");
+  }
+  if (retries) setProperty("baldur-screen-wake-retries", uint64_t(retries), 32);
   setProperty("baldur-screen-off", !on);
-  note("baldur: screen %s (display power %d, backlight %#x, touch %#x)", on ? "on" : "off", fDisplay.state(), light, touch);
+  note("baldur: screen %s (display power %d, wakeHost %d, retries %u, backlight %#x, touch %#x)", on ? "on" : "off", fDisplay.state(),
+       wakeHost ? 1 : 0, retries, light, touch);
 }
 
 // Sm8750Policy's service by class (no link dependency): looked up at a power key press until found, then kept (a kext of the
