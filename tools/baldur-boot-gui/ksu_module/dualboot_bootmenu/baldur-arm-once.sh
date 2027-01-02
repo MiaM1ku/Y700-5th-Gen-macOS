@@ -2,6 +2,8 @@
 # Shared by the manual ESP update and the KernelSU boot menu. Never reboot here.
 hal=android.hardware.boot.IBootControl/default
 incomplete=/data/adb/baldur-esp-incomplete
+identity_incoming=/data/local/tmp/baldur-identity.new
+cleanup_incoming=0
 
 # ro.boot.slot_suffix only describes the running OS. Prefer bootctl when it
 # succeeds; KernelSU bundles a legacy HIDL v1.0 /data/adb/ksu/bin/bootctl in
@@ -66,6 +68,95 @@ run_tries() {
   fi
 }
 
+valid_identity() {
+  [ -f "$1" ] && [ "$(wc -c < "$1" | tr -d ' ')" = 64 ] &&
+    [ "$(dd if="$1" bs=4 count=1 2>/dev/null)" = DRID ]
+}
+
+# Preserve the identity already installed on the ESP before the raw image
+# overwrites it. Updating or reinstalling macOS must not rotate ECID: that
+# would invalidate IOPlatformUUID, Bluetooth pairing and the Data keychain.
+save_esp_identity() {
+  identity_keep=$lock/identity.keep
+  identity_mnt=$lock/identity-mnt
+  if command -v blkid >/dev/null 2>&1 &&
+     ! blkid "$esp" 2>/dev/null | grep -q 'TYPE="vfat"'; then
+    echo "ESP is unformatted; treating this as a fresh identity installation."
+    return 0
+  fi
+  if ! mkdir -p "$identity_mnt"; then
+    echo "ERROR: Cannot create identity mount point." >&2
+    return 1
+  fi
+  if ! mount -t vfat "$esp" "$identity_mnt"; then
+    echo "ERROR: Cannot inspect the existing ESP identity. Slots unchanged." >&2
+    rmdir "$identity_mnt" 2>/dev/null || true
+    return 1
+  fi
+  if [ -e "$identity_mnt/EFI/DARWIN/IDENTITY.BIN" ]; then
+    if ! cp "$identity_mnt/EFI/DARWIN/IDENTITY.BIN" "$identity_keep" ||
+       ! sync || ! valid_identity "$identity_keep"; then
+      umount "$identity_mnt" 2>/dev/null || true
+      rmdir "$identity_mnt" 2>/dev/null || true
+      echo "ERROR: Existing ESP IDENTITY.BIN is unreadable or invalid. Refusing to replace it." >&2
+      return 1
+    fi
+    echo "Existing per-device IDENTITY.BIN saved for preservation."
+  fi
+  if ! umount "$identity_mnt"; then
+    echo "ERROR: Cannot unmount the inspected ESP. Slots unchanged." >&2
+    return 1
+  fi
+  rmdir "$identity_mnt" 2>/dev/null || true
+}
+
+# After the new ESP has been written and verified, restore the old identity or
+# install the staged first-install identity before the ESP is ever armed.
+install_esp_identity() {
+  if [ -f "$lock/identity.keep" ]; then
+    identity_source=$lock/identity.keep
+    identity_action=PRESERVED
+  elif [ -f "$identity_incoming" ]; then
+    if ! valid_identity "$identity_incoming"; then
+      echo "ERROR: Staged identity is not a 64-byte v2 IDENTITY.BIN. Slots unchanged." >&2
+      return 1
+    fi
+    identity_source=$identity_incoming
+    identity_action=INSTALLED
+  else
+    echo "NOTE: No per-device IDENTITY.BIN exists or was staged; ESP uses build placeholders."
+    return 0
+  fi
+  identity_mnt=$lock/identity-mnt
+  if ! mkdir -p "$identity_mnt"; then
+    echo "ERROR: Cannot create identity mount point. Do not reboot." >&2
+    return 1
+  fi
+  if ! mount -t vfat "$esp" "$identity_mnt"; then
+    echo "ERROR: Cannot mount the new ESP to install its identity. Do not reboot." >&2
+    rmdir "$identity_mnt" 2>/dev/null || true
+    return 1
+  fi
+  identity_dir=$identity_mnt/EFI/DARWIN
+  identity_pending=$identity_dir/IDENTITY.NEW
+  identity_final=$identity_dir/IDENTITY.BIN
+  if ! mkdir -p "$identity_dir" || ! cp "$identity_source" "$identity_pending" || ! sync ||
+     ! cmp "$identity_source" "$identity_pending" || ! mv "$identity_pending" "$identity_final" ||
+     ! sync || ! cmp "$identity_source" "$identity_final"; then
+    umount "$identity_mnt" 2>/dev/null || true
+    rmdir "$identity_mnt" 2>/dev/null || true
+    echo "ERROR: Identity write or readback failed. Do not reboot." >&2
+    return 1
+  fi
+  if ! umount "$identity_mnt"; then
+    echo "ERROR: Cannot unmount ESP after writing its identity. Do not reboot." >&2
+    return 1
+  fi
+  rmdir "$identity_mnt" 2>/dev/null || true
+  rm -f "$identity_incoming" || return 1
+  echo "IDENTITY_${identity_action}: per-device EFI/DARWIN/IDENTITY.BIN verified on ESP."
+}
+
 rollback() {
   echo "ERROR: Failed to arm Slot B. Do not reboot. Requesting Slot A." >&2
   failed=0
@@ -115,7 +206,14 @@ finish() {
   if [ "$needs_rollback" = 1 ]; then
     rollback
   fi
-  if ! rm -f "$image" || ! rmdir "$lock"; then
+  cleanup_ok=1
+  umount "$lock/identity-mnt" 2>/dev/null || true
+  rm -f "$image" "$lock/identity.keep" || cleanup_ok=0
+  rmdir "$lock/identity-mnt" 2>/dev/null || true
+  if [ "$cleanup_incoming" = 1 ]; then
+    rm -f "$identity_incoming" || cleanup_ok=0
+  fi
+  if [ "$cleanup_ok" != 1 ] || ! rmdir "$lock"; then
     echo "ERROR: Could not release $lock. Check the update before retrying." >&2
     exit 1
   fi
@@ -131,6 +229,7 @@ trap 'exit 1' HUP INT TERM PIPE
 
 if [ "$1" = --update-esp-stdin ]; then
   set -o pipefail || exit 1
+  cleanup_incoming=1
   preflight || exit 1
   # Independent offsets for length, write and readback verification.
   if [ -t 0 ] || ! cat > "$image"; then
@@ -149,15 +248,20 @@ if [ "$1" = --update-esp-stdin ]; then
     exit 1
   fi
   ensure_next_a || exit 1
+  save_esp_identity || exit 1
   # A later KernelSU invocation must not arm a partially overwritten ESP.
   if ! touch "$incomplete" || ! sync ||
      ! gzip -dc <&4 | dd of="$esp" bs=4M conv=fsync || ! sync ||
-     ! gzip -dc <&5 | cmp -n "$esp_bytes" "$esp" ||
-     ! rm -f "$incomplete" || ! sync; then
+     ! gzip -dc <&5 | cmp -n "$esp_bytes" "$esp"; then
     echo "ERROR: ESP update or readback failed. Do not reboot. Repeat the full ESP update." >&2
     exit 1
   fi
   exec 3<&- 4<&- 5<&-
+  install_esp_identity || exit 1
+  if ! rm -f "$incomplete" || ! sync; then
+    echo "ERROR: Could not commit the completed ESP update. Do not reboot." >&2
+    exit 1
+  fi
 elif [ -e /data/adb/dualboot_bootmenu_disable ]; then
   echo "ERROR: Menu disabled. Cannot arm Slot B." >&2
   exit 1
