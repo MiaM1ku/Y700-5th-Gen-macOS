@@ -1318,9 +1318,8 @@ bool startGlink() {
 // ---- the SoCCP ----
 // The bootloader leaves an early SoCCP image running in D0 with no bus vote of its own; it reaches DDR through aggre2 and the
 // system NoC. The vendor's image, soccp.mbn from the device's own firmware partition (read as the DSP's images are), parks itself
-// in D3 once started through PAS 51. The kernel holds the SoCCP's path to DDR and the boot chain's bus votes in the sleep set until
-// a suspend's entry reads D3 (sm8750_rpmh_soccp_gate in sm8750_rpmh.h): that read is the gate, so this code only starts the image
-// and says how it went. Facts as Linux's baldur remoteproc qcom_q6v5_pas.c (the SM8750 SoCCP) and sm8750.dtsi have them: PAS 51,
+// in D3 once started through PAS 51. This code only starts the image and says how it went.
+// Facts as Linux's baldur remoteproc qcom_q6v5_pas.c (the SM8750 SoCCP) and sm8750.dtsi have them: PAS 51,
 // the carveout soccp_mem, the CX and MX proxy domains while it starts, SMP2P with remote pid 19 over SMEM items 617 (in) and 616
 // (out), IPCC client 46, a start that waits at most 5 s; the D-state bits 2 D0, 4 D1, 8 D3. Runs on the DSP thread: the firmware
 // reads and the secure calls are its own.
@@ -1392,15 +1391,15 @@ void watchSoccp() {
 void startSoccp(bool serviceDsp) {
     const uint32_t before = sm8750_soccp_dstate();
     if (before != 0xffffffffu && (before & kSoccpD3)) {
-        say("soccp: result: already in D3 (D-state %#x), nothing loaded; the kernel withdraws its votes asleep", before);
+        say("soccp: result: already in D3 (D-state %#x), nothing loaded", before);
         return;
     }
     Image &image = gSoccpImage;
     int rc = openImage(image, "modem:soccp");
     if (rc) {
         release(image);
-        say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; the early image stays in %s (D-state %#x) and the "
-            "kernel keeps its votes asleep", rc, soccpDstateName(before), before);
+        say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; the early image stays in %s (D-state %#x)", rc,
+            soccpDstateName(before), before);
         return;
     }
     say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); the early image is in %s (D-state %#x)", (unsigned long long)image.size,
@@ -1422,7 +1421,7 @@ void startSoccp(bool serviceDsp) {
     if (rc) {
         (void)soccpProxy(false);
         const uint32_t now = sm8750_soccp_dstate();
-        say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x) and the kernel keeps its votes asleep",
+        say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x)",
             kPasSoccp, rc, soccpDstateName(now), now);
         return;
     }
@@ -1440,12 +1439,11 @@ void startSoccp(bool serviceDsp) {
     gSoccpWatch = true;
     (void)soccpProxy(false);
     if (now & kSoccpD3)
-        say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "
-            "kernel withdraws its votes asleep from the next suspend", kPasSoccp, (unsigned long long)took, now, bits);
+        say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x)",
+            kPasSoccp, (unsigned long long)took, now, bits);
     else
-        say("soccp: result: started through PAS %u but %s %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x%s); the "
-            "kernel keeps its votes asleep and reads the D-state again at each suspend", kPasSoccp, soccpDstateName(now),
-            (unsigned long long)took, now, bits, bits & kFatal ? ", FATAL" : "");
+        say("soccp: result: started through PAS %u but %s %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x%s)",
+            kPasSoccp, soccpDstateName(now), (unsigned long long)took, now, bits, bits & kFatal ? ", FATAL" : "");
 }
 
 void serviceSoccpGlink() {
