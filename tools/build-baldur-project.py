@@ -436,6 +436,11 @@ if [ "$LOCKED_BEFORE" = "1" ] || [ "$LOCKED_BEFORE" = "true" ]; then
     NEED_LOGIN_RESTART=1
 fi
 
+# Prevent DiskArbitration/Finder from auto-mounting MACOS_ESP to Desktop on boot (baldur-update mounts nobrowse on demand)
+if ! /usr/bin/grep -q "LABEL=MACOS_ESP" /etc/fstab 2>/dev/null; then
+    echo "LABEL=MACOS_ESP none msdos rw,noauto" >> /etc/fstab 2>/dev/null || :
+fi
+
 # One-time migration: turn off Apple's giant Accessibility Keyboard now that baldur-osk is active
 if [ -x /opt/baldur/libexec/baldur-osk ] && [ ! -f /Users/{USER}/Library/Preferences/.baldur_osk_migrated ]; then
     /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.universalaccess virtualKeyboardOnOff -bool false 2>/dev/null || :
@@ -949,6 +954,11 @@ exit 0
     add(ROOT / "tools/baldur-compat-fix.sh", "opt/baldur/bin/baldur-compat-fix", 0o755)
     add(ROOT / "tools/baldur-osk/baldur-voice-model.sh", "opt/baldur/bin/baldur-voice-model", 0o755)
 
+    # 15. In-macOS OTA updater CLI (baldur-update); LaunchDaemon plist is added in main() only when baldur-updated binary is present
+    upd_script = ROOT / "tools/baldur-update/baldur_update.py"
+    if upd_script.is_file():
+        add(upd_script, "opt/baldur/libexec/baldur-update", 0o755)
+
     return files
 
 
@@ -1057,6 +1067,12 @@ def main() -> None:
     if audio_fw.is_file():
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))
         project_mounts.append("Library/Firmware/BaldurAudio")
+    updated_bin = FW / "userland/baldur-updated"
+    upd_plist = ROOT / "tools/baldur-update/com.baldur.updated.plist"
+    if updated_bin.is_file():
+        base_files.append((updated_bin, "opt/baldur/libexec/baldur-updated", 0o755))
+        if upd_plist.is_file():
+            base_files.append((upd_plist, "System/Library/LaunchDaemons/com.baldur.updated.plist", 0o644))
 
     camera = FW / "camera/install"
     extension = "usr/local/libexec/BaldurCameraExtension.systemextension"

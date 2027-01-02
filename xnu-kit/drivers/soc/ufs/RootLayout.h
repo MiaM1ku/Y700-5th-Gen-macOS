@@ -6,6 +6,7 @@
 // ---- LUN 0 GPT: the macos partition, which holds the system disk's store ------------------------------------------------
 struct StoreLayout {
   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
+  PartitionRange esp;                     // 4096-byte LBAs on LUN 0 (macos_esp, optional)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
   uint8_t macosGuid[16];                  // UniquePartitionGUID, as stored (BaldurUnitSeed.h)
@@ -118,6 +119,8 @@ static bool findStoreLayout (StoreLayout *layout, const char **why, IOReturn &re
   }
   // GPT encodes the first three GUID fields little-endian.
   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
+  static const uint8_t efiEsp[] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0,0xa0,0xc9,0x3e,0xc9,0x3b };
+  bool espDuplicate = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -142,6 +145,15 @@ static bool findStoreLayout (StoreLayout *layout, const char **why, IOReturn &re
     IOLog ("NativeUfs: GPT LUN0 entry=%u name=%s type=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x first=%llu last=%llu\n",
            index + 1, label, le32 (entry), entry[4] | (entry[5] << 8), entry[6] | (entry[7] << 8),
            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
+    if (!memcmp (entry, efiEsp, sizeof (efiEsp)) && !strcmp (label, "macos_esp")) {
+      if (layout->esp.first || espDuplicate) {
+        layout->esp = { 0, 0 };
+        espDuplicate = true;
+      } else {
+        layout->esp = { entryFirst, entryLast };
+      }
+      continue;
+    }
     if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
     if (layout->macos.first) {
       *why = "duplicate macos partition";

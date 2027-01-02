@@ -904,6 +904,7 @@ public:
     projectDisk->release();
     projectDisk = nullptr;
   }
+  void publishEsp();
   void dropProject(IOService *provider) {
     if (!projectDisk) return;
     projectDisk->detach(provider);
@@ -1039,6 +1040,117 @@ static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, 
 
 #include <kern/thread.h>
 extern "C" int native_ufs_store_result(const char **why);   // NativeUfs
+extern "C" int native_ufs_esp_open(uint64_t *blocks, const char **why);
+extern "C" int native_ufs_esp_read(uint64_t rel, uint32_t blocks, void *dst);
+extern "C" int native_ufs_esp_write(uint64_t rel, uint32_t blocks, const void *src);
+extern "C" int native_ufs_esp_sync(void);
+
+// The macos_esp FAT32 partition on UFS LUN 0, published as a standalone 4096-byte-sector block device for in-macOS OTA updates.
+class NativeEspDisk : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors(NativeEspDisk)
+  uint64_t totalBlocks = 0;
+  IOLock *ioLock = nullptr;
+  uint8_t *bounce = nullptr;
+  static constexpr uint32_t kChunkBlocks = 64;   // 256 KiB aligned staging buffer
+public:
+  bool open(uint64_t blocks) {
+    if (!blocks) return false;
+    ioLock = IOLockAlloc();
+    bounce = static_cast<uint8_t *>(IOMallocAligned(kChunkBlocks * 4096ULL, 4096));
+    if (!ioLock || !bounce) return false;
+    totalBlocks = blocks;
+    return true;
+  }
+  void free() override {
+    if (bounce) { IOFreeAligned(bounce, kChunkBlocks * 4096ULL); bounce = nullptr; }
+    if (ioLock) { IOLockFree(ioLock); ioLock = nullptr; }
+    IOBlockStorageDevice::free();
+  }
+  IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+  IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
+  UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+  char *getVendorString() override { return const_cast<char *>("Baldur"); }
+  char *getProductString() override { return const_cast<char *>("Baldur ESP"); }
+  char *getRevisionString() override { return const_cast<char *>("1.0"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("macos_esp UFS LUN0 partition"); }
+  IOReturn reportBlockSize(UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
+  IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = totalBlocks - 1; return kIOReturnSuccess; }
+  IOReturn reportMediaState(bool *present, bool *changed) override {
+    *present = true; if (changed) *changed = false; return kIOReturnSuccess;
+  }
+  IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection(bool *value) override {
+    *value = (&native_ufs_store_mode ? native_ufs_store_mode() : 0) != 2;
+    return kIOReturnSuccess;
+  }
+  IOReturn doSynchronizeCache() override {
+    if (!ioLock || !&native_ufs_esp_sync) return kIOReturnNotReady;
+    IOLockLock(ioLock);
+    const bool ok = native_ufs_esp_sync() != 0;
+    IOLockUnlock(ioLock);
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
+  }
+  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+  IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+  IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageAttributes *,
+      IOStorageCompletion *completion) override {
+    if (!buffer || !completion || !completion->action || !count || block >= totalBlocks || count > totalBlocks - block ||
+        buffer->getLength() < count * 4096ULL) return kIOReturnBadArgument;
+    const IODirection dir = buffer->getDirection();
+    if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
+    if (dir == kIODirectionOut && (&native_ufs_store_mode ? native_ufs_store_mode() : 0) != 2) return kIOReturnNotWritable;
+    if (!ioLock || !bounce || !&native_ufs_esp_read || !&native_ufs_esp_write) return kIOReturnNotReady;
+    IOLockLock(ioLock);
+    UInt64 doneBlocks = 0;
+    IOReturn status = kIOReturnSuccess;
+    while (doneBlocks < count) {
+      const uint32_t chunk = (count - doneBlocks) > kChunkBlocks ? kChunkBlocks : static_cast<uint32_t>(count - doneBlocks);
+      const uint64_t byteOff = doneBlocks * 4096ULL;
+      const uint64_t byteLen = chunk * 4096ULL;
+      if (dir == kIODirectionIn) {
+        if (!native_ufs_esp_read(block + doneBlocks, chunk, bounce)) { status = kIOReturnIOError; break; }
+        if (buffer->writeBytes(byteOff, bounce, byteLen) != byteLen) { status = kIOReturnIOError; break; }
+      } else {
+        if (buffer->readBytes(byteOff, bounce, byteLen) != byteLen) { status = kIOReturnIOError; break; }
+        if (!native_ufs_esp_write(block + doneBlocks, chunk, bounce)) { status = kIOReturnIOError; break; }
+      }
+      doneBlocks += chunk;
+    }
+    IOLockUnlock(ioLock);
+    IOStorage::complete(completion, status, doneBlocks * 4096ULL);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(NativeEspDisk, IOBlockStorageDevice)
+
+void NativeRamBlock::publishEsp()
+{
+  if (!&native_ufs_esp_open || !&native_ufs_esp_read || !&native_ufs_esp_write || !&native_ufs_esp_sync) return;
+  uint64_t espBlocks = 0;
+  const char *why = nullptr;
+  if (!native_ufs_esp_open(&espBlocks, &why) || !espBlocks) {
+    IOLog("NativeRamBlock: macos_esp disk not published (%s)\n", why ? why : "unavailable");
+    return;
+  }
+  IOService *provider = getProvider();
+  if (!provider) return;
+  NativeEspDisk *disk = OSTypeAlloc(NativeEspDisk);
+  bool attached = false;
+  if (disk && disk->init(nullptr) && disk->open(espBlocks) && (attached = disk->attach(provider)) && disk->start(provider)) {
+    markInternalStorage(disk, "UFS");
+    disk->registerService();
+    disk->release();
+    IOLog("NativeRamBlock: published Baldur ESP disk (%llu MiB, 4096B sectors, %s)\n",
+          espBlocks >> 8, (&native_ufs_store_mode ? native_ufs_store_mode() : 0) == 2 ? "rw" : "ro");
+    return;
+  }
+  IOLog("NativeRamBlock: failed to publish Baldur ESP disk\n");
+  if (attached) disk->detach(provider);
+  if (disk) disk->release();
+}
+
 // Publish once IOResources has matched IOBSD
 static void publishWhenBSDMatched(void *argument, wait_result_t)
 {
@@ -1057,6 +1169,7 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
     }
     const char *why = nullptr;
     if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
+    else ram->publishEsp();
   }
   ram->attachStore();
   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing

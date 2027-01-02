@@ -45,6 +45,19 @@
 @property (nonatomic, assign) int bypassLimitPct;
 @property (nonatomic, assign) BOOL bypassChargeHeld;
 @property (nonatomic, assign) BOOL bypassExternalPower;
+
+@property (nonatomic, assign) BOOL updateDaemonReachable;
+@property (nonatomic, copy) NSString *updateState;         // idle / running / done / error / cancelled
+@property (nonatomic, copy) NSString *updateVersion;
+@property (nonatomic, copy) NSString *updateLatestVersion;
+@property (nonatomic, copy) NSString *updateMessage;
+@property (nonatomic, copy) NSString *updateError;
+@property (nonatomic, assign) int updateRamGb;
+@property (nonatomic, assign) int updatePercent;
+@property (nonatomic, assign) BOOL updateHasPrev;
+@property (nonatomic, assign) BOOL updateHasUpdate;
+@property (nonatomic, assign) BOOL updateRebootRequired;
+@property (nonatomic, assign) BOOL updateInCommit;
 @end
 
 @implementation BaldurControlCenterState
@@ -80,6 +93,11 @@
 - (void)ccSelectRefreshRateHz:(int)hz;
 - (void)ccSelectScalePercent:(int)pct;
 - (void)ccSelectBypassLimitPct:(int)pct;
+- (void)ccUpdateOnlineAction;
+- (void)ccUpdateLocalPackageAction;
+- (void)ccUpdateRollbackAction;
+- (void)ccUpdateCancelAction;
+- (void)ccUpdateRebootApplyAction;
 - (void)ccRequestRestartToAndroid;
 @end
 
@@ -154,6 +172,11 @@ typedef enum {
     kCCActRefreshRate,
     kCCActScalePct,
     kCCActBypassLimit,
+    kCCActUpdateOnline,
+    kCCActUpdateLocal,
+    kCCActUpdateRollback,
+    kCCActUpdateCancel,
+    kCCActUpdateReboot,
     kCCActLockNowBottom,
     kCCActRestartAndroid,
 } BaldurCCActionId;
@@ -352,10 +375,10 @@ typedef struct {
 @end
 
 @implementation BaldurCCInteractiveView {
-    BaldurCCHitZone _zones[64];
+    BaldurCCHitZone _zones[72];
     int _zoneCount;
-    NSRect _cardRects[16];
-    CGFloat _cardRadii[16];
+    NSRect _cardRects[24];
+    CGFloat _cardRadii[24];
     int _cardCount;
     NSRect _trackSliderBar;
     NSRect _scrollSliderBar;
@@ -372,7 +395,7 @@ typedef struct {
 }
 
 + (CGFloat)preferredWidth { return 344.0; }
-+ (CGFloat)preferredHeight { return 686.0; }
++ (CGFloat)preferredHeight { return 770.0; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -395,7 +418,7 @@ typedef struct {
 }
 
 - (void)addCard:(NSRect)r radius:(CGFloat)rad {
-    if (_cardCount < 16) {
+    if (_cardCount < 24) {
         _cardRects[_cardCount] = r;
         _cardRadii[_cardCount] = rad;
         _cardCount++;
@@ -403,7 +426,7 @@ typedef struct {
 }
 
 - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
-    if (_zoneCount < 64) {
+    if (_zoneCount < 72) {
         _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
     }
 }
@@ -527,7 +550,25 @@ typedef struct {
     }
     y += 56.0 + gap;
 
-    // 9. Row 9: Lock Now | Restart to Android (y=644..680, bottom pad=6 -> total 686pt)
+    // 8C. Row 8C: In-macOS OTA System Update (y=644..722)
+    NSRect rUpd = NSMakeRect(pad, y, cw, 78.0);
+    [self addCard:rUpd radius:18.0];
+    BOOL updRunning = [_state.updateState isEqualToString:@"running"];
+    if (updRunning) {
+        [self addZone:NSMakeRect(pad + 12.0, y + 48.0, cw - 24.0, 22.0) action:kCCActUpdateCancel param:0];
+    } else if (_state.updateRebootRequired) {
+        CGFloat bw = (cw - 24.0 - 6.0) * 0.5;
+        [self addZone:NSMakeRect(pad + 12.0, y + 48.0, bw, 22.0) action:kCCActUpdateReboot param:0];
+        [self addZone:NSMakeRect(pad + 12.0 + bw + 6.0, y + 48.0, bw, 22.0) action:kCCActUpdateRollback param:0];
+    } else {
+        CGFloat bw = (cw - 24.0 - 12.0) / 3.0;
+        [self addZone:NSMakeRect(pad + 12.0, y + 48.0, bw, 22.0) action:kCCActUpdateOnline param:0];
+        [self addZone:NSMakeRect(pad + 12.0 + bw + 6.0, y + 48.0, bw, 22.0) action:kCCActUpdateLocal param:0];
+        [self addZone:NSMakeRect(pad + 12.0 + (bw + 6.0) * 2.0, y + 48.0, bw, 22.0) action:kCCActUpdateRollback param:0];
+    }
+    y += 78.0 + gap;
+
+    // 9. Row 9: Lock Now | Restart to Android (y=728..764, bottom pad=6 -> total 770pt)
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
     [self addCard:rLockNow radius:18.0];
@@ -913,6 +954,107 @@ typedef struct {
     }
     y += 56.0 + gap;
 
+    // Row 8C: System Update (in-macOS OTA)
+    NSRect rUpd = NSMakeRect(pad, y, cw, 78.0);
+    baldurDrawGlassCard(rUpd, 18.0, 0.44, 0.20);
+    {
+        NSDictionary *hdrA = @{ NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                                NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.92] };
+        [@"系统更新" drawAtPoint:NSMakePoint(pad + 12.0, y + 7.0) withAttributes:hdrA];
+        NSString *badge = !st.updateDaemonReachable
+            ? @"更新服务未运行"
+            : [NSString stringWithFormat:@"v%@ · %dGB",
+               (st.updateVersion.length ? st.updateVersion : @"--"),
+               st.updateRamGb > 0 ? st.updateRamGb : 16];
+        NSDictionary *bdgA = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium],
+                                NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.68] };
+        NSSize bsz = [badge sizeWithAttributes:bdgA];
+        [badge drawAtPoint:NSMakePoint(pad + cw - 12.0 - bsz.width, y + 8.0) withAttributes:bdgA];
+
+        BOOL updRunning = [st.updateState isEqualToString:@"running"];
+        if (updRunning) {
+            NSRect barBg = NSMakeRect(pad + 12.0, y + 26.0, cw - 24.0, 6.0);
+            [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:barBg xRadius:3.0 yRadius:3.0] fill];
+            CGFloat frac = MAX(0.02, MIN(1.0, (CGFloat)st.updatePercent / 100.0));
+            NSRect barFg = NSMakeRect(barBg.origin.x, barBg.origin.y, barBg.size.width * frac, barBg.size.height);
+            [baldurAccentBlue() setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:barFg xRadius:3.0 yRadius:3.0] fill];
+
+            NSString *sub = st.updateMessage.length
+                ? [NSString stringWithFormat:@"%@ (%d%%)", st.updateMessage, st.updatePercent]
+                : [NSString stringWithFormat:@"正在更新… %d%%", st.updatePercent];
+            NSDictionary *subA = @{ NSFontAttributeName: [NSFont systemFontOfSize:9.8 weight:NSFontWeightRegular],
+                                    NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.78] };
+            [sub drawInRect:NSMakeRect(pad + 12.0, y + 34.0, cw - 24.0, 13.0) withAttributes:subA];
+
+            NSRect btnR = NSMakeRect(pad + 12.0, y + 48.0, cw - 24.0, 22.0);
+            NSColor *fill = st.updateInCommit
+                ? [NSColor colorWithWhite:1.0 alpha:0.08]
+                : [NSColor colorWithSRGBRed:0.86 green:0.28 blue:0.24 alpha:0.78];
+            [fill setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:btnR xRadius:8.5 yRadius:8.5] fill];
+            NSString *bl = st.updateInCommit ? @"正在写入 ESP（不可中断）" : @"取消更新";
+            NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium],
+                                  NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:(st.updateInCommit ? 0.50 : 0.96)] };
+            NSSize lsz = [bl sizeWithAttributes:la];
+            [bl drawAtPoint:NSMakePoint(round(NSMidX(btnR) - lsz.width * 0.5), round(NSMidY(btnR) - lsz.height * 0.5)) withAttributes:la];
+        } else {
+            NSString *sub = nil;
+            NSColor *subCol = [NSColor colorWithWhite:1.0 alpha:0.72];
+            if (st.updateRebootRequired) {
+                sub = @"新版本已写入并校验通过，重启后生效";
+                subCol = [NSColor colorWithSRGBRed:0.35 green:0.90 blue:0.55 alpha:0.96];
+            } else if (st.updateError.length > 0) {
+                sub = st.updateError;
+                subCol = [NSColor colorWithSRGBRed:1.0 green:0.56 blue:0.46 alpha:0.96];
+            } else if (st.updateHasUpdate && st.updateLatestVersion.length > 0) {
+                sub = [NSString stringWithFormat:@"发现新版本 v%@，可一键在线部署", st.updateLatestVersion];
+                subCol = [NSColor colorWithSRGBRed:0.45 green:0.80 blue:1.0 alpha:0.96];
+            } else {
+                sub = @"支持在线 manifest 与本地 ESP/OTA 归档部署";
+            }
+            NSDictionary *subA = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular],
+                                    NSForegroundColorAttributeName: subCol };
+            [sub drawInRect:NSMakeRect(pad + 12.0, y + 26.0, cw - 24.0, 16.0) withAttributes:subA];
+
+            if (st.updateRebootRequired) {
+                CGFloat bw = (cw - 24.0 - 6.0) * 0.5;
+                NSRect b1 = NSMakeRect(pad + 12.0, y + 48.0, bw, 22.0);
+                NSRect b2 = NSMakeRect(pad + 12.0 + bw + 6.0, y + 48.0, bw, 22.0);
+                [[NSColor colorWithSRGBRed:0.18 green:0.74 blue:0.38 alpha:0.90] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:b1 xRadius:8.5 yRadius:8.5] fill];
+                [[NSColor colorWithWhite:1.0 alpha:0.14] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:b2 xRadius:8.5 yRadius:8.5] fill];
+                NSArray<NSString *> *lbls = @[ @"重启应用更新", @"回滚上一版" ];
+                NSRect rs[2] = { b1, b2 };
+                for (int i = 0; i < 2; ++i) {
+                    NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+                                          NSForegroundColorAttributeName: [NSColor whiteColor] };
+                    NSSize lsz = [lbls[(NSUInteger)i] sizeWithAttributes:la];
+                    [lbls[(NSUInteger)i] drawAtPoint:NSMakePoint(round(NSMidX(rs[i]) - lsz.width * 0.5), round(NSMidY(rs[i]) - lsz.height * 0.5)) withAttributes:la];
+                }
+            } else {
+                CGFloat bw = (cw - 24.0 - 12.0) / 3.0;
+                NSArray<NSString *> *lbls = @[ (st.updateHasUpdate ? @"立即更新" : @"在线更新"), @"本地包…", @"回滚上一版" ];
+                for (int i = 0; i < 3; ++i) {
+                    NSRect br = NSMakeRect(pad + 12.0 + i * (bw + 6.0), y + 48.0, bw, 22.0);
+                    BOOL dim = (i == 2 && !st.updateHasPrev);
+                    NSColor *fill = (i == 0 && st.updateHasUpdate)
+                        ? baldurAccentBlue()
+                        : [NSColor colorWithWhite:1.0 alpha:(dim ? 0.06 : 0.13)];
+                    [fill setFill];
+                    [[NSBezierPath bezierPathWithRoundedRect:br xRadius:8.5 yRadius:8.5] fill];
+                    NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.2 weight:NSFontWeightMedium],
+                                          NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:(dim ? 0.42 : 0.96)] };
+                    NSSize lsz = [lbls[(NSUInteger)i] sizeWithAttributes:la];
+                    [lbls[(NSUInteger)i] drawAtPoint:NSMakePoint(round(NSMidX(br) - lsz.width * 0.5), round(NSMidY(br) - lsz.height * 0.5)) withAttributes:la];
+                }
+            }
+        }
+    }
+    y += 78.0 + gap;
+
     // Row 9: Lock Now | Restart to Android
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
@@ -996,6 +1138,11 @@ typedef struct {
         case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
         case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
         case kCCActBypassLimit:     [self.delegate ccSelectBypassLimitPct:z.param]; break;
+        case kCCActUpdateOnline:    [self.delegate ccUpdateOnlineAction]; break;
+        case kCCActUpdateLocal:     [self.delegate ccUpdateLocalPackageAction]; break;
+        case kCCActUpdateRollback:  [self.delegate ccUpdateRollbackAction]; break;
+        case kCCActUpdateCancel:    [self.delegate ccUpdateCancelAction]; break;
+        case kCCActUpdateReboot:    [self.delegate ccUpdateRebootApplyAction]; break;
         case kCCActLockNowBottom:   [self.delegate ccTriggerLockNow]; break;
         case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
         default: break;

@@ -19,7 +19,12 @@ namespace {
 // The kernel types and services RootLayout.h uses (RootCommands.h and NativeUfs.cpp provide them in the driver).
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnIOError = 1;
-struct PartitionRange { uint64_t first, last; };
+struct PartitionRange {
+  uint64_t first, last;
+  bool contains (uint64_t lba, uint32_t blocks) const {
+    return first && blocks && lba >= first && lba <= last && blocks - 1 <= last - lba;
+  }
+};
 PartitionRange gAllowedData, gAllowedDiag;
 UfsRootDiagnostics gRootDiagnostic;
 struct IOLock { bool held = false; } gHostLock, gIrqLock, gTimeoutLock;
@@ -424,6 +429,39 @@ void testHeaderChecks ()
   assert (refused (gpt, "GPT usable range"));
 }
 
+void testEspDiscovery ()
+{
+  // Default tablet layout has a verified EFI System Partition named macos_esp.
+  Gpt gpt;
+  Found found = find (gpt);
+  assert (found.ok);
+  assert (found.layout.esp.first == 97990656 && found.layout.esp.last == 98252799);
+  assert (found.layout.esp.contains (97990656, 1));
+  assert (found.layout.esp.contains (98252799, 1));
+  assert (!found.layout.esp.contains (97990655, 1));
+  assert (!found.layout.esp.contains (98252800, 1));
+  assert (!found.layout.esp.contains (98252799, 2));
+
+  // Wrong type GUID for macos_esp must not expose esp, while still booting macos.
+  gpt = {};
+  gpt.parts[4].type = kLinux;
+  found = find (gpt);
+  assert (found.ok && found.layout.esp.first == 0 && found.layout.esp.last == 0);
+
+  // Duplicate macos_esp entries must disable esp publication without breaking macos boot.
+  gpt = {};
+  gpt.parts[3].last = 96999999;
+  gpt.parts.insert (gpt.parts.begin () + 4, {kEsp, 97000000, 97100000, "macos_esp"});
+  found = find (gpt);
+  assert (found.ok && found.layout.esp.first == 0 && found.layout.esp.last == 0);
+
+  // Layout without macos_esp still succeeds with empty esp range.
+  gpt = {};
+  gpt.parts = {{kLinux, 6, 3617585, "android"}, {kApfs, 66269184, 124196858, "macos"}};
+  found = find (gpt);
+  assert (found.ok && found.layout.esp.first == 0 && found.layout.esp.last == 0);
+}
+
 void testReadFailures ()
 {
   Gpt gpt;
@@ -689,6 +727,7 @@ int main ()
   testDuplicate ();
   testPartitionChecks ();
   testHeaderChecks ();
+  testEspDiscovery ();
   testReadFailures ();
   testPublication (FaultTime::None, false);
   for (FaultTime fault : { FaultTime::EntriesRead, FaultTime::Validation, FaultTime::BaseStart,
