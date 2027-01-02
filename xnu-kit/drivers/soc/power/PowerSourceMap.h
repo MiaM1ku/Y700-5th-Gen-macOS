@@ -102,4 +102,55 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
     p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
     return p;
 }
+
+// macOS 27.3 powerd BatteryChargingStateManager reads ChargerData["NotChargingReason"] (and
+// AppleSmartBattery top-level "NotChargingReason"). Omitting it triggers "[powerd] Invalid
+// notChargingReason, skip battery charging state update" every 3 s.
+// Bit 24 (0x01000000) is Apple's SoC charge-limit hold bit ("Charging On Hold").
+static constexpr uint32_t kNotChargingReasonNone        = 0x00000000u;
+static constexpr uint32_t kNotChargingReasonGeneric     = 0x00000001u;
+static constexpr uint32_t kNotChargingReasonThermal     = 0x00000002u;
+static constexpr uint32_t kNotChargingReasonChargeLimit = 0x01000000u;
+
+// Pack temperature safe-charging band in centidegrees C (BatteryBattmgr.c / PackTemperature.h).
+static constexpr int32_t kChargeTempMinCentiC = 0;      // 0.0 C
+static constexpr int32_t kChargeTempMaxCentiC = 4500;   // 45.0 C
+
+// Linux POWER_SUPPLY_HEALTH_* values (qcom_battmgr.c): 2=Overheat, 6=Cold, 8=Warm, 9=Cool.
+inline bool isThermalChargeInhibited(const PbmState &b) {
+    if (pagani_bm_has(&b, PbmHealth)) {
+        const int32_t h = b.value[PbmHealth];
+        if (h == 2 || h == 6 || h == 8 || h == 9) return true;
+    }
+    if (pagani_bm_has(&b, PbmTemperature)) {
+        const int32_t t = b.value[PbmTemperature];
+        if (t < kChargeTempMinCentiC || t >= kChargeTempMaxCentiC) return true;
+    }
+    return false;
+}
+
+struct NotChargingReasonResult {
+    bool publish = false;
+    uint32_t reason = kNotChargingReasonNone;
+};
+
+// Map AppleSmartBattery state to a non-negative powerd-compatible NotChargingReason bitmask:
+//   - 0 when actively charging, on battery (not connected), or fully charged.
+//   - 0x2 when external power is present and charging is thermally inhibited.
+//   - 0x01000000 (bit 24) when held by charge-limit / charge-disable policy.
+//   - 0x1 when external power is present and not charging for any other reason (e.g. weak source).
+inline uint32_t computeNotChargingReason(const PbmState &b, const PowerValues &p, const ChargeView &view) {
+    if (!p.online || p.charging || p.full) return kNotChargingReasonNone;
+    if (isThermalChargeInhibited(b)) return kNotChargingReasonThermal;
+    const bool chargeDisabled = !view.enabled ||
+        (pagani_bm_has(&b, PbmChargeEnable) && b.value[PbmChargeEnable] == 0);
+    if (chargeDisabled) return kNotChargingReasonChargeLimit;
+    return kNotChargingReasonGeneric;
+}
+
+inline NotChargingReasonResult evaluateNotChargingReason(const PbmState &b, const PowerValues &p,
+                                                         const ChargeView &view, bool enabled = true) {
+    if (!enabled) return {false, kNotChargingReasonNone};
+    return {true, computeNotChargingReason(b, p, view)};
+}
 }

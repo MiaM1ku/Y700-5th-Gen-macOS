@@ -112,6 +112,7 @@ struct Args {
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
   uint32_t baldur;                                                    // SM8850 (baldur) board mode
   uint32_t baldurPm;                                                  // baldur-usbhost-pm=1 (default): teardown/restore across s2idle
+  uint32_t usbIdleOpt;                                                // baldur-usb-idle-opt=1 (default): skip empty-port fast-poll rearm
   int32_t usbPort;                                                    // baldur-usb-port: 0=bottom, 1=side, -1=auto
   uint32_t roleOverride;                                              // sm8750-usb-role: 0=auto, 1=device, 2=host
 };
@@ -193,6 +194,7 @@ void readArgs(IOService *provider = nullptr)
   if (gArgs.uor > 2) gArgs.uor = 0;
   gArgs.baldur = detectBaldur(provider) ? 1u : 0u;
   gArgs.baldurPm = bootArg("baldur-usbhost-pm", 1) != 0;
+  gArgs.usbIdleOpt = bootArg("baldur-usb-idle-opt", 1) != 0;
   char portText[16] = {};
   gArgs.usbPort = -1;
   if (PE_parse_boot_arg_str("baldur-usb-port", portText, sizeof portText)) {
@@ -638,7 +640,7 @@ void baldurIdentityAudit(uint32_t off, uint32_t want, uint32_t got, uint32_t mas
 // The eUSB2 repeater on baldur is NXP PTN3222 on I2C5 @ 0x4f (already active from UEFI).
 constexpr uint64_t kBaldurTlmmGpio30 = 0x0f100000ull + 30ull * 0x1000ull;
 uint32_t gBaldurUsbPort = 0;       // 0 = bottom, 1 = side
-uint32_t gBaldurEmptyTicks = 0;
+BaldurUsbDwell gBaldurDwell;
 
 void baldurSetUsbPort(uint32_t side)
 {
@@ -1237,13 +1239,8 @@ namespace {
 
 constexpr const char *kStackGate = "Sm8750UsbHostStack";   // the IOResources gate of the stack's resource personalities
 constexpr int kNubSources = 3;   // source 0: SPI 133 (level); sources 1..2: xHCI interrupters 1 (I/O) & 2 (isoch)
-struct NubSecSrc {
-  IOInterruptAction action;
-  OSObject *target;
-  void *refcon;
-  IOService *nub;
-  volatile bool enabled;
-};
+// Adapted from xqy272-AsterPad 07-usb-drain.patch (BSD-2-Clause-Patent).
+using NubSecSrc = sm8750usbhost::NubSource<IOInterruptAction, OSObject, IOService>;
 struct NubIrq {
   sm8750usbhost::NubSource<IOInterruptAction, OSObject, IOService> src;
   NubSecSrc sec[kNubSources - 1];
@@ -1303,14 +1300,7 @@ void nubDeliverSecondary()
   NubIrq &q = gNubIrq;
   if (__atomic_exchange_n(&q.secServing, 1u, __ATOMIC_ACQUIRE)) return;
   for (int i = 0; i < kNubSources - 1; ++i) {
-    const IOInterruptAction action = q.sec[i].action;
-    OSObject *const target = q.sec[i].target;
-    void *const refcon = q.sec[i].refcon;
-    IOService *const nub = q.sec[i].nub;
-    if (q.sec[i].enabled && action && nub) {
-      sm8750irq::bump(q.secCalls);
-      action(target, refcon, nub, i + 1);
-    }
+    if (q.sec[i].deliver(i + 1)) sm8750irq::bump(q.secCalls);
   }
   __atomic_store_n(&q.secServing, 0u, __ATOMIC_RELEASE);
 }
@@ -1328,7 +1318,7 @@ void nubSecPoll(thread_call_param_t, thread_call_param_t)
 {
   NubIrq &q = gNubIrq;
   if (!__atomic_load_n(&q.secPollActive, __ATOMIC_ACQUIRE)) return;
-  const bool hasSec = q.sec[0].action != nullptr || q.sec[1].action != nullptr;
+  const bool hasSec = q.sec[0].registered() || q.sec[1].registered();
   if (!hasSec && !gArgs.baldur) return;
   sm8750irq::bump(q.secPolls);
   const uint64_t curEntries = q.entries;
@@ -1339,6 +1329,15 @@ void nubSecPoll(thread_call_param_t, thread_call_param_t)
     const uint32_t iman0 = rd32(uintptr_t(q.rtVa) + 0x20u);
     const uint32_t iman1 = rd32(uintptr_t(q.rtVa) + 0x40u);
     const uint32_t iman2 = rd32(uintptr_t(q.rtVa) + 0x60u);
+    // Adapted from xqy272-AsterPad 09-usb-idle.patch (BSD-2-Clause-Patent):
+    // A serviced primary IRQ alone need not extend the 250 ms burst when both sockets remain empty.
+    // Still deliver this poll, and never cut short startup or an existing busy deadline.
+    // Opt-out: baldur-usb-idle-opt=0.
+    if (busy && q.portVa && q.portCount == 2u &&
+        baldurUsbEmptyIrq(gArgs.baldur != 0, q.line.up, q.polled, q.portCount,
+                          rd32(uintptr_t(q.portVa)), rd32(uintptr_t(q.portVa) + 0x10u),
+                          iman0, iman1, iman2, gArgs.usbIdleOpt != 0))
+      busy = false;
     if ((iman1 | iman2) & 1u) busy = true;
     if ((iman0 & 1u) != 0u && q.src.live()) {
       iman0Pending = true;
@@ -1400,15 +1399,19 @@ bool nubQuiesce(bool endSession)
       thread_call_cancel_wait(q.secPollCall);
       thread_call_cancel_wait(q.secPollCall);
     }
-    for (int i = 0; i < kNubSources - 1; ++i) {
-      q.sec[i].enabled = false;
-      q.sec[i].action = nullptr;
-      q.sec[i].target = nullptr;
-      q.sec[i].refcon = nullptr;
-      q.sec[i].nub = nullptr;
+    // A SPI handler can still be returning from source 0. Close each
+    // secondary source before permitting release of this session's nub.
+    (void)q.src.close(nubSleep, 0);
+    for (int i = 0; i < kNubSources - 1; ++i) (void)q.sec[i].close(nubSleep, 0);
+    for (unsigned elapsed = 0; ; ++elapsed) {
+      bool drained = q.src.quiesce(nubSleep, 0);
+      for (int i = 0; i < kNubSources - 1; ++i)
+        if (!q.sec[i].quiesce(nubSleep, 0)) drained = false;
+      if (drained || elapsed == 1000) return drained;
+      nubSleep(1);
     }
   }
-  return endSession ? q.src.close(nubSleep, 1000) : q.src.quiesce(nubSleep, 1000);
+  return q.src.quiesce(nubSleep, 1000);
 }
 
 // Primary interrupt context (ArmCpu's handler, before the EOI): Apple's filter runs here and disables the source until its work
@@ -1487,13 +1490,7 @@ IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInt
   if (source < 0 || source >= kNubSources || !handler) return kIOReturnNoInterrupt;
   if (source != 0) {
     NubSecSrc &s = q.sec[source - 1];
-    if (s.action) return kIOReturnNoResources;
-    s.target = target;
-    s.refcon = refCon;
-    s.nub = this;
-    s.enabled = false;
-    __asm__ volatile("dmb ish" ::: "memory");
-    s.action = handler;
+    if (!s.install(target, handler, refCon, this)) return kIOReturnNoResources;
     sm8750irq::bump(q.secRegs);
     startSecPoll();
     if (q.logged < 12) {
@@ -1537,16 +1534,7 @@ IOReturn Sm8750UsbHostNub::unregisterInterrupt(int source)
   if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
   if (source != 0) {
     NubSecSrc &s = q.sec[source - 1];
-    s.enabled = false;
-    __asm__ volatile("dmb ish" ::: "memory");
-    s.action = nullptr;
-    s.target = nullptr;
-    s.refcon = nullptr;
-    s.nub = nullptr;
-    __asm__ volatile("dmb ish" ::: "memory");
-    for (uint32_t spin = 0; spin < 5000000u && __atomic_load_n(&q.secServing, __ATOMIC_ACQUIRE); ++spin)
-      __asm__ volatile("yield" ::: "memory");
-    return kIOReturnSuccess;
+    return s.remove(this, nubSleep, 1000) ? kIOReturnSuccess : kIOReturnBusy;
   }
   if (q.src.foreign(this)) return kIOReturnSuccess;   // an earlier session's event source, freed late
   lineMask();
@@ -1558,8 +1546,8 @@ IOReturn Sm8750UsbHostNub::enableInterrupt(int source)
   NubIrq &q = gNubIrq;
   if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
   if (source != 0) {
-    q.sec[source - 1].enabled = true;
-    return kIOReturnSuccess;
+    NubSecSrc &s = q.sec[source - 1];
+    return s.enable(this) ? kIOReturnSuccess : s.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
   }
   if (!q.src.enable(this)) return q.src.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
   if (q.polled) q.pollWake.kick();
@@ -1572,7 +1560,7 @@ IOReturn Sm8750UsbHostNub::disableInterrupt(int source)
   NubIrq &q = gNubIrq;
   if (source < 0 || source >= kNubSources) return kIOReturnNoInterrupt;
   if (source != 0) {
-    q.sec[source - 1].enabled = false;
+    q.sec[source - 1].disable(this);
     return kIOReturnSuccess;
   }
   if (q.src.foreign(this)) return kIOReturnSuccess;
@@ -1896,13 +1884,7 @@ void applePmLine(const char *when)
 bool appleUp()
 {
   gNubIrq.src.open();
-  for (int i = 0; i < kNubSources - 1; ++i) {
-    gNubIrq.sec[i].enabled = false;
-    gNubIrq.sec[i].action = nullptr;
-    gNubIrq.sec[i].target = nullptr;
-    gNubIrq.sec[i].refcon = nullptr;
-    gNubIrq.sec[i].nub = nullptr;
-  }
+  for (int i = 0; i < kNubSources - 1; ++i) gNubIrq.sec[i].open();
   gNubIrq.storm.count = 0;
   gNubIrq.storm.start = 0;
   gNubIrq.logged = 0;
@@ -2010,6 +1992,7 @@ void appleWatchBegin(const Xhci &x, AppleWatch &w)
     // Release startup WFI hold immediately if no root port is connected (avoid 1 s delay).
     const bool anyConnected = ((w.last.portsc[0] | w.last.portsc[1]) & kPortCcs) != 0;
     baldurSetWfiHold(anyConnected);
+    gBaldurDwell.begin(anyConnected, nowMs());
   }
   appleLine("+0 s", w.last);
   applePmLine("+0 s");
@@ -2089,12 +2072,8 @@ void appleTick(const Xhci &x, AppleWatch &w)
     const bool anyConnected = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
     baldurSetWfiHold(anyConnected);
     if (gArgs.level != 4 && gArgs.usbPort < 0) {
-      if (anyConnected || baldurGadgetLinkActive()) {
-        gBaldurEmptyTicks = 0;
-      } else if (++gBaldurEmptyTicks >= 15u) {
-        gBaldurEmptyTicks = 0;
+      if (gBaldurDwell.change(anyConnected || baldurGadgetLinkActive(), nowMs()))
         baldurSetUsbPort(gBaldurUsbPort ^ 1u);
-      }
     }
   }
   const AppleState &last = w.last;
@@ -2134,6 +2113,7 @@ void appleTerminate(void *arg, wait_result_t)
   __atomic_store_n(&gAppleTerminated, ok ? 1u : 2u, __ATOMIC_RELEASE);
   gAppleTermWake.kick();
   nub->release();
+  if (ok && gBaldurPmLock) gBaldurPmWake.kick();
 }
 // Apple's driver is stopped with its interrupt still delivered (a device's slots and endpoints are torn down with commands whose
 // completions are events), and the session's delivery is closed after it; an unconfirmed stop closes it too.
@@ -2165,10 +2145,10 @@ bool appleDown(const Xhci &x)
       return closed(false);
     }
     note("usb-a2b nub terminated: Apple stop completed");
-    OSSafeReleaseNULL(gNub);
   }
-  baldurSetWfiHold(false);
   if (!closed(true)) return false;
+  OSSafeReleaseNULL(gNub);
+  baldurSetWfiHold(false);
   OSSafeReleaseNULL(gAppleXhci);
   const StopResult st = xhciStop(gHal, x);
   note("xHCI stop: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
@@ -2209,6 +2189,7 @@ bool baldurSwitchHost(SwitchResult &sw)
 bool baldurStartHardware(SwitchResult &sw, Xhci &x, bool isWake, bool *smmuRestored)
 {
   gHostDeadline = nowMs() + 365ull * 86400ull * 1000ull;
+  if (gNub || gAppleXhci) return false; // never reinitialize over an unfinished session
   if (isWake && !baldurVerifyOrRestoreSmmu(smmuRestored)) return false;
   baldurPrepHostPhy();
   if (!baldurSwitchHost(sw)) return false;
@@ -2253,17 +2234,28 @@ void baldurAppleLoop(Xhci &x, SwitchResult &sw)
     // If an earlier timed-out appleTerminate thread has since completed, finish releasing the old nub.
     if (gNub && __atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) == 1u) {
       IOLockLock(gBaldurPmLock);
-      const bool wasStuck = (gBaldurPm.state == HostPmState::stuck);
+      const bool wasStuck = gBaldurPm.beginLateStop();
       IOLockUnlock(gBaldurPmLock);
       if (wasStuck) {
         note("baldur pm: late nub termination finished; releasing old nub");
+        if (!nubQuiesce(true)) {
+          note("baldur pm: interrupt drain pending, keeping old nub");
+          IOLockLock(gBaldurPmLock);
+          void *ack = gBaldurPm.finishLateStop(false);
+          IOLockUnlock(gBaldurPmLock);
+          if (ack) acknowledgeSleepWakeNotification(ack);
+          gBaldurPmWake.wait(seen, 60000);
+          continue;
+        }
         OSSafeReleaseNULL(gNub);
-        (void)nubQuiesce(true);
         OSSafeReleaseNULL(gAppleXhci);
-        (void)xhciStop(gHal, x);
+        baldurSetWfiHold(false);
+        const StopResult st = xhciStop(gHal, x);
+        if (!st.ok) note("baldur pm: late xHCI stop unconfirmed; keeping host parked");
         IOLockLock(gBaldurPmLock);
-        gBaldurPm.resolveStuck(true);
+        void *ack = gBaldurPm.finishLateStop(st.ok);
         IOLockUnlock(gBaldurPmLock);
+        if (ack) acknowledgeSleepWakeNotification(ack);
       }
     }
     IOLockLock(gBaldurPmLock);
@@ -2289,12 +2281,11 @@ void baldurAppleLoop(Xhci &x, SwitchResult &sw)
     if (step == HostPmStep::restore) {
       const uint64_t t0 = nowMs();
       note("baldur pm: system woke -> restoring SM8850 USB host (SMMU + PHY + DWC3 + %s)", controllerClass());
-      gBaldurEmptyTicks = 0;
       bool smmuRestored = false;
       const bool upOk = baldurStartHardware(sw, x, true, &smmuRestored);
       const uint64_t upMs = nowMs() - t0;
       IOLockLock(gBaldurPmLock);
-      void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored);
+      void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored, gNub != nullptr);
       const uint32_t wakeNo = gBaldurPm.wakes, retriesLeft = gBaldurPm.retriesLeft;
       IOLockUnlock(gBaldurPmLock);
       if (ref) acknowledgeSleepWakeNotification(ref);
@@ -2321,12 +2312,11 @@ void baldurAppleLoop(Xhci &x, SwitchResult &sw)
       if (doRetry) {
         const uint64_t t0 = nowMs();
         note("baldur pm: retrying SM8850 USB host restore");
-        gBaldurEmptyTicks = 0;
         bool smmuRestored = false;
         const bool upOk = baldurStartHardware(sw, x, true, &smmuRestored);
         const uint64_t upMs = nowMs() - t0;
         IOLockLock(gBaldurPmLock);
-        void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored);
+        void *ref = gBaldurPm.finishRestore(upOk, upMs, smmuRestored, gNub != nullptr);
         const uint32_t wakeNo = gBaldurPm.wakes;
         IOLockUnlock(gBaldurPmLock);
         if (ref) acknowledgeSleepWakeNotification(ref);
@@ -2388,11 +2378,11 @@ void hostSession(char *line, size_t size)
     Xhci x;
     const bool upOk = baldurStartHardware(sw, x, false, nullptr);
     IOLockLock(gBaldurPmLock);
-    void *ref = gBaldurPm.finishStart(upOk);
+    void *ref = gBaldurPm.finishStart(upOk, gNub != nullptr);
     const bool wantSleep = gBaldurPm.sleepWanted;
     IOLockUnlock(gBaldurPmLock);
     if (ref) acknowledgeSleepWakeNotification(ref);
-    if (!upOk && !wantSleep) {
+    if (!upOk && !wantSleep && !gNub) {
       publishBaldurPm(gSelfService, "boot-failed", 0, 0);
       snprintf(line, size, "baldur boot start FAILED (%s)", sw.ok ? "xHCI/Apple attach failed" : sw.why);
       return;
@@ -2782,7 +2772,7 @@ bool liveUp(LiveHost &h, uint8_t targetPort = 1u)
     } else if (gArgs.usbPort >= 0) {
       baldurSetUsbPort(uint32_t(gArgs.usbPort));
     }
-    gBaldurEmptyTicks = 0;
+    gBaldurDwell.begin(false, nowMs());
     baldurPrepHostPhy();
     baldurSetWfiHold(true);
   }

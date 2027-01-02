@@ -25,6 +25,48 @@
 
 namespace sm8750usbhost {
 
+// Adapted from xqy272-AsterPad USB stability patches (05-usb-sleep, 06-usb-dwell, 09-usb-idle;
+// BSD-2-Clause-Patent): elapsed-time dual-port dwell, idle IRQ rearm suppression, and nub ownership.
+//
+// Both USB-C sockets share a controller. Kicks and custom polling periods must
+// not shorten the 15 second link-training budget for a newly selected socket.
+struct BaldurUsbDwell {
+  static constexpr uint64_t kDwellMs = 15000;
+  bool timing = false;
+  uint64_t emptyAt = 0;
+
+  void begin(bool connected, uint64_t now)
+  {
+    timing = !connected;
+    emptyAt = now;
+  }
+  bool change(bool connected, uint64_t now)
+  {
+    if (connected || !timing || now < emptyAt) {
+      begin(connected, now);
+      return false;
+    }
+    if (now - emptyAt < kDwellMs) return false;
+    emptyAt = now;
+    return true;
+  }
+};
+
+// R23 on TB323FU: both empty, powered ports report RxDetect (0x0e0002a0), no changes,
+// speed or reset, and all three interrupters report enabled/not pending (IMAN == 2).
+// Preserve the existing fast path on any other state, including fallback polling or
+// when opted out via boot-arg baldur-usb-idle-opt=0.
+inline bool baldurUsbEmptyIrq(bool board, bool line, bool fallback,
+                              uint32_t count, uint32_t first, uint32_t second,
+                              uint32_t iman0, uint32_t iman1, uint32_t iman2,
+                              bool optEnabled = true)
+{
+  constexpr uint32_t kEmptyPortSc = 0x0e0002a0u;
+  return optEnabled && board && line && !fallback && count == 2u &&
+         first == kEmptyPortSc && second == kEmptyPortSc &&
+         iman0 == 2u && iman1 == 2u && iman2 == 2u;
+}
+
 enum class HostPmState : uint8_t {
   idle = 0,     // before initial bring-up (e.g. boot delay)
   starting = 1, // initial bring-up in progress
@@ -78,12 +120,14 @@ struct BaldurHostSleep {
   uint32_t retriesLeft = 0;
   uint64_t lastDownMs = 0, lastUpMs = 0;
   bool lastSmmuRestored = false;
+  bool lateRetry = false; // a failed restore still owns its nub: preserve the remaining retry budget
 
   // Called under lock from IOPMrootDomain's sleep/wake interest callback on kIOMessageSystemWillSleep.
   HostPmCallbackAction onWillSleep(void *powerRef)
   {
     HostPmCallbackAction a;
     sleepWanted = true;
+    lateRetry = false;
     if (state == HostPmState::idle || state == HostPmState::asleep || state == HostPmState::stuck) {
       a.kickWorker = (state == HostPmState::idle);
       return a;
@@ -123,7 +167,7 @@ struct BaldurHostSleep {
 
   // Called under lock by worker after initial boot bring-up.
   // Returns a powerRef to acknowledge immediately outside lock, if any.
-  void *finishStart(bool ok)
+  void *finishStart(bool ok, bool nubHeld = false)
   {
     if (ok) {
       state = HostPmState::running;
@@ -135,7 +179,7 @@ struct BaldurHostSleep {
       // sleepWanted arrived during initial start: keep pendingRef for immediate teardown step.
       return nullptr;
     }
-    state = sleepWanted ? HostPmState::asleep : HostPmState::stuck;
+    state = sleepWanted && !nubHeld ? HostPmState::asleep : HostPmState::stuck;
     void *ref = pendingRef;
     pendingRef = nullptr;
     return ref;
@@ -194,7 +238,7 @@ struct BaldurHostSleep {
   }
 
   // Called under lock by worker after wake restore (SMMU + PHY + DWC3 + appleUp) completes.
-  void *finishRestore(bool ok, uint64_t elapsedMs, bool smmuRestored)
+  void *finishRestore(bool ok, uint64_t elapsedMs, bool smmuRestored, bool nubHeld = false)
   {
     ++wakes;
     lastUpMs = elapsedMs;
@@ -212,6 +256,15 @@ struct BaldurHostSleep {
       return nullptr;
     }
     ++restoreFail;
+    // A failed appleUp() can leave appleTerminate() in flight after the 5 s wait.
+    // Block both the retry timer and the wake path until that exact nub is gone.
+    if (nubHeld) {
+      state = HostPmState::stuck;
+      lateRetry = !sleepWanted;
+      void *ref = pendingRef;
+      pendingRef = nullptr;
+      return ref;
+    }
     if (sleepWanted) {
       retriesLeft = 0;
       state = HostPmState::asleep;
@@ -234,11 +287,29 @@ struct BaldurHostSleep {
     return false;
   }
 
+  // Reserve a teardown interval so a sleep request during late cleanup gets an ACK.
+  bool beginLateStop()
+  {
+    if (state != HostPmState::stuck || sleepWanted) return false;
+    state = HostPmState::sleeping;
+    return true;
+  }
+
+  void *finishLateStop(bool ok)
+  {
+    state = HostPmState::stuck;
+    if (ok) resolveStuck(true);
+    void *ref = pendingRef;
+    pendingRef = nullptr;
+    return ref;
+  }
+
   // If a previously timed-out nub termination finished while asleep, allow recovery on wake.
   bool resolveStuck(bool nubGone)
   {
     if (state == HostPmState::stuck && nubGone) {
-      state = HostPmState::asleep;
+      state = lateRetry && !sleepWanted ? HostPmState::retry : HostPmState::asleep;
+      lateRetry = false;
       return true;
     }
     return false;

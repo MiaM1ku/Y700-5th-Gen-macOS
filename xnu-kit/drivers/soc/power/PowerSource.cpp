@@ -52,6 +52,22 @@ class AppleSmartBattery : public IOPMPowerSource {
         OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
         if (n) { dict->setObject(name, n); n->release(); }
     }
+    static bool notChargingReasonEnabled() {
+        uint32_t enabled = 1;
+        if (PE_parse_boot_argn("baldur-power-not-charging-reason", &enabled, sizeof(enabled)))
+            return enabled != 0;
+        return true;
+    }
+    void publishNotChargingReason(uint32_t reason, bool charging) {
+        number("NotChargingReason", (int64_t)reason);
+        // macOS 27.3 powerd BatteryChargingStateManager reads ChargerData["NotChargingReason"] (64-bit).
+        if (OSDictionary *charger = OSDictionary::withCapacity(2)) {
+            telemetryNumber(charger, "NotChargingReason", (int64_t)reason);
+            charger->setObject("IsCharging", charging ? kOSBooleanTrue : kOSBooleanFalse);
+            property("ChargerData", charger);
+            charger->release();
+        }
+    }
 public:
     void free() override {
         OSSafeReleaseNULL(bank);
@@ -161,6 +177,8 @@ public:
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
             || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
         setIsCharging(charging);
+        const auto ncr = baldurpower::evaluateNotChargingReason(b, p, view, notChargingReasonEnabled());
+        if (ncr.publish) publishNotChargingReason(ncr.reason, charging);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
         OSString *device = OSString::withCString(isBaldur ? "baldur-battmgr" : "oplus-battmgr");
@@ -246,6 +264,7 @@ public:
     void stale() {
         reserveState = {};
         property("TelemetryValid", kOSBooleanFalse);
+        if (notChargingReasonEnabled()) publishNotChargingReason(baldurpower::kNotChargingReasonNone, false);
         adapter({});
         powerTelemetry({});
         updateStatus();

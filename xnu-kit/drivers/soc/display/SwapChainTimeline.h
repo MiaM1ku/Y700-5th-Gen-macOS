@@ -21,6 +21,14 @@ constexpr uint32_t kSwapWaitForVblank = 1u << 3;
 // The caller's timeout is in ms and 0 sets no deadline: IOMobileFramebufferLegacy::swap_wait_gated (27.3, 0xfffffe000ac27bb4),
 // clock_interval_to_deadline(timeout, kMillisecondScale).
 constexpr uint64_t kNsPerMs = 1000000ULL;
+// Safety ceiling for unbounded VBlank-only waits (mode > kSwapWaitPowerOff, targetSwapID == 0, timeoutMs == 0)
+// so a display-disable transition never stalls WindowServer / baldur-osk for 4-5 s waiting on a dark panel.
+// Opt-out via setBoundUnboundedWait(false) (boot-arg baldur-swap-wait-bound=0).
+// Companion post-PR-#111 hook for NativeGopDisplay.cpp (3 lines, intentionally deferred while PR #111 owns it):
+//   1. start():     fSwapTimeline.setBoundUnboundedWait(bootArg("baldur-swap-wait-bound", 1) != 0);
+//   2. displayOff:  fSwapTimeline.abortAllPending(); thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+//   3. swap_wait(): if (!deadlineAbs && decision.waitBudgetNs) clock_interval_to_deadline(decision.waitBudgetNs, 1, &deadlineAbs);
+constexpr uint64_t kDefaultMaxBlockBudgetNs = 2000ULL * kNsPerMs;
 
 constexpr bool isPowerWaitOption(uint32_t options)
 {
@@ -64,13 +72,53 @@ struct SwapChainTimeline {
     unsigned outstandingCount = 0;
     uint64_t evicted = 0;      // outstanding swaps forgotten to make room
     uint64_t reconciled = 0;   // outstanding swaps an idle pipeline finished without their own completion
+    uint64_t aborted = 0;      // outstanding swaps cancelled by abortAllPending() during display disable/teardown
     uint64_t vblankCount = 0;
     uint64_t lastVblankTimestampNs = 0;
     bool hasSubmitted = false;
+    bool displayQuiescing = false;
+    bool boundUnboundedVblankWait = true;
+    uint64_t maxBlockBudgetNs = kDefaultMaxBlockBudgetNs;
 
     constexpr void reset()
     {
+        const bool keepBound = boundUnboundedVblankWait;
+        const uint64_t keepBudget = maxBlockBudgetNs;
         *this = SwapChainTimeline{};
+        boundUnboundedVblankWait = keepBound;
+        maxBlockBudgetNs = keepBudget;
+    }
+
+    constexpr bool isDisplayQuiescing() const { return displayQuiescing; }
+
+    constexpr void setDisplayQuiescing(bool quiescing) { displayQuiescing = quiescing; }
+
+    constexpr void setBoundUnboundedWait(bool enabled, uint64_t budgetNs = kDefaultMaxBlockBudgetNs)
+    {
+        boundUnboundedVblankWait = enabled;
+        maxBlockBudgetNs = (budgetNs != 0ULL) ? budgetNs : kDefaultMaxBlockBudgetNs;
+    }
+
+    // Cancel all in-flight swaps and mark the timeline quiescing during display power-off/teardown.
+    // Returns the number of outstanding swaps aborted.
+    constexpr uint32_t abortAllPending()
+    {
+        displayQuiescing = true;
+        const uint32_t count = outstandingCount;
+        aborted += count;
+        for (uint32_t &id : outstanding)
+            id = 0;
+        outstandingCount = 0;
+        return count;
+    }
+
+    constexpr uint64_t computeBoundedWaitBudgetNs(uint32_t timeoutMs, bool applyBound = true) const
+    {
+        if (timeoutMs != 0u)
+            return computeWaitBudgetNs(timeoutMs);
+        if (applyBound && boundUnboundedVblankWait)
+            return maxBlockBudgetNs != 0ULL ? maxBlockBudgetNs : kDefaultMaxBlockBudgetNs;
+        return 0ULL;
     }
 
     constexpr bool isOutstanding(uint32_t swapID) const
@@ -185,6 +233,11 @@ private:
             return out;
         }
 
+        if (displayQuiescing && boundUnboundedVblankWait) {
+            out.verdict = WaitVerdict::CompleteNow;
+            return out;
+        }
+
         const bool nonBlocking = (options & kSwapWaitNonBlocking) != 0;
         const uint32_t mode = options & kSwapWaitModeMask;
 
@@ -220,7 +273,7 @@ private:
                 return out;
             }
             out.verdict = WaitVerdict::BlockForRetirement;
-            out.waitBudgetNs = computeWaitBudgetNs(timeoutMs);
+            out.waitBudgetNs = computeBoundedWaitBudgetNs(timeoutMs, /*applyBound=*/true);
             return out;
         }
 
@@ -234,7 +287,7 @@ private:
                 return out;
             }
             out.verdict = WaitVerdict::BlockForRetirement;
-            out.waitBudgetNs = computeWaitBudgetNs(timeoutMs);
+            out.waitBudgetNs = computeBoundedWaitBudgetNs(timeoutMs, /*applyBound=*/true);
             return out;
         }
 

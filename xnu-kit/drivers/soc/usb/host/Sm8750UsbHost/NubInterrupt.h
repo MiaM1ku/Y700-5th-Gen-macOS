@@ -50,11 +50,17 @@ template <class Action, class Target, class Nub> struct NubSource {
     return true;
   }
   // Delivery off; true once nothing is in flight (waitMs(1) between looks, at most budgetMs of them).
+  // Adapted from xqy272-AsterPad 08-usb-quiesce.patch (BSD-2-Clause-Patent).
   template <class Sleep> bool quiesce(Sleep waitMs, unsigned budgetMs)
   {
     __atomic_store_n(&enabled, 0u, __ATOMIC_SEQ_CST);
-    for (unsigned i = 0; i < budgetMs && __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST); ++i) waitMs(1);
-    return __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) == 0;
+    // The first zero after disabling is sufficient. Later entrants cannot call the handler.
+    for (;;) {
+      if (!__atomic_load_n(&inFlight, __ATOMIC_SEQ_CST)) return true;
+      if (!budgetMs) return false;
+      --budgetMs;
+      waitMs(1);
+    }
   }
   // unregisterInterrupt. The handler goes in any case (its event source frees itself whatever this returns, and a handler left
   // behind would refuse the next registration); false: a delivery was still in flight when the budget ran out.
@@ -86,12 +92,12 @@ template <class Action, class Target, class Nub> struct NubSource {
     __atomic_store_n(&enabled, 0u, __ATOMIC_SEQ_CST);
   }
   // One delivery (primary interrupt context or the poll thread with interrupts off). True: the handler ran.
-  bool deliver()
+  bool deliver(int source = 0)
   {
     __atomic_add_fetch(&inFlight, 1u, __ATOMIC_SEQ_CST);
     const Action a = live() ? __atomic_load_n(&action, __ATOMIC_ACQUIRE) : nullptr;
     if (a) {
-      a(target, refCon, nub, 0);
+      a(target, refCon, nub, source);
       __atomic_add_fetch(&delivered, 1, __ATOMIC_RELAXED);
     }
     __atomic_sub_fetch(&inFlight, 1u, __ATOMIC_SEQ_CST);

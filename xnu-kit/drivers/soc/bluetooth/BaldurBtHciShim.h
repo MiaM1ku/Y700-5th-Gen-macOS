@@ -40,6 +40,14 @@ struct BaldurBtHciShim {
   static constexpr size_t kMaxLeHandles = 32;
   // macOS 27.3 bluetoothd Broadcom/SRS vendor parser accepts 0xb8 (BCM_4388C2) in 0xfc79/0xfc5a/0xfdd0 replies.
   static constexpr uint8_t kBcm4388C2ChipId = 0xb8;
+  // Bluetooth Core Spec Vol 4 Part E 7.8.18 / 7.8.31 LE connection parameter bounds (1.25 ms interval, 10 ms timeout).
+  // Adapted from K1ym-wuji-macos qca-bluetooth 0002-pr14-ble-le-conn-param-clamp.patch (BSD-2-Clause-Patent).
+  static constexpr uint16_t kLeConnIntervalMin = 0x0006u;             // 7.5 ms
+  static constexpr uint16_t kLeConnIntervalMax = 0x0C80u;             // 4000 ms
+  static constexpr uint16_t kLeConnLatencyMax = 0x01F3u;              // 499
+  static constexpr uint16_t kLeConnTimeoutMin = 0x000Au;              // 100 ms
+  static constexpr uint16_t kLeConnTimeoutMax = 0x0C80u;              // 32000 ms
+  static constexpr uint16_t kDefaultLeConnParamMinInterval = 0x000Cu; // 15 ms (macOS host minimum)
 
   uint8_t txBuf[kTxBufBytes] = {};
   size_t txHave = 0;
@@ -111,6 +119,20 @@ struct BaldurBtHciShim {
   uint8_t lastVscSub1 = 0, lastVscSub2 = 0, lastVscPlen = 0, lastVscStatus = 0;
   uint64_t leAclPbFixed = 0;
   uint64_t leReadySynth = 0;
+  // Board-configured stability policies (outlive resetSession / resetController):
+  //   vscFce9Ack: ACK 0xfce9 (BD_VSC_LE_META_REMV_MULTIPLE_DUPLICATE_ENTRIE_ADV_MATCHING_RULE) with status 0x00
+  //               preserving sub-opcode echo bytes (configured by baldur-bt-vsc-fce9, default 1 in Sm8750Bluetooth).
+  //   leConnParamMinInterval: floor for 0x3E/0x06 HCI_LE_Remote_Connection_Parameter_Request in 1.25 ms units
+  //                           (configured by baldur-bt-ble-clamp, default 1 -> 12 = 15 ms in Sm8750Bluetooth).
+  bool vscFce9Ack = false;
+  uint64_t vscFce9Acked = 0;
+  uint16_t leConnParamMinInterval = 0;
+  uint64_t leConnParamClamps = 0;
+  uint8_t leConnHold[14] = {};
+  size_t leConnHoldLen = 0;
+  uint8_t leConnFlush[14] = {};
+  size_t leConnFlushPos = 0;
+  size_t leConnFlushLen = 0;
 
   // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01), BCM 0xfe29,
   // and standard Legacy LE commands (0x200b/0x200c/0x200d) into BT 5.0 Extended LE commands
@@ -166,6 +188,8 @@ struct BaldurBtHciShim {
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
     for (size_t i = bcmAdvFlushPos; i < bcmAdvFlushLen; ++i) (void)filterRxByte(rxFramer, bcmAdvFlush[i]);
     for (size_t i = 0; i < bcmAdvHoldLen; ++i) (void)filterRxByte(rxFramer, bcmAdvHold[i]);
+    for (size_t i = leConnFlushPos; i < leConnFlushLen; ++i) (void)filterRxByte(rxFramer, leConnFlush[i]);
+    for (size_t i = 0; i < leConnHoldLen; ++i) (void)filterRxByte(rxFramer, leConnHold[i]);
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -192,6 +216,9 @@ struct BaldurBtHciShim {
     pendingSetRandCount = 0;
     pendingRemoveHead = 0;
     pendingRemoveCount = 0;
+    leConnHoldLen = 0;
+    leConnFlushPos = 0;
+    leConnFlushLen = 0;
   }
 
   void resetControllerState()
@@ -233,6 +260,72 @@ struct BaldurBtHciShim {
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    leConnHoldLen = 0;
+    leConnFlushPos = 0;
+    leConnFlushLen = 0;
+  }
+
+  void setVscFce9Ack(bool enabled) { vscFce9Ack = enabled; }
+
+  static uint16_t sanitizeLeIntervalFloor(uint16_t minInterval)
+  {
+    if (minInterval && minInterval < kLeConnIntervalMin) return kLeConnIntervalMin;
+    if (minInterval > kLeConnIntervalMax) return kLeConnIntervalMax;
+    return minInterval;
+  }
+
+  // Decode boot-arg baldur-bt-ble-clamp: 0 disables, 1 selects the safe default 15 ms floor (12),
+  // and values >= 2 are clamped into Core Spec bounds [0x0006..0x0C80].
+  static uint16_t parseBleClampBootArg(uint32_t raw)
+  {
+    if (raw == 0u) return 0u;
+    if (raw == 1u) return kDefaultLeConnParamMinInterval;
+    if (raw > kLeConnIntervalMax) return kLeConnIntervalMax;
+    return sanitizeLeIntervalFloor(uint16_t(raw));
+  }
+
+  void setLeConnParamMinInterval(uint16_t minInterval)
+  {
+    leConnParamMinInterval = sanitizeLeIntervalFloor(minInterval);
+  }
+
+  // Pure helper on the H4-stripped 13-byte HCI_LE_Remote_Connection_Parameter_Request:
+  //   [0x3E, 0x0B, 0x06, handle(2), Interval_Min(2), Interval_Max(2), Max_Latency(2), Timeout(2)].
+  // Raises Interval_Min to minInterval (and Interval_Max with it) while preserving Vol 4 Part E 7.8.31:
+  //   4 * Timeout > (1 + Max_Latency) * Interval_Max.
+  // Malformed requests are left untouched. Returns true only when bytes were rewritten.
+  static bool clampLeRemoteConnParamReq(uint8_t *evt, size_t len, uint16_t minInterval)
+  {
+    minInterval = sanitizeLeIntervalFloor(minInterval);
+    if (!evt || !minInterval || len != 13u || evt[0] != 0x3eu || evt[1] != 0x0bu || evt[2] != 0x06u)
+      return false;
+    uint32_t ivlMin = uint32_t(evt[5]) | (uint32_t(evt[6]) << 8);
+    uint32_t ivlMax = uint32_t(evt[7]) | (uint32_t(evt[8]) << 8);
+    uint32_t latency = uint32_t(evt[9]) | (uint32_t(evt[10]) << 8);
+    uint32_t timeout = uint32_t(evt[11]) | (uint32_t(evt[12]) << 8);
+    if (ivlMin < kLeConnIntervalMin || ivlMax < ivlMin || ivlMax > kLeConnIntervalMax ||
+        latency > kLeConnLatencyMax || timeout < kLeConnTimeoutMin || timeout > kLeConnTimeoutMax)
+      return false;
+    if (ivlMin >= minInterval) return false;
+    ivlMin = minInterval;
+    if (ivlMax < ivlMin) ivlMax = ivlMin;
+    if (4u * timeout <= (1u + latency) * ivlMax) {
+      timeout = ((1u + latency) * ivlMax) / 4u + 1u;
+      if (timeout < kLeConnTimeoutMin) timeout = kLeConnTimeoutMin;
+      if (timeout > kLeConnTimeoutMax) {
+        timeout = kLeConnTimeoutMax;
+        latency = (4u * kLeConnTimeoutMax - 1u) / ivlMax - 1u;
+      }
+    }
+    evt[5] = uint8_t(ivlMin & 0xffu);
+    evt[6] = uint8_t((ivlMin >> 8) & 0xffu);
+    evt[7] = uint8_t(ivlMax & 0xffu);
+    evt[8] = uint8_t((ivlMax >> 8) & 0xffu);
+    evt[9] = uint8_t(latency & 0xffu);
+    evt[10] = uint8_t((latency >> 8) & 0xffu);
+    evt[11] = uint8_t(timeout & 0xffu);
+    evt[12] = uint8_t((timeout >> 8) & 0xffu);
+    return true;
   }
 
   void resetController()
@@ -292,7 +385,7 @@ struct BaldurBtHciShim {
   bool hasTxWork() const { return txReady || synthTxLen != 0; }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || bcmAdvFlushLen != 0 ||
+    return scanFlushLen != 0 || advRandFlushLen != 0 || bcmAdvFlushLen != 0 || leConnFlushLen != 0 ||
            (rxLen != 0 && rxFramer.pos == 0);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
@@ -1281,11 +1374,32 @@ struct BaldurBtHciShim {
   }
 
   template <class Deliver>
+  bool flushLeConnHeld(Deliver &&deliver)
+  {
+    while (leConnFlushPos < leConnFlushLen) {
+      uint8_t tmp[14];
+      const size_t rem = leConnFlushLen - leConnFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, leConnFlush[leConnFlushPos + i]);
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, leConnFlush[leConnFlushPos + i], this);
+      leConnFlushPos += took;
+      if (took < rem) return false;
+    }
+    leConnFlushPos = 0;
+    leConnFlushLen = 0;
+    return true;
+  }
+
+  template <class Deliver>
   bool drainHeldRx(Deliver &&deliver)
   {
     if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
     if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
     if (bcmAdvFlushPos < bcmAdvFlushLen && !flushBcmAdvHeld(deliver)) return false;
+    if (leConnFlushPos < leConnFlushLen && !flushLeConnHeld(deliver)) return false;
     return true;
   }
 
@@ -1296,7 +1410,9 @@ struct BaldurBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 && bcmAdvHoldLen == 0) break;
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 &&
+          bcmAdvHoldLen == 0 && leConnHoldLen == 0)
+        break;
 
       if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
@@ -1467,6 +1583,35 @@ struct BaldurBtHciShim {
         continue;
       }
 
+      if (leConnParamMinInterval != 0u && rxFramer.pos == 0 &&
+          (leConnHoldLen > 0 || p[totalAccepted] == 0x04u)) {
+        const uint8_t b = p[totalAccepted++];
+        leConnHold[leConnHoldLen++] = b;
+        bool mismatch = false;
+        if (leConnHoldLen == 2u && leConnHold[1] != 0x3eu) {
+          mismatch = true;
+        } else if (leConnHoldLen == 3u && leConnHold[2] != 0x0bu) {
+          mismatch = true;
+        } else if (leConnHoldLen == 4u && leConnHold[3] != 0x06u) {
+          mismatch = true;
+        }
+        if (mismatch) {
+          for (size_t i = 0; i < leConnHoldLen; ++i) leConnFlush[i] = leConnHold[i];
+          leConnFlushPos = 0;
+          leConnFlushLen = leConnHoldLen;
+          leConnHoldLen = 0;
+          if (!flushLeConnHeld(deliver)) break;
+        } else if (leConnHoldLen == 14u) {
+          if (clampLeRemoteConnParamReq(leConnHold + 1, 13u, leConnParamMinInterval)) ++leConnParamClamps;
+          for (size_t i = 0; i < 14u; ++i) leConnFlush[i] = leConnHold[i];
+          leConnFlushPos = 0;
+          leConnFlushLen = 14u;
+          leConnHoldLen = 0;
+          if (!flushLeConnHeld(deliver)) break;
+        }
+        continue;
+      }
+
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -1478,7 +1623,8 @@ struct BaldurBtHciShim {
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0) ||
-            (bcmAdvTrans != BcmAdvTrans::Idle && trial.pos == 0)) {
+            (bcmAdvTrans != BcmAdvTrans::Idle && trial.pos == 0) ||
+            (leConnParamMinInterval != 0u && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
@@ -1588,6 +1734,19 @@ struct BaldurBtHciShim {
       ev[7] = plen >= 1u ? params[0] : 0x00u;
       evLen = 16u;
       break;
+    case 0xfce9u:  // Broadcom BD_VSC_LE_META_REMV_MULTIPLE_DUPLICATE_ENTRIE_ADV_MATCHING_RULE / adv filter VSC
+      if (vscFce9Ack) {
+        // Return Command Complete status 0x00 while echoing the sub-opcode bytes expected by
+        // _SRS_SubOpcodeChecker / _BCM_ByteStreamEventParser (eliminates 486x Stack.VSC status 701).
+        ev[2] = 6u;
+        ev[6] = 0x00u;
+        ev[7] = plen > 0u ? params[0] : 0u;
+        ev[8] = plen > 1u ? params[1] : 0u;
+        evLen = 9u;
+      } else {
+        unknownVsc(params, plen, ev, evLen);
+      }
+      break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
         // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
@@ -1609,6 +1768,7 @@ struct BaldurBtHciShim {
       break;
     }
     if (!enqueueRx(ev, evLen)) return false;
+    if (opcode == 0xfce9u && ev[6] == 0x00u) ++vscFce9Acked;
     lastVscOp = opcode;
     lastVscSub1 = plen >= 1u ? params[0] : 0u;
     lastVscSub2 = plen >= 2u ? params[1] : 0u;
@@ -1811,6 +1971,52 @@ struct BaldurBtHciShim {
     txNeed = 0;
     txReady = false;
   }
+};
+
+// Portable shutdown teardown state machine for Sm8750Bluetooth::systemWillShutdown() and stop().
+// Coordinates H4 endpoint closure, radio hardware teardown, worker exit, and lock-free synchronous
+// termination of fRadio so IOUserBluetoothSerialDriver exits cleanly instead of stalling shutdown.
+struct BaldurBtShutdownState {
+  bool shutdownCleanEnabled = true;  // boot-arg baldur-bt-shutdown-clean (default 1; 0 = legacy quiesce only)
+  bool shutdownStarted = false;
+  bool transportClosed = false;
+  bool radioTeardownRequested = false;
+  bool radioTerminated = false;
+  bool workerStopRequested = false;
+  uint32_t shutdownCalls = 0;
+
+  struct Plan {
+    bool runQuiesce = false;
+    bool closeTransport = false;
+    bool stopWorker = false;
+    bool detachAndTerminateRadio = false;
+  };
+
+  Plan onSystemWillShutdown(bool hasLock, bool hasRadio)
+  {
+    ++shutdownCalls;
+    Plan p{};
+    if (!hasLock) return p;
+    if (!shutdownCleanEnabled) {
+      p.runQuiesce = true;
+      return p;
+    }
+    if (shutdownStarted) return p;
+    shutdownStarted = true;
+    p.runQuiesce = true;
+    p.closeTransport = !transportClosed;
+    p.stopWorker = !workerStopRequested;
+    p.detachAndTerminateRadio = hasRadio && !radioTerminated;
+    if (p.closeTransport) transportClosed = true;
+    if (p.stopWorker) workerStopRequested = true;
+    if (p.detachAndTerminateRadio) radioTeardownRequested = true;
+    return p;
+  }
+
+  void noteWorkerStopRequested() { workerStopRequested = true; }
+  void noteRadioTerminated() { radioTerminated = true; }
+  bool allowRadioPublish() const { return !shutdownStarted && !workerStopRequested; }
+  bool allowWakeOrPowerOn() const { return !shutdownStarted && !workerStopRequested; }
 };
 
 }  // namespace sm8750bt
