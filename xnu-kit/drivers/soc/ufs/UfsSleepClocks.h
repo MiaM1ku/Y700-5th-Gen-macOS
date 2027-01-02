@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8750 UFS sleep clock gating and optional GDSC collapse for NativeUfs.
-// Hardware spec (facts only): Linux gcc-sm8750.c, clk-branch.c, gdsc.c, tcsrcc-sm8750.c,
+// Hardware spec (facts only): Linux gcc-sm8750.c, clk-branch.c, gdsc.c, tcsrcc-kaanapali.c,
 // ufs-qcom.c, and sm8750.dtsi at commit 658c139dd9f3f51acd019545febb65f7a7956be2.
 #ifndef NATIVE_UFS_SLEEP_CLOCKS_H
 #define NATIVE_UFS_SLEEP_CLOCKS_H
@@ -127,7 +127,7 @@ inline bool ungate (const Io &io, State &st, const char **why)
   if (st.tcsrGated) {
     if (io.hasTcsr && io.tcsrRead && io.tcsrWrite) {
       io.tcsrWrite (io.ctx, io.tcsrRead (io.ctx) | kCbcrEnable);
-      // drivers/clk/qcom/tcsrcc-sm8750.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
+      // drivers/clk/qcom/tcsrcc-kaanapali.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
       io.delayUs (io.ctx, kBranchDelayUs);
     }
     st.tcsrGated = false;
@@ -162,7 +162,7 @@ inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
   if (collapseGdsc) {
     if (io.hasTcsr && io.tcsrRead && io.tcsrWrite && (io.tcsrRead (io.ctx) & kCbcrEnable)) {
       io.tcsrWrite (io.ctx, io.tcsrRead (io.ctx) & ~kCbcrEnable);
-      // drivers/clk/qcom/tcsrcc-sm8750.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
+      // drivers/clk/qcom/tcsrcc-kaanapali.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
       io.delayUs (io.ctx, kBranchDelayUs);
       st.tcsrGated = true;
     }

@@ -123,9 +123,16 @@ struct MockHw {
     }
   }
 
-  uint32_t readTcsr () const { return tcsrReg; }
+  // The SM8850's TCSR answers at tcsr_ufs_clkref_en only (TCSR 0x01fc0000 + tcsrcc-kaanapali.c 0x15054).
+  static void decodeTcsr () { assert (TCSR_UFS_CLKREF_PAGE + TCSR_UFS_CLKREF_OFF == 0x01fc0000ULL + 0x15054ULL); }
+  uint32_t readTcsr () const
+  {
+    decodeTcsr ();
+    return tcsrReg;
+  }
   void writeTcsr (uint32_t v)
   {
+    decodeTcsr ();
     ops.push_back ({ (v & kCbcrEnable) ? OpKind::TcsrOn : OpKind::TcsrOff, TCSR_UFS_CLKREF_OFF, v });
     tcsrReg = v;
   }

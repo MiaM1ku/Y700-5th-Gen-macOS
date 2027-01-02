@@ -30,9 +30,9 @@
 
 #define GCC_UFS_BRANCH_ENABLE_BIT     0x1U
 
-// SM8750 tcsrcc tcsr_ufs_clkref_en (sm8750.dtsi + tcsrcc-sm8750.c): 4 KiB page frame 0xf205 + offset 0x008.
-#define TCSR_UFS_CLKREF_PAGE          (0xf205ULL << 12)
-#define TCSR_UFS_CLKREF_OFF           0x008U
+// SM8850 tcsr_ufs_clkref_en (tcsrcc-kaanapali.c 0x15054; baldur live DT clock-controller@1fd5044): 0x01fd5054.
+#define TCSR_UFS_CLKREF_PAGE          0x01fd5000ULL
+#define TCSR_UFS_CLKREF_OFF           0x054U
 
 // The reset and RPMh/TCSR/QMP-PHY programming are not represented here: their
 // semantics are not qualified and NativeUfs must not write them speculatively.
