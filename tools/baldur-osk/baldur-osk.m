@@ -731,6 +731,7 @@ int main(int argc, const char *argv[]) {
 #import "BaldurTrackpadOverlay.h"
 #import "BaldurLockScreen.h"
 #import "BaldurOskSettings.h"
+#import "BaldurUpdateClient.h"
 #import "BaldurControlCenter.h"
 #import "touchkeys/BaldurKeys.h"
 #import "touchkeys/BaldurKeyBoard.h"
@@ -1400,6 +1401,8 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BaldurOskSettingsController *_oskSettings;
     BaldurControlCenterController *_controlCenter;
     BaldurTrackpadOverlayController *_trackpadOverlay;
+    NSDictionary *_cachedUpdateStatus;
+    BOOL _updateFetchInFlight;
 
     NSPanel *_pillPanel;
     NSVisualEffectView *_pillGlass;
@@ -1613,6 +1616,25 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
     st.bypassLimitPct = bpLim;
     st.bypassChargeHeld = bpHeld;
     st.bypassExternalPower = bpExt;
+
+    NSDictionary *upd = _cachedUpdateStatus;
+    if (upd) {
+        st.updateDaemonReachable = YES;
+        st.updateState = [upd[@"state"] isKindOfClass:[NSString class]] ? upd[@"state"] : @"idle";
+        st.updateVersion = [upd[@"version"] isKindOfClass:[NSString class]] ? upd[@"version"] : @"unknown";
+        st.updateLatestVersion = [upd[@"latest"] isKindOfClass:[NSString class]] ? upd[@"latest"] : @"";
+        st.updateMessage = [upd[@"msg"] isKindOfClass:[NSString class]] ? upd[@"msg"] : @"";
+        st.updateError = [upd[@"error"] isKindOfClass:[NSString class]] ? upd[@"error"] : @"";
+        st.updateRamGb = [upd[@"ram_gb"] intValue];
+        st.updatePercent = [upd[@"percent"] intValue];
+        st.updateHasPrev = [upd[@"has_prev"] boolValue];
+        st.updateHasUpdate = [upd[@"has_update"] boolValue];
+        st.updateRebootRequired = [upd[@"reboot_required"] boolValue];
+        st.updateInCommit = [upd[@"in_commit"] boolValue];
+    } else {
+        st.updateDaemonReachable = NO;
+        st.updateState = @"idle";
+    }
     return st;
 }
 
@@ -1627,7 +1649,11 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
     if (_lockScreen.locked) return;
     _rotLocked = [self readRotationLockedPref];
     _lastRotDeg = baldurCurrentDisplayRotationDeg();
-    [_controlCenter toggleFromStatusItem:_statusItem withState:[self snapshotControlCenterState]];
+    BaldurControlCenterState *ccSt = [self snapshotControlCenterState];
+    [_controlCenter toggleFromStatusItem:_statusItem withState:ccSt];
+    if (_controlCenter.visible) {
+        [self fetchUpdateStatusAsyncAndPoll:YES];
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2503,6 +2529,134 @@ static BOOL baldurRestartMenuEnabled(void) {
     BOOL enabled = state && CFEqual(state, CFSTR("enabled"));
     if (state) CFRelease(state);
     return enabled;
+}
+
+- (void)fetchUpdateStatusAsyncAndPoll:(BOOL)continuePolling {
+    if (_updateFetchInFlight) return;
+    _updateFetchInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *upd = baldurUpdateSendRequest(@"status", nil, NO);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BaldurOskApp *s = weakSelf;
+            if (!s) return;
+            s->_updateFetchInFlight = NO;
+            s->_cachedUpdateStatus = upd;
+            if (s->_controlCenter.visible) {
+                [s->_controlCenter refreshState:[s snapshotControlCenterState]];
+                if (continuePolling && [upd[@"state"] isKindOfClass:[NSString class]] && [upd[@"state"] isEqualToString:@"running"]) {
+                    [s scheduleUpdatePollIfRunning];
+                }
+            }
+        });
+    });
+}
+
+- (void)scheduleUpdatePollIfRunning {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s || !s->_controlCenter.visible) return;
+        [s fetchUpdateStatusAsyncAndPoll:YES];
+    });
+}
+
+- (void)ccUpdateOnlineAction {
+    [_controlCenter hide];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        NSString *savedUrl = [[NSUserDefaults standardUserDefaults] stringForKey:kBaldurUpdateManifestPrefKey] ?: @"";
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"在线更新（manifest.json）";
+        alert.informativeText = @"请输入更新源的 manifest.json HTTPS 链接（或本地路径）。工具会自动匹配本机 12GB/16GB 内存档位并校验 SHA-256。";
+        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
+        field.stringValue = savedUrl;
+        field.placeholderString = @"https://.../manifest.json";
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"下载并部署"];
+        [alert addButtonWithTitle:@"仅检查版本"];
+        [alert addButtonWithTitle:@"取消"];
+        [alert layout];
+        alert.window.level = NSPopUpMenuWindowLevel + 4;
+        NSModalResponse resp = [alert runModal];
+        NSString *url = [field.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ((resp == NSAlertFirstButtonReturn || resp == NSAlertSecondButtonReturn) && url.length > 0) {
+            [[NSUserDefaults standardUserDefaults] setObject:url forKey:kBaldurUpdateManifestPrefKey];
+            NSString *cmd = (resp == NSAlertFirstButtonReturn) ? @"update_manifest" : @"check";
+            baldurUpdateSendRequest(cmd, url, NO);
+            [s showRotationHud:(resp == NSAlertFirstButtonReturn ? @"已开始在线更新" : @"正在检查新版本")
+                      subtitle:@"打开顶部控制中心可查看实时进度"
+                        symbol:@"arrow.down.circle.fill"];
+            [s scheduleUpdatePollIfRunning];
+        }
+    });
+}
+
+- (void)ccUpdateLocalPackageAction {
+    [_controlCenter hide];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = @"选择本地更新包（.tar.gz / .img.gz / manifest.json）";
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.level = NSPopUpMenuWindowLevel + 4;
+        if ([panel runModal] == NSModalResponseOK && panel.URL.path.length > 0) {
+            NSString *path = panel.URL.path;
+            NSString *cmd = [path.lastPathComponent.lowercaseString hasSuffix:@".json"] ? @"update_manifest" : @"update_file";
+            baldurUpdateSendRequest(cmd, path, YES);
+            [s showRotationHud:@"已开始部署本地更新包"
+                      subtitle:path.lastPathComponent
+                        symbol:@"externaldrive.badge.checkmark"];
+            [s scheduleUpdatePollIfRunning];
+        }
+    });
+}
+
+- (void)ccUpdateRollbackAction {
+    [_controlCenter hide];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"回滚到上一版本？";
+        alert.informativeText = @"将把 EFI/PREV/UniXNU 原子切回为当前主引导，重启后生效。";
+        [alert addButtonWithTitle:@"确认回滚"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert layout];
+        alert.window.level = NSPopUpMenuWindowLevel + 4;
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            baldurUpdateSendRequest(@"rollback", nil, NO);
+            [s showRotationHud:@"正在回滚上一版本"
+                      subtitle:@"完成后重启即可生效"
+                        symbol:@"arrow.uturn.backward.circle.fill"];
+            [s scheduleUpdatePollIfRunning];
+        }
+    });
+}
+
+- (void)ccUpdateCancelAction {
+    baldurUpdateSendRequest(@"cancel", nil, NO);
+    [self refreshControlCenter];
+}
+
+- (void)ccUpdateRebootApplyAction {
+    [_controlCenter hide];
+    [self showRotationHud:@"正在重启应用更新…"
+                 subtitle:@"完成后将进入新版本 macOS"
+                   symbol:@"arrow.clockwise.circle.fill"];
+    [self requestRootPowerAction:@"reboot"];
 }
 
 - (void)ccRequestRestartToAndroid {

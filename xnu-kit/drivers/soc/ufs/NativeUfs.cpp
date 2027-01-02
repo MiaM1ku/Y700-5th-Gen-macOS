@@ -1558,6 +1558,66 @@ extern "C" int native_ufs_store_sync (void)
   return ok;
 }
 
+// ---- macos_esp (LUN 0 EFI System Partition) safe block interface for in-macOS OTA updates --------------------------
+extern "C" int native_ufs_esp_open (uint64_t *blocks, const char **why)
+{
+  const char *reason = "";
+  if (blocks) *blocks = 0;
+  if (!layoutReady () || !gHost.ready || gHost.down) {
+    reason = "UFS host not ready";
+  } else if (!gAllowedEsp.first || gAllowedEsp.last < gAllowedEsp.first) {
+    reason = "no verified macos_esp partition";
+  } else {
+    const uint64_t count = gAllowedEsp.last - gAllowedEsp.first + 1;
+    if (!ufsRangeFitsRead10 (gAllowedEsp.first, static_cast<uint32_t> (count > UINT32_MAX ? UINT32_MAX : count)) ||
+        count > (1ULL << 22)) {
+      reason = "macos_esp geometry out of range";
+    } else {
+      if (blocks) *blocks = count;
+      if (why) *why = nullptr;
+      return 1;
+    }
+  }
+  if (why) *why = reason;
+  return 0;
+}
+
+extern "C" int native_ufs_esp_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!gAllowedEsp.first || !dst || !blocks || !gHost.ready || gHost.down) return 0;
+  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1;
+  if (rel >= total || blocks > total - rel) return 0;
+  while (blocks) {
+    const uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostRead4k (0, gAllowedEsp.first + rel, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_esp_write (uint64_t rel, uint32_t blocks, const void *src)
+{
+  if (storeMode () != 2 || !gAllowedEsp.first || !src || !blocks || !gHost.ready || gHost.down) return 0;
+  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1;
+  if (rel >= total || blocks > total - rel) return 0;
+  while (blocks) {
+    const uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostWrite4k (0, gAllowedEsp.first + rel, chunk, src, true) != kIOReturnSuccess) return 0;
+    src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_esp_sync (void)
+{
+  if (!gAllowedEsp.first || !gHost.ready || gHost.down) return 0;
+  return hostSyncCache () == kIOReturnSuccess ? 1 : 0;
+}
+
 // Unmap of the store's freed pages (RootUnmap.h). native_ufs_store_unmap_open asks LUN 0, once the window is open read-write, what
 // Linux's sd asks it: READ CAPACITY(16), the Block Limits and the Logical Block Provisioning VPD pages. When the LU supports UNMAP
 // it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
@@ -2348,6 +2408,15 @@ bool NativeUfs::startRoot (IOService *provider)
     leavePower ();
     IOService::stop (provider);
   }, [&] (const StoreLayout &layout) {
+    unsigned espDiskArg = 1;
+    if (!PE_parse_boot_argn ("baldur-esp-disk", &espDiskArg, sizeof (espDiskArg))) espDiskArg = 1;
+    if (espDiskArg && layout.esp.first && layout.esp.last >= layout.esp.first) {
+      gAllowedEsp = layout.esp;
+      IOLog ("NativeUfs: macos_esp partition: LBA %llu..%llu (%llu MiB)\n",
+             layout.esp.first, layout.esp.last, (layout.esp.last - layout.esp.first + 1) >> 8);
+    } else {
+      gAllowedEsp = { 0, 0 };
+    }
     publishUnitSeed (layout);
     rootNotify (true);
     gUfsService = this;

@@ -121,6 +121,7 @@ struct PartitionRange {
 // Published only after the complete LUN 0 GPT has been validated and its macos partition found.
 static PartitionRange gAllowedData;
 static PartitionRange gAllowedDiag;
+static PartitionRange gAllowedEsp;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
 static uint64_t gStoreUnmapFloor;
@@ -187,7 +188,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
                            lba - gStoreRegionFirst < gStoreRegionBlocks &&
                            blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
       const bool inDiag = gAllowedDiag.contains (lba, blocks);
-      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag)) return kIOReturnNotWritable;
+      const bool inEsp = gAllowedEsp.contains (lba, blocks);
+      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag || inEsp)) return kIOReturnNotWritable;
     }
 #else
     return kIOReturnNotWritable;
@@ -839,7 +841,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   return kIOReturnNotWritable;
 #else
   if (!src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
-      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks))) {
+      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks) || gAllowedEsp.contains (lba, blocks))) {
     return kIOReturnBadArgument;
   }
   if (blocks > kDataMax / 4096) {
