@@ -462,7 +462,27 @@ static void testScreenKey()
   CHECK(k.press() == S::none && k.release(false, ms) == S::turnOff);
   // Unknown display power (no NativeGopDisplay yet) is not dark.
   ScreenKey u;
-  CHECK(u.display(-1, 0) == S::none && u.press() == S::none && u.release(false, 0) == S::turnOff);
+  CHECK(u.display(-1, 0) == S::none && u.press(0) == S::none && u.release(false, 0) == S::turnOff);
+
+  // Regression: WindowServer turned display off (display=0) and failed to wake on first press.
+  // Before fix, lit_ stayed true forever and the next press turned the screen OFF instead of retrying wake.
+  ScreenKey r;
+  uint64_t t = 10000;
+  CHECK(r.display(0, t) == S::none);
+  CHECK(r.press(t) == S::turnOn && r.consumeHostWake() && !r.consumeHostWake());
+  CHECK(r.release(false, t += 100) == S::none);
+  // Still dark before timeout: quick second press is still treated as turning off (user toggled).
+  CHECK(r.display(0, t += 500) == S::none);
+  // Once past kWakeAckTimeoutMs with display still 0, lit_ self-heals so next press wakes again.
+  CHECK(r.display(0, t += kWakeAckTimeoutMs) == S::none);
+  CHECK(r.press(t) == S::turnOn && r.consumeHostWake());
+  CHECK(r.release(false, t += 100) == S::none);
+  // Timestamp earlier than offAt_ must not underflow kSettleMs.
+  ScreenKey w;
+  CHECK(w.display(1, 5000) == S::none);
+  CHECK(w.press(5000) == S::none && w.release(false, 5000) == S::turnOff);
+  CHECK(w.display(0, 5100) == S::none);
+  CHECK(w.display(1, 4000) == S::turnOn && !w.off());
 }
 
 int main()
