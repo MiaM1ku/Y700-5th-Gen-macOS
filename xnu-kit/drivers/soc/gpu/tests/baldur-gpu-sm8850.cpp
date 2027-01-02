@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -627,6 +630,31 @@ static void testGpuIdleBackoffAndUchePolicy() {
     assert(!computeEffectiveMinBw({true, false, true, true, false, false, false, 160ULL}));
 }
 
+static void testAppleArmIoDeviceSgxContract() {
+    auto readAll = [](const std::string &path) {
+        std::ifstream f(path);
+        assert(f.is_open());
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    const std::string here(__FILE__);
+    const size_t slash = here.rfind('/');
+    const std::string gpuDir = slash == std::string::npos ? ".." : here.substr(0, slash) + "/..";
+
+    const std::string json = readAll(gpuDir + "/Sm8750Gpu.json");
+    assert(json.find("\"org.baldur.driver.ARMPlatformStandIn\": \"1.0.0\"") != std::string::npos);
+
+    const std::string agx = readAll(gpuDir + "/BaldurGpu/BaldurAgxAccelerator.cpp");
+    assert(agx.find("class NativeAdrenoGpuPublished : public AppleARMIODevice") != std::string::npos);
+    assert(agx.find("OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, AppleARMIODevice);") != std::string::npos);
+    const size_t dtypeAt = agx.find("static const char kAGXDeviceType[] = \"sgx\";");
+    const size_t setAt = agx.find("nub->setProperty(\"device_type\", dtype);", dtypeAt);
+    const size_t regAt = agx.find("nub->registerService(kIOServiceSynchronous);", setAt);
+    assert(dtypeAt != std::string::npos && setAt != std::string::npos && regAt != std::string::npos);
+    assert(dtypeAt < setAt && setAt < regAt);
+}
+
 int main() {
     testSpeedBinAndOppTables();
     testBusTableAndAcdPacking();
@@ -637,6 +665,7 @@ int main() {
     testMemoryRequest();
     testHangRecoveryGuard();
     testGpuIdleBackoffAndUchePolicy();
-    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20, hang recovery guard, idle backoff & UCHE policy)");
+    testAppleArmIoDeviceSgxContract();
+    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20, hang recovery guard, idle backoff, UCHE policy & AppleARMIODevice/sgx contract)");
     return 0;
 }

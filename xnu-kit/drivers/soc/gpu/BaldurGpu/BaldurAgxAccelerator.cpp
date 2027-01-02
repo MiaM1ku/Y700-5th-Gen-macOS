@@ -129,12 +129,19 @@ agx_is_render_server(const char * name, size_t size)
 
 /* ---- the nub the GPU stack publishes once the GPU is up ------------------------------------------------------------ */
 
-class NativeAdrenoGpuPublished : public IOService
+/* Provided by ARMPlatformStandIn (empty IOService subclass) so Apple Silicon GPU discovery APIs such as UE4/UE5's
+ * FMacPlatformGPUManager (IOServiceMatching("AppleARMIODevice") + device_type == "sgx") locate AGXAccelerator. */
+class AppleARMIODevice : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMIODevice);
+};
+
+class NativeAdrenoGpuPublished : public AppleARMIODevice
 {
 	OSDeclareDefaultStructors(NativeAdrenoGpuPublished);
 };
 
-OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService);
+OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, AppleARMIODevice);
 
 /* ---- the accelerator: an IOService in C++, an IOAccelerator to IOKit (its metaclass is made late) ------------------ */
 
@@ -5992,6 +5999,17 @@ agx_accelerator_publish(const char * why)
 				}
 			}
 			IOLog("agx: %s: vendor-id 0x5143, device-id %#x%s\n", kAGXNubName, chip, chip != 0 ? "" : " (none: no chip id)");
+		}
+	}
+	{
+		/* Publish device_type = "sgx\0" (4-byte OSData) before registerService so UE4/UE5's FMacPlatformGPUManager
+		 * (matching AppleARMIODevice with device_type prefix "sgx") finds the child AGXAccelerator instead of dereferencing
+		 * an empty GPU descriptor array. */
+		static const char kAGXDeviceType[] = "sgx";
+		OSData * dtype = OSData::withBytes(kAGXDeviceType, sizeof(kAGXDeviceType));
+		if (dtype != NULL) {
+			nub->setProperty("device_type", dtype);
+			dtype->release();
 		}
 	}
 	nub->registerService(kIOServiceSynchronous);
