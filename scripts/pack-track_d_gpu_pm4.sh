@@ -21,7 +21,7 @@ REUSE_LOGS_DIR=""
 
 usage() {
     cat <<'EOF'
-Usage: scripts/pack-branch.sh [--out-dir DIR] [--nm-base DIR] [--pr-map FILE] [--reuse-logs DIR]
+Usage: scripts/pack-track_d_gpu_pm4.sh [--out-dir DIR] [--nm-base DIR] [--pr-map FILE] [--reuse-logs DIR]
 EOF
 }
 
@@ -53,7 +53,7 @@ readonly OWNED_REPO_FILES=(
     "patches/nativemetal/0041-a840-concurrent-binning-optin-and-early-preamble.patch"
     "tools/tests/test_track_d_pm4_host.cpp"
     "docs/TRACK_D_GPU_PM4.md"
-    "scripts/pack-branch.sh"
+    "scripts/pack-track_d_gpu_pm4.sh"
 )
 readonly OWNED_NM_FILES=(
     "cpp/pm4-a740/include/pm4_a740/ib_writer.hpp"
@@ -895,7 +895,7 @@ owned_repo = [
     "patches/nativemetal/0041-a840-concurrent-binning-optin-and-early-preamble.patch",
     "tools/tests/test_track_d_pm4_host.cpp",
     "docs/TRACK_D_GPU_PM4.md",
-    "scripts/pack-branch.sh",
+    "scripts/pack-track_d_gpu_pm4.sh",
 ]
 owned_nm = [
     "cpp/pm4-a740/include/pm4_a740/ib_writer.hpp",

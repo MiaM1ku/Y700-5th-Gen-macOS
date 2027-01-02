@@ -107,10 +107,10 @@ All checks executed locally with `g++ 15.2.0` (`-std=c++20 -O2 -Wall -Wextra -Wn
 
 ## 4. macOS Build, Packaging & Silicon A/B Verification
 
-Export the self-contained Track D package using [`scripts/pack-branch.sh`](../scripts/pack-branch.sh):
+Export the self-contained Track D package using [`scripts/pack-track_d_gpu_pm4.sh`](../scripts/pack-track_d_gpu_pm4.sh):
 
 ```bash
-bash scripts/pack-branch.sh
+bash scripts/pack-track_d_gpu_pm4.sh
 ```
 
 This generates `/srv/build/users/shp/y700-master-opt/dist/track_d_gpu_pm4/` containing:
