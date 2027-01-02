@@ -126,9 +126,16 @@ inline const CodecCaps *findById(CodecId id) {
   return nullptr;
 }
 
+inline uint32_t canonicalFourcc(uint32_t fourcc) {
+  if (fourcc == 0x68657631u) return 0x68766331u; // 'hev1' (in-band parameter sets) -> 'hvc1'
+  if (fourcc == 0x61766333u) return 0x61766331u; // 'avc3' (in-band parameter sets) -> 'avc1'
+  return fourcc;
+}
+
 inline const CodecCaps *findByFourcc(uint32_t fourcc) {
+  const uint32_t canon = canonicalFourcc(fourcc);
   for (uint32_t i = 0; i < kCodecCount; ++i)
-    if (kCodecs[i].fourcc == fourcc) return &kCodecs[i];
+    if (kCodecs[i].fourcc == canon) return &kCodecs[i];
   return nullptr;
 }
 

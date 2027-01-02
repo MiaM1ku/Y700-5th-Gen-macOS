@@ -52,6 +52,7 @@
 #include <xpc/xpc.h>
 #include "OopCompilerHelpers.h"
 #include "AppCompatHelpers.h"
+#include "YCbCrFormatCompat.h"
 #include "CommandBufferContract.h"
 #include <notify.h>
 #include "SurfaceImportCache.h"
@@ -834,14 +835,11 @@ static id<MTLTexture> convertedYCbCrTexture(id device,MTLTextureDescriptor *d,IO
     if(id<MTLTexture> cached=entry.texture){gConvertedReused++;return cached;}
  }
  const uint32_t ostype=IOSurfaceGetPixelFormat(surface);
- const bool full=(ostype&0xff)=='f';
+ const bool full=nativemetal::isFullRangeYCbCrOsType(ostype);
  double kr=0.299,kb=0.114;
- if(CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"))) {
-  if(CFGetTypeID(value)==CFStringGetTypeID()) {
-   if(CFEqual(value,CFSTR("ITU_R_709_2")) || CFEqual(value,CFSTR("SMPTE_240M_1995"))){kr=0.2126;kb=0.0722;}
-   else if(CFEqual(value,CFSTR("ITU_R_2020"))){kr=0.2627;kb=0.0593;}
-  }
-  CFRelease(value);
+ char matrixBuf[64];
+ if(const char *matrix=copyIOSurfaceYCbCrMatrix(surface,matrixBuf,sizeof(matrixBuf))) {
+  nativemetal::resolveYCbCrMatrixCoeffs(matrix,kr,kb);
  }
  // Codes to the output's channels in 16.16 fixed point: y' from the luma's range, each chroma about its middle, then the matrix; the
  // code formats read each code alone, code / (2^bits - 1).
