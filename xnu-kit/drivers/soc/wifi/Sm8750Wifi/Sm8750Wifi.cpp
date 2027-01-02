@@ -977,6 +977,7 @@ WindowMap gWin[kWinCount] = {
   {kDbi, uint32_t(kDbiBytes), "dbi", nullptr, 0},
   {kAtu, uint32_t(kAtuBytes), "atu", nullptr, 0},
   {kConfig, 0x1000, "cfg", nullptr, 0},
+  {kPcieManager, 0x1000, "pcie manager", nullptr, 0},
 };
 
 bool mapWindow(WindowMap &w)
@@ -8065,6 +8066,9 @@ void Sm8750Wifi::run()
     unmapAll();
     return;
   }
+  const PcieManagerState manager = pcieManagerOverride(gHw);
+  IOLog("Sm8750Wifi: pcie state manager: overridden %u (clocked %u power %#x mask %#x)\n", manager.ok(), manager.clocked,
+        manager.power, manager.mask);
   // The lines level 4 starts holding at the boot loader's doorbell (note(), deferStart) come out on every way out of the ladder.
   struct LadderExit {
     ~LadderExit()
