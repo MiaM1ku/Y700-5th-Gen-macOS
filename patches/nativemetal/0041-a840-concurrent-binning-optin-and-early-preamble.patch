@@ -1,0 +1,816 @@
+From: Baldur Track D GPU PM4 <baldur@local>
+Subject: [PATCH 0041] pm4-a8xx: opt-in A840 BV+BR concurrent binning and hardened compute early_preamble
+
+Implements two Adreno 840 (Gen8 / A8XX) PM4 pipeline improvements:
+1. Opt-in A840 BV+BR hardware concurrent binning (`NM_A840_CONCURRENT_BIN=1`,
+   strictly default `0` OFF for safe silicon A/B validation; default emits
+   100% byte-identical PM4 streams). Follows Mesa Turnip `tu_cmd_buffer.cc`
+   A8XX BV/BR protocol (`PIPE_SET_BR_OFFSET`, on-chip barrier slot 4 init and
+   `CP_WAIT_REG_MEM(POLL_ON_CHIP)` BV-wait-for-BR rendezvous, `CP_SET_THREAD_BOTH`
+   for shared GMEM preamble + LRZ base setup, `CP_SET_THREAD_BV` +
+   `PIPE_BV_WAIT_FOR_BR` + deferred `LRZ_CLEAR` on BV, `CP_SET_DRAW_STATE`
+   disable-all-groups isolation, `INC_BV_COUNT` + `RM7_BIN_VISIBILITY_END`,
+   `CP_SET_THREAD_BR` + `PIPE_BR_WAIT_FOR_BV` + BR VSC pseudo-reg reload +
+   `LRZ_CACHE_INVALIDATE`, `INC_BR_COUNT` post-tile, and clean
+   `BR | CONCURRENT_BIN_DISABLE` rendezvous at segment close).
+2. Hardened A840 compute `early_preamble` emission in `SP_CS_CNTL_0`: validates
+   `shader_va != 0 && instrlen > 0` across both `emit_command_batch` and
+   `emit_compute_pipeline_state` (including continuation segment restores),
+   with safe default honoring shader reflection (compatible with Track F
+   enabled or disabled) and instant PM4 rollback via `NM_A840_CS_EARLY_PREAMBLE=0`.
+
+---
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -305,6 +305,11 @@
+     // CCU-unchanged WFI elision, and buffer-only vs image CS barrier refinement.
+     // Default ON on A840; opt-out via NM_A840_CCU_SPLIT_BARRIER=0.
+     [[nodiscard]] bool a840_ccu_split_barrier_active() const;
++    // Baldur 0041: opt-in A840 BV+BR concurrent binning (NM_A840_CONCURRENT_BIN=1, default 0 OFF).
++    [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
++    [[nodiscard]] uint32_t concurrent_bin_br_offset() const { return concurrent_bin_br_offset_; }
++    NmEmitStatus emit_a840_bv_wait_for_br(bool force = false);
++    NmEmitStatus maybe_emit_a840_bv_wait_for_br(uint32_t dst_stages);
+     [[nodiscard]] bool a8xx_sysmem_ccu_unchanged() const {
+         if constexpr (nm::kPm4Gen8) {
+             return a840_ccu_split_barrier_active() && a8xx_ccu_vpc_mode_ == 0;
+@@ -530,6 +535,7 @@
+         barrier_ccu_depth_invalidated_ = false;
+         barrier_cche_invalidated_ = false;
+         barrier_wfi_done_ = false;
++        barrier_bv_wait_for_br_done_ = false;
+         last_pkt_was_wfi_ = false;  // W12 G11
+     }
+     uint32_t current_segment_dwords() const;
+@@ -552,6 +558,9 @@
+     bool barrier_ccu_depth_invalidated_ = false;
+     bool barrier_cche_invalidated_ = false;
+     bool barrier_wfi_done_ = false;
++    bool barrier_bv_wait_for_br_done_ = false;
++    bool concurrent_bin_active_ = false;
++    uint32_t concurrent_bin_br_offset_ = 1u;
+     bool last_pkt_was_wfi_ = false;  // W12 G11, see last_pkt_was_wfi()
+     bool present_only_ = false;      // W12 G10, see set_present_only()
+     // FAST_SUBMIT_END segment drains (upstream 8a563a8 tracking, adapted to the gen8 model):
+@@ -646,7 +655,8 @@
+                                      const NmA740GmemTilePlan &plan,
+                                      bool raster_order_feedback = false,
+                                      bool skip_ccu_setup = false,
+-                                     const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                     const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                     bool concurrent_bin = false);
+ // Adreno 740/750 Hardware VSC Tile Visibility Binning (Mesa tu_cmd_buffer.cc + fd6_gmem.cc):
+ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc);
+ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+@@ -654,7 +664,9 @@
+                                           const NmA740GmemTilePlan &plan,
+                                           const NmA740VscPlan &vsc,
+                                           uint64_t vsc_bo_va);
+-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false);
++NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
++                                        bool flush_lrz = false, bool concurrent_bin = false);
++NmEmitStatus emit_gmem_concurrent_br_done(IbWriter &writer);
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+@@ -805,7 +817,9 @@
+                                    const NmRenderPassBeginPayload &rp,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse = false,
+-                                   uint32_t saved_clear_depth_bits = 0u);
++                                   uint32_t saved_clear_depth_bits = 0u,
++                                   bool defer_lrz_clear = false);
++NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer);
+ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
+                                              const NmDepthStencilPayload &ds, bool ds_valid);
+ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz);
+@@ -886,6 +900,10 @@
+ // (read once per process) restores the stage-blind A840 barrier stream byte-identical. Independent
+ // of a840_fast_sync_enabled() (NATIVE_METAL_DISABLE_FAST_SYNC / boot word), which still wins.
+ bool a840_fastsync_enabled();
++// Baldur 0041: opt-in A840 BV+BR concurrent binning (NM_A840_CONCURRENT_BIN=1, default 0 OFF)
++// and hardened compute early_preamble emission (NM_A840_CS_EARLY_PREAMBLE, default ON).
++bool a840_concurrent_bin_enabled();
++bool a840_cs_early_preamble_enabled();
+ #endif
+ // iceland FBF (0038): the single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
+ // NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -164,6 +164,29 @@
+     return enabled;
+ }
+ 
++// Baldur 0041: opt-in A840 BV+BR concurrent binning (Mesa Turnip tu_cmd_buffer.cc A8XX BV/BR
++// protocol). Strictly default 0 OFF for safe silicon A/B validation; opt-in via
++// NM_A840_CONCURRENT_BIN=1. Read once per process.
++bool a840_concurrent_bin_enabled() {
++    static const bool enabled = []() {
++        const char *e = std::getenv("NM_A840_CONCURRENT_BIN");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return enabled;
++}
++
++// Baldur 0041: hardened A840 compute early_preamble emission in SP_CS_CNTL_0. Default ON
++// (honors shader reflection NM_CS_REFLECT_EARLY_PREAMBLE only when shader_va & instrlen are
++// valid, compatible with both Track F enabled and disabled). Instant rollback via
++// NM_A840_CS_EARLY_PREAMBLE=0.
++bool a840_cs_early_preamble_enabled() {
++    static const bool enabled = []() {
++        const char *e = std::getenv("NM_A840_CS_EARLY_PREAMBLE");
++        return !(e && e[0] == '0' && e[1] == '\0');
++    }();
++    return enabled;
++}
++
+ namespace {
+ 
+ // The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and
+@@ -356,6 +379,8 @@
+     a840_pass_writes_color_ = true;
+     a840_pass_writes_depth_ = true;
+     a8xx_ccu_vpc_mode_ = -1;
++    concurrent_bin_active_ = false;
++    concurrent_bin_br_offset_ = 1u;
+     reset_barrier_state();
+     current_segment_ib2_dwords_ = 0;
+     seg_bo_index_.reset();
+@@ -456,6 +481,16 @@
+     if (!segment_open_ || batch_.segments.empty()) {
+         return NM_EMIT_OK;
+     }
++    if (concurrent_bin_active_) {
++        // Baldur 0041 (Mesa tu_cmd_buffer.cc): rendezvous BV and BR cleanly before the segment
++        // post-barrier / return to the kernel ringbuffer so no stray BV state leaks across submits.
++        const uint32_t br_disable_cb =
++            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++        NmEmitStatus cb_st = emit_pkt7(CP_THREAD_CONTROL, &br_disable_cb, 1);
++        if (cb_st != NM_EMIT_OK) return cb_st;
++        concurrent_bin_active_ = false;
++    }
+     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
+         // Flush all dirty CCU color/depth, A7XX blit/resolve, and A750 UCHE cache lines to DRAM
+@@ -909,6 +944,7 @@
+             case CP_WAIT_FOR_IDLE:
+             case CP_WAIT_MEM_WRITES:
+             case CP_WAIT_FOR_ME:
++            case CP_BV_BR_COUNT_OPS:
+                 break;
+             case CP_LOAD_STATE6:
+             case CP_LOAD_STATE6_GEOM:
+@@ -1749,6 +1785,114 @@
+ #endif
+ }
+ 
++NmEmitStatus IbWriter::emit_a840_bv_wait_for_br(bool force) {
++#if NM_PM4_GEN8
++    if (!concurrent_bin_active_) {
++        return NM_EMIT_OK;
++    }
++    if (!force && barrier_bv_wait_for_br_done_) {
++        return NM_EMIT_OK;
++    }
++    struct ScopedBarrierEmit {
++        bool &flag;
++        bool prev;
++        explicit ScopedBarrierEmit(bool &f) : flag(f), prev(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = prev; }
++    } scoped_guard(in_barrier_emit_);
++    // Exact Mesa Turnip tu_emit_cache_flush (tu_cmd_buffer.cc:518-558):
++    // uses CP_WAIT_REG_MEM(POLL_ON_CHIP) on BV (never CP_WAIT_TIMESTAMP on BV waiting for BR,
++    // which deadlocks SQE preemption firmware).
++    constexpr uint32_t kOnchipBvTimestamp = 1u; // TU_ONCHIP_CB_BV_TIMESTAMP
++    constexpr uint32_t kOnchipBarrier     = 4u; // TU_ONCHIP_BARRIER
++    const uint32_t thr_both = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
++    const uint32_t thr_bv   = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BV);
++    const uint32_t thr_br   = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR);
++    NmEmitStatus st = emit_pkt7(CP_THREAD_CONTROL, &thr_both, 1);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t mod_ts =
++        CP_MODIFY_TIMESTAMP_0_ADD(1u) |
++        CP_MODIFY_TIMESTAMP_0_OP(MODIFY_TIMESTAMP_ADD_LOCAL);
++    st = emit_pkt7(CP_MODIFY_TIMESTAMP, &mod_ts, 1);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_THREAD_CONTROL, &thr_bv, 1);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t write_bv_ts[2] = {
++        static_cast<uint32_t>(CP_EVENT_WRITE7_0(
++            .event = DUMMY_EVENT,
++            .write_src = EV_WRITE_TIMESTAMP_SUM,
++            .write_dst = EV_DST_ONCHIP).value) |
++            CP_EVENT_WRITE7_0_WRITE_ENABLED,
++        kOnchipBvTimestamp,
++    };
++    st = emit_pkt7(CP_EVENT_WRITE7, write_bv_ts, 2);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_THREAD_CONTROL, &thr_br, 1);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t wait_bv_ts[3] = {
++        CP_WAIT_TIMESTAMP_0_WAIT_DST(TS_WAIT_ONCHIP) |
++            CP_WAIT_TIMESTAMP_0_WAIT_VALUE_SRC(TS_WAIT_GE_TIMESTAMP_SUM),
++        kOnchipBvTimestamp,
++        0u,
++    };
++    st = emit_pkt7(CP_WAIT_TIMESTAMP, wait_bv_ts, 3);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t ev_onchip_32 =
++        static_cast<uint32_t>(CP_EVENT_WRITE7_0(
++            .event = DUMMY_EVENT,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_ONCHIP).value) |
++        CP_EVENT_WRITE7_0_WRITE_ENABLED;
++    const uint32_t set_bar_1[4] = {ev_onchip_32, kOnchipBarrier, 0u, 1u};
++    st = emit_pkt7(CP_EVENT_WRITE7, set_bar_1, 4);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_THREAD_CONTROL, &thr_bv, 1);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t wait_bar_1[6] = {
++        CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
++        kOnchipBarrier,
++        0u,
++        CP_WAIT_REG_MEM_3_REF(1u),
++        CP_WAIT_REG_MEM_4_MASK(~0u),
++        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
++    };
++    st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar_1, 6);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t set_bar_0[4] = {ev_onchip_32, kOnchipBarrier, 0u, 0u};
++    st = emit_pkt7(CP_EVENT_WRITE7, set_bar_0, 4);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t wait_bar_0[6] = {
++        CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
++        kOnchipBarrier,
++        0u,
++        CP_WAIT_REG_MEM_3_REF(0u),
++        CP_WAIT_REG_MEM_4_MASK(~0u),
++        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
++    };
++    st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar_0, 6);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_THREAD_CONTROL, &thr_br, 1);
++    if (st != NM_EMIT_OK) return st;
++    barrier_bv_wait_for_br_done_ = true;
++    return NM_EMIT_OK;
++#else
++    (void)force;
++    return NM_EMIT_OK;
++#endif
++}
++
++NmEmitStatus IbWriter::maybe_emit_a840_bv_wait_for_br(uint32_t dst_stages) {
++    if (!concurrent_bin_active_ || in_pass()) {
++        return NM_EMIT_OK;
++    }
++    const bool dst_affects_bv =
++        (dst_stages == 0u) ||
++        ((dst_stages & (NM_STAGE_VERTEX | NM_STAGE_ALL_COMMANDS)) != 0u);
++    if (!dst_affects_bv) {
++        return NM_EMIT_OK;
++    }
++    return emit_a840_bv_wait_for_br(false);
++}
++
+ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+     return emit_a740_barrier_ex(flush_writes, invalidate_reads, clean_ccu, 0u, 0u, 0u);
+ }
+@@ -1846,11 +1990,14 @@
+                                             uint32_t resource_hints) {
+ #if NM_PM4_GEN8
+     if (is_a840() && a840_fast_sync_enabled()) {
+-        if (a840_fastsync_enabled()) {
+-            return emit_a840_fastsync_barrier_ex(flush_writes, invalidate_reads, clean_ccu,
+-                                                 src_stages, dst_stages, resource_hints);
++        NmEmitStatus st = a840_fastsync_enabled()
++            ? emit_a840_fastsync_barrier_ex(flush_writes, invalidate_reads, clean_ccu,
++                                            src_stages, dst_stages, resource_hints)
++            : emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
++        if (st == NM_EMIT_OK && concurrent_bin_active_) {
++            st = maybe_emit_a840_bv_wait_for_br(dst_stages);
+         }
+-        return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
++        return st;
+     }
+ #endif
+     // Gen8 other than the A840 FastSync path above (the A830, or NATIVE_METAL_DISABLE_FAST_SYNC=1): the
+@@ -2151,6 +2298,10 @@
+             barrier_cche_invalidated_ = true;
+         }
+         barrier_wfi_done_ = true;
++        if (concurrent_bin_active_) {
++            st = maybe_emit_a840_bv_wait_for_br(dst_stages);
++            if (st != NM_EMIT_OK) return st;
++        }
+         return NM_EMIT_OK;
+     }
+ 
+@@ -2160,8 +2311,16 @@
+         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+         barrier_wfi_done_ = true;
++        if (concurrent_bin_active_) {
++            st = maybe_emit_a840_bv_wait_for_br(dst_stages);
++            if (st != NM_EMIT_OK) return st;
++        }
+         return NM_EMIT_OK;
+     }
++    if (concurrent_bin_active_) {
++        NmEmitStatus st = maybe_emit_a840_bv_wait_for_br(dst_stages);
++        if (st != NM_EMIT_OK) return st;
++    }
+     return NM_EMIT_OK;
+ }
+ 
+@@ -2538,13 +2697,74 @@
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+-    // After shared BOTH-thread static init completes, switch to BR-only with concurrent binning
+-    // disabled (Mesa tu_cmd_buffer.cc:2536, golden 01_desktop_idle__pid169__sub1.txt:261-262).
+-    const uint32_t br_only =
+-        CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+-        CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+-    st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+-    if (st != NM_EMIT_OK) return st;
++    // After shared BOTH-thread static init completes:
++    // - Baldur 0041 (opt-in NM_A840_CONCURRENT_BIN=1, default 0 OFF): on Adreno 840 with a valid
++    //   VSC BO, arm BV+BR hardware concurrent binning with BR_OFFSET = 2 (double-buffered VSC BO)
++    //   or 1 (single-slot VSC BO), initialize shared on-chip barrier slot 4 to 0 while paused,
++    //   then enter BR WITHOUT CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536, 3587-3694).
++    // - Default (OFF) and all other chips: switch to BR-only with CONCURRENT_BIN_DISABLE
++    //   byte-identically to pre-0041.
++#if NM_PM4_GEN8
++    const bool enable_a840_cb =
++        is_a840() &&
++        !present_only_ &&
++        a840_concurrent_bin_enabled() &&
++        limits_.vsc_bo_va != 0ULL &&
++        limits_.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
++    if (enable_a840_cb) {
++        const uint32_t br_offset =
++            (limits_.vsc_bo_bytes >= 2u * NM_A740_VSC_MIN_BO_BYTES) ? 2u : 1u;
++        const uint32_t set_off[2] = {
++            CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),
++            br_offset,
++        };
++        st = emit_pkt7(CP_BV_BR_COUNT_OPS, set_off, 2);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t br_pause =
++            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++        st = emit_pkt7(CP_THREAD_CONTROL, &br_pause, 1);
++        if (st != NM_EMIT_OK) return st;
++        constexpr uint32_t kOnchipBarrier = 4u;
++        const uint32_t init_bar[4] = {
++            static_cast<uint32_t>(CP_EVENT_WRITE7_0(
++                .event = DUMMY_EVENT,
++                .write_src = EV_WRITE_USER_32B,
++                .write_dst = EV_DST_ONCHIP).value) |
++                CP_EVENT_WRITE7_0_WRITE_ENABLED,
++            kOnchipBarrier,
++            0u,
++            0u,
++        };
++        st = emit_pkt7(CP_EVENT_WRITE7, init_bar, 4);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t wait_bar[6] = {
++            CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
++            kOnchipBarrier,
++            0u,
++            CP_WAIT_REG_MEM_3_REF(0u),
++            CP_WAIT_REG_MEM_4_MASK(~0u),
++            CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(31u),
++        };
++        st = emit_pkt7(CP_WAIT_REG_MEM, wait_bar, 6);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t br_cb = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR);
++        st = emit_pkt7(CP_THREAD_CONTROL, &br_cb, 1);
++        if (st != NM_EMIT_OK) return st;
++        concurrent_bin_active_ = true;
++        concurrent_bin_br_offset_ = br_offset;
++        barrier_bv_wait_for_br_done_ = true;
++    } else
++#endif
++    {
++        const uint32_t br_only =
++            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
++        if (st != NM_EMIT_OK) return st;
++        concurrent_bin_active_ = false;
++        concurrent_bin_br_offset_ = 1u;
++    }
+ 
+     hw_3d_init_emitted_ = true;
+     return NM_EMIT_OK;
+@@ -2750,10 +2970,13 @@
+         if (st != NM_EMIT_OK) return st;
+         if (!already_both_threads) {
+             const uint32_t br_only =
+-                CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++                CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++                (concurrent_bin_active_ ? 0u : CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE);
+             st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+             if (st != NM_EMIT_OK) return st;
+             a8xx_ccu_vpc_mode_ = target_mode;
++        } else if (concurrent_bin_active_) {
++            a8xx_ccu_vpc_mode_ = target_mode;
+         }
+         return NM_EMIT_OK;
+     }
+@@ -2858,6 +3081,18 @@
+         .nsamp = state.nsamp,
+         .nuav = state.nuav,
+     );
++    bool eff_early_preamble = state.early_preamble;
++#if NM_PM4_GEN8
++    if (is_a840()) {
++        // Baldur 0041: honor reflection early_preamble only when shader_va & instrlen are valid,
++        // with instant rollback via NM_A840_CS_EARLY_PREAMBLE=0 (safe default compatible with
++        // both Track F enabled and disabled).
++        eff_early_preamble = a840_cs_early_preamble_enabled() &&
++                             state.early_preamble &&
++                             state.shader_va != 0ULL &&
++                             state.instrlen > 0u;
++    }
++#endif
+     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
+         .threadmode = MULTI,
+         .halfregfootprint = state.half_regs,
+@@ -2865,7 +3100,7 @@
+         .branchstack = state.branchstack,
+         .threadsize = ts,
+         .computerrmodeen = state.round_robin_mode,
+-        .earlypreamble = state.early_preamble,
++        .earlypreamble = eff_early_preamble,
+         .mergedregs = true,
+     );
+     const auto cs_instr_size = A6XX_SP_CS_INSTR_SIZE(
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4204,7 +4204,8 @@
+                                    const NmRenderPassBeginPayload &rp,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse,
+-                                   uint32_t saved_clear_depth_bits) {
++                                   uint32_t saved_clear_depth_bits,
++                                   bool defer_lrz_clear) {
+     lrz_out = NmSysmemLrzState{};
+     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+         return NM_EMIT_OK;
+@@ -4313,19 +4314,28 @@
+     if (st != NM_EMIT_OK) return st;
+ 
+     if (!is_reuse) {
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = true));
+-        if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .disable_on_wrong_dir = true, .fc_enable = true));
+-        if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
+-            NM_PM4_CHIP, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
+-        if (st != NM_EMIT_OK) return st;
+-
+-        const auto ev_clr = CP_EVENT_WRITE7_0(
+-            .event = LRZ_CLEAR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+-        const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);
+-        st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
+-        if (st != NM_EMIT_OK) return st;
++        if (defer_lrz_clear) {
++            // Baldur 0041 (A840 concurrent binning): program GRAS_LRZ_DEPTH_CLEAR on BOTH threads
++            // now, and defer GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / LRZ_CLEAR to BV-only after switching
++            // to CP_SET_THREAD_BV so BR does not duplicate LRZ_CLEAR.
++            st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
++                NM_PM4_CHIP, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
++            if (st != NM_EMIT_OK) return st;
++        } else {
++            st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = true));
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .disable_on_wrong_dir = true, .fc_enable = true));
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
++                NM_PM4_CHIP, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
++            if (st != NM_EMIT_OK) return st;
++
++            const auto ev_clr = CP_EVENT_WRITE7_0(
++                .event = LRZ_CLEAR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++            const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);
++            st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+     } else {
+         // Cross-pass reuse (Mesa tu_lrz_tiling_begin reuse + tu_lrz_before_sysmem_br errata fix):
+         // LRZ buffer + fast-clear metadata were flushed by the producer pass; re-program
+@@ -4347,6 +4357,17 @@
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
++    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = true));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .disable_on_wrong_dir = true, .fc_enable = true));
++    if (st != NM_EMIT_OK) return st;
++    const auto ev_clr = CP_EVENT_WRITE7_0(
++        .event = LRZ_CLEAR, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++    const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);
++    return writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
++}
++
+ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState &lrz,
+                                              const NmDepthStencilPayload &ds, bool ds_valid) {
+     const bool do_lrz = lrz.active && lrz.dirty;
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1746,7 +1746,8 @@
+                                      const NmA740GmemTilePlan &plan,
+                                      bool raster_order_feedback,
+                                      bool skip_ccu_setup,
+-                                     const NmRenderPassAttachmentDesc *sep_stencil) {
++                                     const NmRenderPassAttachmentDesc *sep_stencil,
++                                     bool concurrent_bin) {
+     NmEmitStatus st = NM_EMIT_OK;
+     if (!skip_ccu_setup) {
+         // 1. Clean & invalidate CCU before switching RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740).
+@@ -1761,10 +1762,12 @@
+     }
+ 
+     const uint32_t skip_ib2_off = 0u;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
+-    if (st != NM_EMIT_OK) return st;
++    if (!concurrent_bin) {
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     bool msaa_disable = true;
+     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
+@@ -1783,7 +1786,19 @@
+             st = writer.emit_reg32(ccu_cntl);
+             if (st != NM_EMIT_OK) return st;
+         }
++    }
+ 
++    // Baldur 0041 (Mesa tu_cmd_buffer.cc A8XX concurrent binning): after BR-only CCU flush/WFI,
++    // switch to CP_SET_THREAD_BOTH so BOTH BV and BR receive A8XX CCU/VPC buffers, SKIP_IB2=0,
++    // MSAA, dynamic defaults, and MRT/depth state. Caller stays in BOTH for LRZ base setup, then
++    // switches to BV for binning.
++    if (concurrent_bin) {
++        const uint32_t both_thr = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
++        st = writer.emit_pkt7(CP_THREAD_CONTROL, &both_thr, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
++
++    if (!skip_ccu_setup) {
+         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
+         const uint32_t gmem_ccu_offset =
+@@ -1806,7 +1821,7 @@
+             st = writer.emit_reg32(ccu_cache);
+             if (st != NM_EMIT_OK) return st;
+         }
+-        st = writer.emit_a750_vpc_attr_buf(true);
++        st = writer.emit_a750_vpc_attr_buf(true, concurrent_bin);
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(buf_cntl);
+         if (st != NM_EMIT_OK) return st;
+@@ -1818,6 +1833,13 @@
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
++    if (concurrent_bin) {
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     const auto rb_render = RB_RENDER_CNTL(
+         NM_PM4_CHIP,
+         .raster_mode = TYPE_TILED,
+@@ -2409,10 +2431,12 @@
+     return writer.emit_context_reg_bunch(bin_wo, 2);
+ }
+ 
+-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz) {
++NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
++                                        bool flush_lrz, bool concurrent_bin) {
+     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
+ 
+-    // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
++    // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044)
++    //    and BV draw state is isolated before handover to BR.
+     const uint32_t dis_ds[3] = {
+         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+         0u,
+@@ -2442,11 +2466,73 @@
+     st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
++    if (concurrent_bin) {
++        // Baldur 0041 (Mesa Turnip tu_cmd_buffer.cc:3658-3694 A8XX BV->BR handoff):
++        // Finish BV pass (VPC_SO_OVERRIDE disable + INC_BV_COUNT + RM7_BIN_VISIBILITY_END),
++        // switch to BR (without CONCURRENT_BIN_DISABLE), wait for BV (PIPE_BR_WAIT_FOR_BV),
++        // re-program BR's VSC pseudo-registers for this pass's VSC slot, and invalidate BR's
++        // separate LRZ cache when BV populated LRZ.
++        st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t inc_bv =
++            static_cast<uint32_t>(CP_EVENT_WRITE7_0(
++                .event = DUMMY_EVENT,
++                .write_src = EV_WRITE_USER_32B,
++                .write_dst = EV_DST_RAM).value) |
++            CP_EVENT_WRITE7_0_INC_BV_COUNT;
++        st = writer.emit_pkt7(CP_EVENT_WRITE7, &inc_bv, 1);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t m_vis_end = pack_marker(RM7_BIN_VISIBILITY_END, false);
++        st = writer.emit_pkt7(CP_SET_MARKER, &m_vis_end, 1);
++        if (st != NM_EMIT_OK) return st;
++
++        const uint32_t br_thr = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR);
++        st = writer.emit_pkt7(CP_THREAD_CONTROL, &br_thr, 1);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t wait_bv = CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV);
++        st = writer.emit_pkt7(CP_BV_BR_COUNT_OPS, &wait_bv, 1);
++        if (st != NM_EMIT_OK) return st;
++
++        const uint64_t prim_base = vsc_bo_va + NM_A740_VSC_PRIM_OFFSET;
++        const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
++        const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
++        const uint32_t pseudo_pkt[9] = {
++            A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
++            static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
++            static_cast<uint32_t>((draw_base >> 32u) & 0xFFFFFFFFu),
++            A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE),
++            static_cast<uint32_t>(size_base & 0xFFFFFFFFu),
++            static_cast<uint32_t>((size_base >> 32u) & 0xFFFFFFFFu),
++            A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE),
++            static_cast<uint32_t>(prim_base & 0xFFFFFFFFu),
++            static_cast<uint32_t>((prim_base >> 32u) & 0xFFFFFFFFu),
++        };
++        st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
++        if (st != NM_EMIT_OK) return st;
++
++        if (flush_lrz) {
++            st = emit_event_write7(writer, LRZ_CACHE_INVALIDATE);
++            if (st != NM_EMIT_OK) return st;
++        }
++    }
++
+     // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
+     // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
+     return writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
+ }
+ 
++NmEmitStatus emit_gmem_concurrent_br_done(IbWriter &writer) {
++    // Baldur 0041 (Mesa tu_cmd_buffer.cc:3798-3800): signal that BR finished reading this pass's
++    // VSC slot so BV's PIPE_BV_WAIT_FOR_BR can advance to reuse the slot safely.
++    const uint32_t inc_br =
++        static_cast<uint32_t>(CP_EVENT_WRITE7_0(
++            .event = DUMMY_EVENT,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM).value) |
++        CP_EVENT_WRITE7_0_INC_BR_COUNT;
++    return writer.emit_pkt7(CP_EVENT_WRITE7, &inc_br, 1);
++}
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1690,6 +1690,7 @@
+             }
+         }
+     };
++    uint32_t cb_vsc_slot_idx = 0u;
+     auto ensure_sysmem_ccu_mode = [&]() -> NmEmitStatus {
+         if (!gmem_ccu_active) {
+             return NM_EMIT_OK;
+@@ -5271,8 +5272,14 @@
+                         const uint64_t vsc_bin_ib2_dw = use_hw_vsc
+                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
+                             : 0ULL;
++                        uint64_t cb_overhead_dw = 0ULL;
++#if NM_PM4_GEN8
++                        if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_concurrent_bin_enabled()) {
++                            cb_overhead_dw = 96ULL;
++                        }
++#endif
+                         const uint64_t vsc_overhead_dw = use_hw_vsc
+-                            ? (176ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
++                            ? (176ULL + cb_overhead_dw + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
+                             : 0ULL;
+                         const uint64_t hoisted_fence_dw =
+                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
+@@ -5437,22 +5444,34 @@
+                             if (gmem_hoisted_wait_fence) {
+                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
+                                 if (st != NM_EMIT_OK) return st;
++                                if (writer.concurrent_bin_active()) {
++                                    st = writer.emit_a840_bv_wait_for_br(false);
++                                    if (st != NM_EMIT_OK) return st;
++                                }
+                             }
+-                            const bool gmem_fb_order =
+-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
+-                            st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active, sep_stencil_ptr);
+-                            if (st != NM_EMIT_OK) return st;
+-                            gmem_ccu_active = true;
+-
+                             const bool gmem_has_oq = !cur_pass_oq.slots.empty();
+                             const uint32_t body_word_count = static_cast<uint32_t>(body_batch.words.size());
+                             const bool split_body_for_fb_load =
+                                 gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
+                             // Hardware VSC Binning Pass gate (formula as at the run below; hoisted so
+-                            // the GMEM LRZ fresh-slot keep decision can see it, PR #71 method).
++                            // both concurrent-binning setup and GMEM LRZ fresh-slot keep see it).
+                             const bool run_hw_vsc = use_hw_vsc && (!gmem_has_oq || nm::kPm4Gen8) && !split_body_for_fb_load &&
+                                                     gmem_budget.use_ib2 && body_word_count > 0u &&
+                                                     !binning_body_batch.words.empty();
++                            const bool cb_pass =
++                                nm::kPm4Gen8 && run_hw_vsc && writer.concurrent_bin_active() && !gmem_has_oq;
++                            if (cb_pass && gmem_lrz_eligible && gmem_lrz_is_reuse) {
++                                // Cross-pass LRZ reuse under concurrent binning: wait for prior BR
++                                // pass to finish writing & flushing LRZ before BV reads it.
++                                st = writer.emit_a840_bv_wait_for_br(false);
++                                if (st != NM_EMIT_OK) return st;
++                            }
++                            const bool gmem_fb_order =
++                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
++                            st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
++                                                         sep_stencil_ptr, cb_pass);
++                            if (st != NM_EMIT_OK) return st;
++                            gmem_ccu_active = true;
+ 
+                             NmSysmemLrzState gmem_lrz_state{};
+                             int32_t gmem_lrz_slot = -1;
+@@ -5486,7 +5505,7 @@
+                                     auto &slot = limits.lrz_tracker->slots[chosen];
+                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                                limits.lrz_tracker->slot_bytes, rp,
+-                                                               gmem_lrz_state, false, 0u);
++                                                               gmem_lrz_state, false, 0u, cb_pass);
+                                     if (st != NM_EMIT_OK) return st;
+                                     if (gmem_lrz_state.active) {
+                                         slot.depth_va = ds.va;
+@@ -5575,11 +5594,31 @@
+                                 st = writer.append_ib2_block(binning_body_batch.words.data(), bin_ib2_count,
+                                                              &bin_ib2_offset);
+                                 if (st != NM_EMIT_OK) return st;
+-                                st = emit_gmem_binning_pass_begin(writer, rp, plan, vsc_plan, limits.vsc_bo_va);
++                                const uint32_t cb_slot = cb_pass
++                                    ? ((cb_vsc_slot_idx++) % std::max<uint32_t>(1u, writer.concurrent_bin_br_offset()))
++                                    : 0u;
++                                const uint64_t vsc_va =
++                                    limits.vsc_bo_va + static_cast<uint64_t>(cb_slot) * NM_A740_VSC_MIN_BO_BYTES;
++                                if (cb_pass) {
++                                    // Baldur 0041 (Mesa tu_cmd_buffer.cc A8XX concurrent binning):
++                                    // switch from BOTH (preamble + LRZ base setup) to BV, wait if
++                                    // BV is BR_OFFSET passes ahead of BR, then run deferred LRZ_CLEAR on BV.
++                                    const uint32_t bv_thr = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BV);
++                                    st = writer.emit_pkt7(CP_THREAD_CONTROL, &bv_thr, 1);
++                                    if (st != NM_EMIT_OK) return st;
++                                    const uint32_t bv_wait = CP_BV_BR_COUNT_OPS_0_OP(PIPE_BV_WAIT_FOR_BR);
++                                    st = writer.emit_pkt7(CP_BV_BR_COUNT_OPS, &bv_wait, 1);
++                                    if (st != NM_EMIT_OK) return st;
++                                    if (gmem_lrz_state.active && !gmem_lrz_is_reuse) {
++                                        st = emit_sysmem_lrz_clear_event_only(writer);
++                                        if (st != NM_EMIT_OK) return st;
++                                    }
++                                }
++                                st = emit_gmem_binning_pass_begin(writer, rp, plan, vsc_plan, vsc_va);
+                                 if (st != NM_EMIT_OK) return st;
+                                 st = writer.emit_ib2_call(bin_ib2_offset, bin_ib2_count);
+                                 if (st != NM_EMIT_OK) return st;
+-                                st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
++                                st = emit_gmem_binning_pass_end(writer, vsc_va, gmem_lrz_state.active, cb_pass);
+                                 if (st != NM_EMIT_OK) return st;
+ #if NM_PM4_GEN8
+                                 if (gmem_lrz_state.active) {
+@@ -5681,6 +5720,10 @@
+                                     }
+                                 }
+                             }
++                            if (cb_pass) {
++                                st = emit_gmem_concurrent_br_done(writer);
++                                if (st != NM_EMIT_OK) return st;
++                            }
+                             // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
+                             // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
+                             // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
+@@ -6470,7 +6513,9 @@
+                         ? 1u
+                         : ((refl.shared_size_bytes - 1u) / 1024u);
+                     cs.thread128 = (refl.threadsize_mode != 0);
+-                    cs.early_preamble = (refl.flags & NM_CS_REFLECT_EARLY_PREAMBLE) != 0;
++                    cs.early_preamble = (refl.flags & NM_CS_REFLECT_EARLY_PREAMBLE) != 0 &&
++                                        (refl.instrlen > 0u) &&
++                                        (cs.shader_va != 0ULL);
+                     cs.bindless_tex = (refl.flags & NM_CS_REFLECT_BINDLESS_TEX) != 0;
+                     cs.bindless_samp = (refl.flags & NM_CS_REFLECT_BINDLESS_SAMP) != 0;
+                     cs.bindless_uav = (refl.flags & NM_CS_REFLECT_BINDLESS_UAV) != 0;

@@ -1,0 +1,479 @@
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -74,6 +74,13 @@
+  * lives at texture creation (ObjC), the A8XX descriptor route and the mipgen emitter. */
+ int nm_a740_ubwc_mip_enabled(void);
+ 
++/* Baldur 0040: NM_A840_UBWC_D32FS8 (default on for Gen8): split-plane UBWC 4.0 layout for the
++ * D32F plane of NM_FMT_DEPTH32_FLOAT_STENCIL8 (with the separate TILE6_3 S8 plane appended at
++ * a 4 KiB-aligned offset after the UBWC flag + pixel planes). Strictly gated on Gen8 chip IDs
++ * (0x44xxxxxx, including Adreno 840 0x44050a31) + opt-out NM_A840_UBWC_D32FS8=0. */
++int nm_a840_ubwc_d32fs8_enabled(void);
++int nm_chip_ubwc_d32fs8_allowed(uint32_t chip_id);
++
+ /* Compute exact Adreno 740 UBWC 4.0 macrotile + flag metadata layout.
+  * Returns NM_EMIT_ERR_UNSUPPORTED_FEATURE for ineligible formats/widths/samples. */
+ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+@@ -84,6 +91,19 @@
+                                           uint32_t layers,
+                                           NmA740Ubwc4Layout *out_layout);
+ 
++/* Chip-aware UBWC 4.0 layout calculator (Baldur 0040): enables split-plane D32F UBWC4 +
++ * trailing TILE6_3 S8 layout for NM_FMT_DEPTH32_FLOAT_STENCIL8 strictly when
++ * nm_chip_ubwc_d32fs8_allowed(chip_id) != 0; identical to nm_a740_compute_ubwc4_layout
++ * for all other formats and for Gen7 chips. */
++NmEmitStatus nm_a740_compute_ubwc4_layout_for_chip(uint32_t chip_id,
++                                                   uint32_t width,
++                                                   uint32_t height,
++                                                   uint16_t pixel_format,
++                                                   uint32_t sample_count,
++                                                   uint32_t mip_levels,
++                                                   uint32_t layers,
++                                                   NmA740Ubwc4Layout *out_layout);
++
+ /* Validate an existing UBWC 4.0 surface BO (4 KiB base VA, exact macrotile pitch,
+  * and sufficient backing size when check_size != 0) and compute its layout. */
+ NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
+@@ -98,6 +118,32 @@
+                                             uint32_t layers,
+                                             NmA740Ubwc4Layout *out_layout);
+ 
++/* Chip-aware UBWC 4.0 surface BO validator (Baldur 0040). */
++NmEmitStatus nm_a740_validate_ubwc4_surface_for_chip(uint32_t chip_id,
++                                                     uint64_t bo_va,
++                                                     uint64_t size_bytes,
++                                                     uint32_t check_size,
++                                                     uint32_t width,
++                                                     uint32_t height,
++                                                     uint32_t stride_bytes,
++                                                     uint16_t pixel_format,
++                                                     uint32_t sample_count,
++                                                     uint32_t mip_levels,
++                                                     uint32_t layers,
++                                                     NmA740Ubwc4Layout *out_layout);
++
++/* Baldur 0040: Multi-layer / 2D-array / cubemap UBWC 4.0 slice & mip offset helper matching
++ * Mesa fdl6_layout.c (layer_first = true: flag_off = layer * flag_layer_size + level_flag_offset,
++ * pixel_off = pixel_offset + layer * pixel_layer_size + level_pixel_offset). */
++NmEmitStatus nm_a740_ubwc4_slice_offsets(const NmA740Ubwc4Layout *layout,
++                                         uint32_t layer,
++                                         uint32_t total_layers,
++                                         uint32_t mip_level,
++                                         uint64_t *out_flag_offset,
++                                         uint64_t *out_pixel_offset,
++                                         uint32_t *out_pixel_pitch,
++                                         uint32_t *out_flag_pitch);
++
+ typedef struct NmA740Tiled63Layout {
+     uint32_t cpp;
+     uint32_t pitchalign_rel;
+@@ -142,6 +188,16 @@
+                                                  uint64_t *out_stencil_offset,
+                                                  NmA740Tiled63Layout *out_stencil_layout);
+ 
++/* Baldur 0040: Compute the separate TILE6_3 1B/px*samples stencil plane offset (4 KiB-aligned
++ * after all layers of the UBWC 4.0 D32F flag + pixel planes) and layout inside a combined
++ * Gen8 NM_FMT_DEPTH32_FLOAT_STENCIL8 UBWC_4 BO. Gated on nm_a840_ubwc_d32fs8_enabled(). */
++NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
++                                                      uint32_t height,
++                                                      uint32_t sample_count,
++                                                      uint32_t layers,
++                                                      uint64_t *out_stencil_offset,
++                                                      NmA740Tiled63Layout *out_stencil_layout);
++
+ #define NM_A740_DS_MAX_MIP_LEVELS UINT32_C(15)
+ 
+ /* One layer of a 1x TILE6_3 depth/stencil texture with mip levels, packed as Mesa packs it
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -151,10 +151,12 @@
+     }
+ }
+ 
+-uint32_t base_cpp_ubwc(uint16_t fmt) {
++uint32_t base_cpp_ubwc(uint16_t fmt, bool allow_d32fs8) {
+     // Match Mesa 85fda3b36405 tu_image.cc:341-357, fd6_resource.cc:80-113, and freedreno_devices.py:
+     // - Adreno 740/750 have `has_8bpp_ubwc = false` (all 8bpp 1-plane formats R8*/A8_UNORM must NOT use UBWC).
+     // - RGB9E5_FLOAT (`VK_FORMAT_E5B9G9R9_UFLOAT_PACK32`) and SNORM formats do not use UBWC.
++    // - Baldur 0040: NM_FMT_DEPTH32_FLOAT_STENCIL8 uses split-plane UBWC 4.0 (4 Bpp D32F UBWC4 +
++    //   separate TILE6_3 S8 plane) strictly when allow_d32fs8 is true (Gen8 + NM_A840_UBWC_D32FS8!=0).
+     switch (fmt) {
+         case NM_FMT_R16_UNORM:
+         case NM_FMT_R16_UINT:
+@@ -185,6 +187,8 @@
+         case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:     return 4u;
++        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
++            return allow_d32fs8 ? 4u : 0u;
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RG32_SINT:
+         case NM_FMT_RG32_FLOAT:
+@@ -255,13 +259,29 @@
+     return enabled;
+ }
+ 
+-NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+-                                          uint32_t height,
+-                                          uint16_t pixel_format,
+-                                          uint32_t sample_count,
+-                                          uint32_t mip_levels,
+-                                          uint32_t layers,
+-                                          NmA740Ubwc4Layout *out_layout) {
++int nm_a840_ubwc_d32fs8_enabled(void) {
++    // Baldur 0040: NM_A840_UBWC_D32FS8 (read once, default on): enables Gen8 split-plane
++    // UBWC 4.0 layout for NM_FMT_DEPTH32_FLOAT_STENCIL8 (D32F UBWC4 + separate TILE6_3 S8).
++    // Opt-out via NM_A840_UBWC_D32FS8=0.
++    static const int enabled = []() {
++        const char *env = std::getenv("NM_A840_UBWC_D32FS8");
++        return !(env && env[0] == '0' && env[1] == '\0');
++    }();
++    return enabled;
++}
++
++int nm_chip_ubwc_d32fs8_allowed(uint32_t chip_id) {
++    return ((chip_id >> 24u) == 0x44u && nm_a840_ubwc_d32fs8_enabled() != 0) ? 1 : 0;
++}
++
++NmEmitStatus nm_a740_compute_ubwc4_layout_for_chip(uint32_t chip_id,
++                                                   uint32_t width,
++                                                   uint32_t height,
++                                                   uint16_t pixel_format,
++                                                   uint32_t sample_count,
++                                                   uint32_t mip_levels,
++                                                   uint32_t layers,
++                                                   NmA740Ubwc4Layout *out_layout) {
+     if (!out_layout) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -296,8 +316,15 @@
+     if (mips > 1u && !nm_a740_ubwc_mip_enabled()) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
++    if (mips > 1u && samples > 1u) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++    }
++    if (mips > 1u && (std::max(width, height) >> (mips - 1u)) == 0u) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
+ 
+-    const uint32_t base_cpp = base_cpp_ubwc(pixel_format);
++    const bool allow_d32fs8 = (nm_chip_ubwc_d32fs8_allowed(chip_id) != 0);
++    const uint32_t base_cpp = base_cpp_ubwc(pixel_format, allow_d32fs8);
+     if (base_cpp == 0u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+@@ -347,13 +374,16 @@
+     uint64_t pixel_cum = 0u;
+     uint64_t flag_cum = 0u;
+     uint32_t h0_aligned = 0u;
++    const bool is_depth_fmt =
++        (pixel_format == NM_FMT_DEPTH16_UNORM ||
++         pixel_format == NM_FMT_DEPTH32_FLOAT ||
++         pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+     for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+         const uint32_t lw = std::max(1u, width >> lvl);
+         const uint32_t lh = std::max(1u, height >> lvl);
+         // Mesa: depth/stencil images are tile_all (fd6_layout.c:163-165), so they never take
+-        // the linear fallback. The UBWC-eligible depth formats here are D16/D32F.
+-        const bool level_linear = lw < 16u && pixel_format != NM_FMT_DEPTH16_UNORM &&
+-                                  pixel_format != NM_FMT_DEPTH32_FLOAT;
++        // the linear fallback.
++        const bool level_linear = (lw < 16u) && !is_depth_fmt;
+         const uint32_t l_pitch = align_up_u32(std::max(1u, pitch0 >> lvl), pitch_align_bytes);
+         uint32_t nblocksy = lh;
+         if (!level_linear) {
+@@ -366,7 +396,7 @@
+             h0_aligned = nblocksy;
+         }
+         const uint64_t slice_size = static_cast<uint64_t>(nblocksy) * static_cast<uint64_t>(l_pitch);
+-        if (pixel_cum > UINT32_MAX || slice_size > UINT32_MAX) {
++        if (slice_size > UINT32_MAX || pixel_cum > UINT32_MAX - slice_size) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+         out_layout->level_linear[lvl] = level_linear ? 1u : 0u;
+@@ -376,11 +406,15 @@
+         pixel_cum += slice_size;
+         if (!level_linear) {
+             pixel_cum = align_up_u64(pixel_cum, NM_A740_UBWC_BASE_ALIGN);
++            if (pixel_cum > UINT32_MAX) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
+             const uint32_t mp = align_up_u32(std::max(1u, ubwc_width0 >> lvl), NM_A740_UBWC_FLAG_PITCH_ALIGN);
+             const uint32_t mh = align_up_u32(std::max(1u, ubwc_height0 >> lvl), ubwc_h_align);
+             const uint64_t m_sz = align_up_u64(static_cast<uint64_t>(mp) * static_cast<uint64_t>(mh),
+                                                NM_A740_UBWC_FLAG_PLANE_ALIGN);
+-            if (flag_cum > UINT32_MAX || m_sz > UINT32_MAX) {
++            if (m_sz > UINT32_MAX || flag_cum > UINT32_MAX - m_sz ||
++                ((mp >> 6u) & 0xFFFFFF80u) != 0u) {
+                 return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+             }
+             out_layout->level_flag_pitch[lvl] = mp;
+@@ -391,6 +425,22 @@
+     }
+     const uint64_t pixel_layer_size = align_up_u64(pixel_cum, NM_A740_UBWC_BASE_ALIGN);
+     const uint64_t flag_layer_size = flag_cum;
++
++    // Baldur 0040: validate ALL hardware register field limits BEFORE packing
++    // A6XX_RB_DEPTH_FLAG_BUFFER_PITCH (prevents debug assert abort on oversized surfaces):
++    //   RB_DEPTH_FLAG_BUFFER_PITCH.PITCH: (pitch >> 6) fits in 7 bits (<= 8128 B)
++    //   RB_*_FLAG_BUFFER_PITCH.ARRAY_PITCH: ((flag_layer_size >> 2) >> 7) fits in 17 bits
++    //   TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH: ((flag_layer_size >> 2) >> 4) fits in 17 bits
++    //   A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET: 4 KiB aligned
++    if (pixel_layer_size > UINT32_MAX || flag_layer_size > UINT32_MAX ||
++        (pixel_layer_size & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL ||
++        (flag_layer_size & (NM_A740_UBWC_FLAG_PLANE_ALIGN - 1u)) != 0ULL ||
++        ((ubwc_width0 >> 6u) & 0xFFFFFF80u) != 0u ||
++        (((flag_layer_size >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL ||
++        (((flag_layer_size >> 2u) >> 7u) & 0xFFFE0000ULL) != 0ULL) {
++        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    }
++
+     out_layout->mip_levels = mips;
+     for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+         if (!out_layout->level_linear[lvl]) {
+@@ -402,21 +452,45 @@
+         }
+     }
+ 
+-    // Check hardware register field limits before packing FLAG_BUFFER_PITCH & TEX_MEMOBJ_9:
+-    //   RB_DEPTH_FLAG_BUFFER_PITCH.PITCH: (pitch >> 6) fits in 7 bits (<= 8128 B)
+-    //   RB_*_FLAG_BUFFER_PITCH.ARRAY_PITCH: ((flag_layer_size >> 2) >> 7) fits in 17 bits
+-    //   TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH: ((flag_layer_size >> 2) >> 4) fits in 17 bits
+-    if (pixel_layer_size > UINT32_MAX || flag_layer_size > UINT32_MAX ||
+-        ((ubwc_width0 >> 6u) & 0xFFFFFF80u) != 0u ||
+-        (((flag_layer_size >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
++    if (flag_layer_size > UINT64_MAX / static_cast<uint64_t>(nlayers) ||
++        pixel_layer_size > UINT64_MAX / static_cast<uint64_t>(nlayers)) {
+         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+     }
+-
+     const uint64_t flag_total = flag_layer_size * static_cast<uint64_t>(nlayers);
+     const uint64_t pixel_total = pixel_layer_size * static_cast<uint64_t>(nlayers);
+     if (flag_total > UINT64_MAX - pixel_total) {
+         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+     }
++    uint64_t total_bo_bytes = flag_total + pixel_total;
++    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        // Baldur 0040: append 4 KiB-aligned separate TILE6_3 S8 plane(s) after the UBWC 4.0
++        // D32F flag + pixel planes (for single-layer and multi-layer 2D-array / cubemap D32FS8).
++        uint64_t stencil_total = 0ULL;
++        if (mips > 1u) {
++            NmA740DsMipLayout st_mip{};
++            NmEmitStatus sst = nm_a740_compute_ds_mip_layout(
++                width, height, NM_FMT_STENCIL8, mips, &st_mip);
++            if (sst != NM_EMIT_OK) {
++                return sst;
++            }
++            if (static_cast<uint64_t>(st_mip.layer_size) > UINT64_MAX / static_cast<uint64_t>(nlayers)) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            stencil_total = static_cast<uint64_t>(st_mip.layer_size) * static_cast<uint64_t>(nlayers);
++        } else {
++            NmA740Tiled63Layout st_layout{};
++            NmEmitStatus sst = nm_a740_compute_tiled63_layout(
++                width, height, NM_FMT_STENCIL8, samples, nlayers, &st_layout);
++            if (sst != NM_EMIT_OK) {
++                return sst;
++            }
++            stencil_total = st_layout.total_bo_bytes;
++        }
++        if (total_bo_bytes > UINT64_MAX - stencil_total) {
++            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        }
++        total_bo_bytes += stencil_total;
++    }
+ 
+     const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+         .pitch = ubwc_width0,
+@@ -438,28 +512,41 @@
+     out_layout->flag_logw = ceil_log2_u32(ceil_div_u32(width, bw));
+     out_layout->flag_logh = ceil_log2_u32(ceil_div_u32(height, bh));
+     out_layout->flag_pitch_reg_val = static_cast<uint32_t>(pitch_reg.value);
+-    out_layout->total_bo_bytes = flag_total + pixel_total;
++    out_layout->total_bo_bytes = total_bo_bytes;
+     return NM_EMIT_OK;
+ }
+ 
+-NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
+-                                            uint64_t size_bytes,
+-                                            uint32_t check_size,
+-                                            uint32_t width,
+-                                            uint32_t height,
+-                                            uint32_t stride_bytes,
+-                                            uint16_t pixel_format,
+-                                            uint32_t sample_count,
+-                                            uint32_t mip_levels,
+-                                            uint32_t layers,
+-                                            NmA740Ubwc4Layout *out_layout) {
++NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
++                                          uint32_t height,
++                                          uint16_t pixel_format,
++                                          uint32_t sample_count,
++                                          uint32_t mip_levels,
++                                          uint32_t layers,
++                                          NmA740Ubwc4Layout *out_layout) {
++    return nm_a740_compute_ubwc4_layout_for_chip(
++        0u, width, height, pixel_format, sample_count, mip_levels, layers, out_layout);
++}
++
++NmEmitStatus nm_a740_validate_ubwc4_surface_for_chip(uint32_t chip_id,
++                                                     uint64_t bo_va,
++                                                     uint64_t size_bytes,
++                                                     uint32_t check_size,
++                                                     uint32_t width,
++                                                     uint32_t height,
++                                                     uint32_t stride_bytes,
++                                                     uint16_t pixel_format,
++                                                     uint32_t sample_count,
++                                                     uint32_t mip_levels,
++                                                     uint32_t layers,
++                                                     NmA740Ubwc4Layout *out_layout) {
+     if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     NmA740Ubwc4Layout tmp{};
+     NmA740Ubwc4Layout *dst = out_layout ? out_layout : &tmp;
++    const uint32_t gen8_d32s8_key = (nm_chip_ubwc_d32fs8_allowed(chip_id) != 0) ? 1u : 0u;
+     // NM-P3 item 6 (PR #71 rank 7): 8-slot direct-mapped TLS cache of the pure layout
+-    // computation, keyed on its full input tuple. Hit/miss produce identical layouts.
++    // computation, keyed on its full input tuple including Gen8 D32FS8 eligibility.
+     struct UbwcCacheEntry {
+         uint32_t width = 0u;
+         uint32_t height = 0u;
+@@ -467,25 +554,28 @@
+         uint32_t sample_count = 0u;
+         uint32_t mip_levels = 0u;
+         uint32_t layers = 0u;
++        uint32_t gen8_d32s8 = 0u;
+         NmA740Ubwc4Layout layout{};
+         bool valid = false;
+     };
+     static thread_local UbwcCacheEntry s_cache[8]{};
+     const uint32_t h = ((width * 2654435761u) ^ (height * 2246822519u) ^
+                         (static_cast<uint32_t>(pixel_format) * 3266489917u) ^
+-                        (sample_count * 668265263u) ^ (mip_levels << 4u) ^ layers) & 7u;
++                        (sample_count * 668265263u) ^ (mip_levels << 4u) ^ layers ^
++                        (gen8_d32s8_key << 2u)) & 7u;
+     auto &ce = s_cache[h];
+     if (ce.valid && ce.width == width && ce.height == height &&
+         ce.pixel_format == pixel_format && ce.sample_count == sample_count &&
+-        ce.mip_levels == mip_levels && ce.layers == layers) {
++        ce.mip_levels == mip_levels && ce.layers == layers &&
++        ce.gen8_d32s8 == gen8_d32s8_key) {
+         *dst = ce.layout;
+     } else {
+-        NmEmitStatus st = nm_a740_compute_ubwc4_layout(
+-            width, height, pixel_format, sample_count, mip_levels, layers, dst);
++        NmEmitStatus st = nm_a740_compute_ubwc4_layout_for_chip(
++            chip_id, width, height, pixel_format, sample_count, mip_levels, layers, dst);
+         if (st != NM_EMIT_OK) {
+             return st;
+         }
+-        ce = {width, height, pixel_format, sample_count, mip_levels, layers, *dst, true};
++        ce = {width, height, pixel_format, sample_count, mip_levels, layers, gen8_d32s8_key, *dst, true};
+     }
+     if (stride_bytes != dst->pixel_pitch) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+@@ -496,6 +586,61 @@
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va,
++                                            uint64_t size_bytes,
++                                            uint32_t check_size,
++                                            uint32_t width,
++                                            uint32_t height,
++                                            uint32_t stride_bytes,
++                                            uint16_t pixel_format,
++                                            uint32_t sample_count,
++                                            uint32_t mip_levels,
++                                            uint32_t layers,
++                                            NmA740Ubwc4Layout *out_layout) {
++    return nm_a740_validate_ubwc4_surface_for_chip(
++        0u, bo_va, size_bytes, check_size, width, height, stride_bytes,
++        pixel_format, sample_count, mip_levels, layers, out_layout);
++}
++
++NmEmitStatus nm_a740_ubwc4_slice_offsets(const NmA740Ubwc4Layout *layout,
++                                         uint32_t layer,
++                                         uint32_t total_layers,
++                                         uint32_t mip_level,
++                                         uint64_t *out_flag_offset,
++                                         uint64_t *out_pixel_offset,
++                                         uint32_t *out_pixel_pitch,
++                                         uint32_t *out_flag_pitch) {
++    if (!layout || layout->mip_levels == 0u || layout->mip_levels > NM_A740_UBWC_MAX_MIP_LEVELS) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    const uint32_t nlayers = total_layers ? total_layers : 1u;
++    if (nlayers > 2048u || layer >= nlayers || mip_level >= layout->mip_levels) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    const uint64_t layer_px_off =
++        static_cast<uint64_t>(layer) * static_cast<uint64_t>(layout->pixel_layer_size);
++    const uint64_t px_off =
++        layout->pixel_offset + layer_px_off + static_cast<uint64_t>(layout->level_pixel_offset[mip_level]);
++    if (px_off > layout->total_bo_bytes) {
++        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    }
++    uint64_t fl_off = 0ULL;
++    uint32_t fl_pitch = 0u;
++    if (layout->level_linear[mip_level] == 0u) {
++        fl_off = static_cast<uint64_t>(layer) * static_cast<uint64_t>(layout->flag_layer_size) +
++                 static_cast<uint64_t>(layout->level_flag_offset[mip_level]);
++        if (fl_off >= layout->flag_total_bytes) {
++            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        }
++        fl_pitch = layout->level_flag_pitch[mip_level];
++    }
++    if (out_flag_offset) *out_flag_offset = fl_off;
++    if (out_pixel_offset) *out_pixel_offset = px_off;
++    if (out_pixel_pitch) *out_pixel_pitch = layout->level_pitch[mip_level];
++    if (out_flag_pitch) *out_flag_pitch = fl_pitch;
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
+                                             uint32_t height,
+                                             uint16_t pixel_format,
+@@ -657,6 +802,39 @@
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
++                                                      uint32_t height,
++                                                      uint32_t sample_count,
++                                                      uint32_t layers,
++                                                      uint64_t *out_stencil_offset,
++                                                      NmA740Tiled63Layout *out_stencil_layout) {
++    if (!out_stencil_offset || !out_stencil_layout) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    if (!nm_a840_ubwc_d32fs8_enabled()) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++    }
++    const uint32_t nlayers = layers ? layers : 1u;
++    if (nlayers > 2048u) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    NmA740Ubwc4Layout d_ubwc{};
++    NmEmitStatus dst = nm_a740_compute_ubwc4_layout(
++        width, height, NM_FMT_DEPTH32_FLOAT, sample_count, 1u, nlayers, &d_ubwc);
++    if (dst != NM_EMIT_OK) {
++        return dst;
++    }
++    NmEmitStatus sst = nm_a740_compute_tiled63_layout(
++        width, height, NM_FMT_STENCIL8, sample_count, nlayers, out_stencil_layout);
++    if (sst != NM_EMIT_OK) {
++        return sst;
++    }
++    // Separate TILE6_3 S8 plane sits immediately after all layers of the UBWC 4.0 D32F
++    // flag + pixel planes (guaranteed 4 KiB-aligned because both planes are 4 KiB-aligned).
++    *out_stencil_offset = d_ubwc.total_bo_bytes;
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_compute_ds_mip_layout(uint32_t width,
+                                            uint32_t height,
+                                            uint16_t pixel_format,

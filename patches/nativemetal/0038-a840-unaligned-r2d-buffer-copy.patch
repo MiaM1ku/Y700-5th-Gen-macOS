@@ -1,0 +1,392 @@
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -143,6 +143,16 @@
+     return enabled;
+ }
+ 
++// Baldur 0038: Gen8 R2D unaligned buffer copy & precise CP_BLIT CCU color/blit dirty domains.
++// Default ON on Gen8; opt-out via NM_A840_R2D_UNALIGNED_COPY=0.
++bool a840_r2d_unaligned_copy_dirty_enabled() {
++    static const bool enabled = []() {
++        const char *e = std::getenv("NM_A840_R2D_UNALIGNED_COPY");
++        return !(e && e[0] == '0' && e[1] == '\0');
++    }();
++    return enabled;
++}
++
+ namespace {
+ 
+ // The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and
+@@ -181,6 +191,15 @@
+                 return 0u;
+             }
+             return IbWriter::NM_DIRTY_ALL;
++        case CP_BLIT:
++            // Baldur 0038: A2D blits write through CCU color + blit cache (never CCU depth or
++            // UCHE shader writes), matching A7XX dirty-domain tracking and avoiding spurious
++            // CCU_CLEAN_DEPTH / CACHE_CLEAN around R2D buffer copies.
++            if (a840_r2d_unaligned_copy_dirty_enabled()) {
++                return IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_BLIT_CACHE |
++                       IbWriter::NM_DIRTY_IMAGE_WRITE;
++            }
++            return IbWriter::NM_DIRTY_ALL;
+         case CP_EVENT_WRITE7:
+             if (count == 0u) return IbWriter::NM_DIRTY_ALL;
+             switch ((payload[0] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT) {
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1730,6 +1730,111 @@
+         return false;
+     };
+ #endif
++    // Baldur 0038 (simonpham 0112): Gen8 R2D unaligned buffer copy & non-overlapping copy-run
++    // coalescing (elides false planner BLIT->BLIT barriers between disjoint copies into the same
++    // buffer, keeping one FMT6_32_UINT A2D setup across up to 64 consecutive copies).
++    // Opt-out: NM_A840_R2D_UNALIGNED_COPY=0 (also honors NM_A840_A2D_COPY=0 & DISABLE_A2D_COPY_BUF).
++    static const bool a840_r2d_unaligned_copy_on = []() {
++        if constexpr (!nm::kPm4Gen8) {
++            return false;
++        } else {
++            const char *v = getenv("NM_A840_R2D_UNALIGNED_COPY");
++            if (v && v[0] == '0' && v[1] == '\0') return false;
++            const char *v2 = getenv("NM_A840_A2D_COPY");
++            if (v2 && v2[0] == '0') return false;
++            return true;
++        }
++    }();
++    static const bool disable_a2d_copy_buf_batch = []() {
++        const char *v = getenv("NATIVE_METAL_DISABLE_A2D_COPY_BUF");
++        return v && v[0] && v[0] != '0';
++    }();
++    static const bool a840_a2d_copy_disabled_batch = []() {
++        const char *v = getenv("NM_A840_A2D_COPY");
++        return v && v[0] == '0';
++    }();
++    static const uint64_t a2d_copy_min_bytes_batch = []() -> uint64_t {
++        const char *v = getenv("NATIVE_METAL_A2D_COPY_MIN_BYTES");
++        const uint64_t usual = (nm::kPm4Gen8 && a840_r2d_unaligned_copy_on) ? 64ULL : 65536ULL;
++        if (!v || !v[0]) return usual;
++        long long x = strtoll(v, nullptr, 10);
++        const long long floor_b = (nm::kPm4Gen8 && a840_r2d_unaligned_copy_on) ? 4LL : 4096LL;
++        return (x >= floor_b) ? static_cast<uint64_t>(x) : usual;
++    }();
++    auto is_a2d_copy_buf_cmd_batch = [&](const NmCommandRecord &c) -> bool {
++        if ((nm::kPm4Gen8 && a840_a2d_copy_disabled_batch) || disable_a2d_copy_buf_batch ||
++            c.opcode != NM_CMD_BLIT_COPY_BUFFER) {
++            return false;
++        }
++        const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
++        if (s == 0 || d == 0 || sz < a2d_copy_min_bytes_batch || ((s | d | sz) & 3u) != 0u) {
++            return false;
++        }
++        if (s > UINT64_MAX - sz || d > UINT64_MAX - sz) return false;
++        if (!(nm::kPm4Gen8 && a840_r2d_unaligned_copy_on) && ((s & 63u) != (d & 63u))) return false;
++        return (d >= s + sz) || (s >= d + sz);
++    };
++    struct EmitterCopyRun {
++        enum : uint32_t { kMaxCopies = 64u };
++        bool active = false;
++        uint32_t count = 0u;
++        uint32_t last_ci = UINT32_MAX;
++        uint32_t skipped_barrier_ci = UINT32_MAX;
++        uint32_t segment = ~0u;
++        std::pair<uint64_t, uint64_t> reads[kMaxCopies]{};
++        std::pair<uint64_t, uint64_t> writes[kMaxCopies]{};
++
++        void reset() {
++            active = false;
++            count = 0u;
++            last_ci = UINT32_MAX;
++            skipped_barrier_ci = UINT32_MAX;
++            segment = ~0u;
++        }
++        static bool overlaps(std::pair<uint64_t, uint64_t> a, std::pair<uint64_t, uint64_t> b) {
++            return a.first < b.second && b.first < a.second;
++        }
++        bool can_continue(uint64_t s0, uint64_t s1, uint64_t d0, uint64_t d1) const {
++            if (!active || count == 0u || count >= kMaxCopies) return false;
++            const std::pair<uint64_t, uint64_t> s{s0, s1}, d{d0, d1};
++            for (uint32_t i = 0u; i < count; ++i) {
++                if (overlaps(writes[i], s) || overlaps(writes[i], d) || overlaps(reads[i], d)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        void record(uint32_t ci_idx, uint32_t seg, uint64_t s0, uint64_t s1, uint64_t d0, uint64_t d1) {
++            if (count >= kMaxCopies) reset();
++            active = true;
++            reads[count] = {s0, s1};
++            writes[count] = {d0, d1};
++            ++count;
++            last_ci = ci_idx;
++            segment = seg;
++        }
++    };
++    EmitterCopyRun copy_run{};
++    auto is_skippable_copy_run_barrier = [&](uint32_t b_ci) -> bool {
++        if constexpr (!nm::kPm4Gen8) {
++            (void)b_ci;
++            return false;
++        } else {
++            if (!a840_r2d_unaligned_copy_on || !copy_run.active || writer.in_pass()) return false;
++            if (b_ci != copy_run.last_ci + 1u || b_ci + 1u >= hdr.command_count) return false;
++            const NmCommandRecord &bc = commands[b_ci];
++            if (bc.opcode != NM_CMD_BARRIER) return false;
++            const uint32_t b_src = static_cast<uint32_t>(bc.inline_args[0] & 0xFFFFFFFFu);
++            const uint32_t b_dst = static_cast<uint32_t>(bc.inline_args[1] & 0xFFFFFFFFu);
++            const uint32_t b_hints = static_cast<uint32_t>(bc.inline_args[2] & 0xFFFFFFFFu);
++            if (b_src != NM_STAGE_BLIT || b_dst != NM_STAGE_BLIT || b_hints != 0u) return false;
++            const NmCommandRecord &nc = commands[b_ci + 1u];
++            if (!is_a2d_copy_buf_cmd_batch(nc)) return false;
++            const uint64_t ns = nc.inline_args[0], nd = nc.inline_args[1], nsz = nc.inline_args[2];
++            return copy_run.can_continue(ns, ns + nsz, nd, nd + nsz);
++        }
++    };
++
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -7066,47 +7171,19 @@
+                 }
+                 const uint64_t total_dwords = size_bytes / 4u;
+                 const bool non_overlapping =
+-                    (dst_va >= src_va + size_bytes) || (src_va >= dst_va + size_bytes);
++                    (src_va <= UINT64_MAX - size_bytes) &&
++                    (dst_va <= UINT64_MAX - size_bytes) &&
++                    ((dst_va >= src_va + size_bytes) || (src_va >= dst_va + size_bytes));
+                 static const bool disable_cp_memcpy = []() {
+                     const char *v = getenv("NATIVE_METAL_DISABLE_CP_MEMCPY");
+                     return v && v[0] && v[0] != '0';
+                 }();
+-                static const bool disable_a2d_copy_buf = []() {
+-                    const char *v = getenv("NATIVE_METAL_DISABLE_A2D_COPY_BUF");
+-                    return v && v[0] && v[0] != '0';
+-                }();
+-                static const uint64_t a2d_copy_min_bytes = []() -> uint64_t {
+-                    const char *v = getenv("NATIVE_METAL_A2D_COPY_MIN_BYTES");
+-                    if (!v || !v[0]) return 65536ULL;
+-                    long long x = strtoll(v, nullptr, 10);
+-                    return (x >= 4096LL) ? static_cast<uint64_t>(x) : 65536ULL;
+-                }();
+                 static const bool log_blit_stats = []() {
+                     const char *v = getenv("NATIVE_METAL_LOG_BLIT_STATS");
+                     return v && v[0] && v[0] != '0';
+                 }();
+                 static std::atomic<uint64_t> g_cb_a2d_n{0}, g_cb_a2d_b{0}, g_cb_cp_n{0}, g_cb_cp_b{0}, g_cb_unaligned_b{0};
+-                // NM_A840_A2D_COPY (read once): on gen8 the A2D buffer copy is on by default and
+-                // =0 restores the 0047 CP_MEMCPY path; A7XX is unchanged.
+-                static const bool a840_a2d_copy_disabled = []() {
+-                    const char *v = getenv("NM_A840_A2D_COPY");
+-                    return v && v[0] == '0';
+-                }();
+-                auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
+-                    // iceland NMUP7 (0047) gated the A2D buffer copy off gen8 wholesale. Lifted
+-                    // for the aligned case behind NM_A840_A2D_COPY: every A2D register below is
+-                    // NM_PM4_CHIP-templated (the same builders the gen8 texture copy/clear paths
+-                    // already run), and the A8XX source form matches Turnip tu_clear_blit.cc
+-                    // r2d_src (CHIP >= A8XX: exact VA, start_offset_texels = 0 — the CP_MEM_TO_MEM
+-                    // head span above 64-aligns both ends, as the s/d mod-64 test requires).
+-                    // Unaligned / overlapping copies keep the CP_MEMCPY fallback below.
+-                    if ((nm::kPm4Gen8 && a840_a2d_copy_disabled) || disable_a2d_copy_buf ||
+-                        c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+-                    const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+-                    if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
+-                    if (((s & 63u) != (d & 63u))) return false;
+-                    return (d >= s + sz) || (s >= d + sz);
+-                };
++                auto &is_a2d_copy_buf_cmd = is_a2d_copy_buf_cmd_batch;
+                 auto emit_m2m_span = [&](uint64_t s_va, uint64_t d_va, uint64_t span_bytes) -> NmEmitStatus {
+                     uint64_t copied = 0;
+                     while (copied < span_bytes) {
+@@ -7138,6 +7215,162 @@
+                     return NM_EMIT_OK;
+                 };
+ 
++                // Baldur 0038 (simonpham 0112): Gen8 unaligned R2D buffer copy (>= 64 B, any 4B-aligned
++                // src/dst VA). Uses A6XX_TEX_IMG_BUFFER (Turnip r2d_src_buffer_unaligned) and one uniform
++                // FMT6_32_UINT format across head/body/tail rectangles (Turnip handle_buffer_unaligned_store)
++                // so CCU lines stay coherent across consecutive non-overlapping copies in copy_run.
++                if constexpr (nm::kPm4Gen8) {
++                    if (a840_r2d_unaligned_copy_on && is_a2d_copy_buf_cmd(cmd)) {
++                        if (log_blit_stats) {
++                            const uint64_t n = g_cb_a2d_n.fetch_add(1u, std::memory_order_relaxed) + 1u;
++                            const uint64_t b = g_cb_a2d_b.fetch_add(size_bytes, std::memory_order_relaxed) + size_bytes;
++                            if (n <= 5u || (n % 200u) == 0u) {
++                                fprintf(stderr, "[NM-BLIT] CopyBuf Gen8-R2D: n=%llu total_mb=%.1f | CP: n=%llu mb=%.1f\n",
++                                        (unsigned long long)n, b / (1024.0 * 1024.0),
++                                        (unsigned long long)g_cb_cp_n.load(std::memory_order_relaxed),
++                                        g_cb_cp_b.load(std::memory_order_relaxed) / (1024.0 * 1024.0));
++                            }
++                        }
++                        const bool goes_on =
++                            copy_run.active &&
++                            (ci == copy_run.last_ci + 1u ||
++                             (copy_run.skipped_barrier_ci != UINT32_MAX && ci == copy_run.skipped_barrier_ci + 1u)) &&
++                            copy_run.can_continue(src_va, src_va + size_bytes, dst_va, dst_va + size_bytes);
++                        uint32_t segment = goes_on ? copy_run.segment : ~0u;
++                        uint64_t cur_src = src_va, cur_dst = dst_va, rem = size_bytes;
++                        if (!goes_on) {
++                            copy_run.reset();
++                            // Flush & invalidate any prior format/CP/BLIT writes out of CCU/UCHE before
++                            // entering the uniform FMT6_32_UINT copy run.
++                            st = writer.ensure_budget(40, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                            if (st == NM_EMIT_OK) st = writer.emit_a740_barrier(true, true, true);
++                            if (st != NM_EMIT_OK) return st;
++                        }
++                        while (rem > 0) {
++                            const uint32_t in = static_cast<uint32_t>(cur_dst & 63u);
++                            const bool rows = rem >= 16384u;
++                            uint64_t bytes = rows ? (64u - in) : rem;
++                            uint32_t width = static_cast<uint32_t>(bytes / 4u), height = 1u;
++                            if (rows && in == 0u) {
++                                width = 1024u;
++                                height = static_cast<uint32_t>(std::min<uint64_t>(rem / 4096u, 4096u));
++                                bytes = 4096ULL * height;
++                            }
++                            const uint32_t pitch =
++                                (height > 1u) ? 4096u : ((in + width * 4u + 63u) & ~63u);
++                            const uint32_t x = in / 4u;
++                            st = writer.ensure_budget(80, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
++                            if (st != NM_EMIT_OK) return st;
++                            if (cur_src == src_va || writer.segment_count() != segment) {
++                                st = attach_cmd_refs();
++                                if (st != NM_EMIT_OK) return st;
++                            }
++                            if (writer.segment_count() != segment) {
++                                segment = writer.segment_count();
++                                st = writer.emit_disable_all_draw_states();
++                                if (st != NM_EMIT_OK) return st;
++                                const uint32_t marker = pack_set_marker(RM6_BLIT2DSCALE);
++                                st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
++                                if (st != NM_EMIT_OK) return st;
++                                const auto pcntl = A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED);
++                                const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
++                                    .rotate = ROTATE_0, .color_format = FMT6_32_UINT, .mask = 0xFu,
++                                    .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
++                                const auto gras_blt = GRAS_A2D_BLT_CNTL(
++                                    NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = FMT6_32_UINT, .mask = 0xFu,
++                                    .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
++                                const auto tpl_blt = TPL1_A2D_BLT_CNTL(
++                                    NM_PM4_CHIP, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 0);
++                                const auto sp_out = SP_A2D_OUTPUT_INFO(
++                                    NM_PM4_CHIP, .half_precision = false, .ifmt_type = OUTPUT_IFMT_2D_UINT,
++                                    .color_format = FMT6_32_UINT, .srgb = false, .mask = 0xFu);
++                                const std::pair<uint32_t, uint32_t> static_regs[5] = {
++                                    {pcntl.reg, static_cast<uint32_t>(pcntl.value)},
++                                    {rb_blt.reg, static_cast<uint32_t>(rb_blt.value)},
++                                    {gras_blt.reg, static_cast<uint32_t>(gras_blt.value)},
++                                    {tpl_blt.reg, static_cast<uint32_t>(tpl_blt.value)},
++                                    {sp_out.reg, static_cast<uint32_t>(sp_out.value)},
++                                };
++                                for (const auto &reg : static_regs) {
++                                    st = writer.emit_pkt4(reg.first, &reg.second, 1);
++                                    if (st != NM_EMIT_OK) return st;
++                                }
++                                const uint32_t zero_flags[3] = {0u, 0u, 0u};
++                                st = writer.emit_pkt4(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<NM_PM4_CHIP>({}).reg, zero_flags, 3);
++                                if (st == NM_EMIT_OK) {
++                                    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3);
++                                }
++                                if (st != NM_EMIT_OK) return st;
++                            }
++                            const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
++                                NM_PM4_CHIP, .color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR,
++                                .color_swap = WZYX, .flags = false, .srgb = false, .samples = MSAA_ONE,
++                                .unk20 = true, .unk22 = true);
++                            const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = width, .height = height);
++                            const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = pitch);
++                            const uint32_t src_regs[5] = {
++                                static_cast<uint32_t>(src_info.value),
++                                static_cast<uint32_t>(src_size.value),
++                                static_cast<uint32_t>(cur_src & 0xFFFFFFFFu),
++                                static_cast<uint32_t>((cur_src >> 32u) & 0xFFFFFFFFu),
++                                static_cast<uint32_t>(src_pitch.value),
++                            };
++                            st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++                            if (st != NM_EMIT_OK) return st;
++                            const uint64_t row_va = cur_dst - in;
++                            const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++                                .color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR, .color_swap = WZYX,
++                                .flags = false, .srgb = false, .samples = MSAA_ONE);
++                            const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = pitch);
++                            const uint32_t dst_regs[4] = {
++                                static_cast<uint32_t>(dst_info.value),
++                                static_cast<uint32_t>(row_va & 0xFFFFFFFFu),
++                                static_cast<uint32_t>((row_va >> 32u) & 0xFFFFFFFFu),
++                                static_cast<uint32_t>(dst_pitch.value),
++                            };
++                            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++                            if (st != NM_EMIT_OK) return st;
++                            const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = x, .y = 0);
++                            const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = x + width - 1u, .y = height - 1u);
++                            const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++                            st = writer.emit_pkt4(tl.reg, rect, 2);
++                            if (st != NM_EMIT_OK) return st;
++                            const uint32_t src_win[4] = {0u, (width - 1u) << 8, 0u, (height - 1u) << 8};
++                            st = writer.emit_pkt4(GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0).reg, src_win, 4);
++                            if (st != NM_EMIT_OK) return st;
++                            const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = x, .y = 0);
++                            const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = x + width - 1u, .y = height - 1u);
++                            const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++                            st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++                            if (st != NM_EMIT_OK) return st;
++                            const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++                            st = writer.emit_pkt7(CP_BLIT, &blit, 1);
++                            if (st != NM_EMIT_OK) return st;
++                            cur_src += bytes;
++                            cur_dst += bytes;
++                            rem -= bytes;
++                        }
++                        copy_run.record(ci, segment, src_va, src_va + size_bytes, dst_va, dst_va + size_bytes);
++                        bool run_continues = false;
++                        if (ci + 1u < hdr.command_count && is_a2d_copy_buf_cmd(commands[ci + 1u])) {
++                            const uint64_t ns = commands[ci + 1u].inline_args[0];
++                            const uint64_t nd = commands[ci + 1u].inline_args[1];
++                            const uint64_t nsz = commands[ci + 1u].inline_args[2];
++                            run_continues = copy_run.can_continue(ns, ns + nsz, nd, nd + nsz);
++                        } else if (is_skippable_copy_run_barrier(ci + 1u)) {
++                            run_continues = true;
++                        }
++                        if (!run_continues) {
++                            st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                            if (st == NM_EMIT_OK) st = writer.emit_a740_barrier(true, true, true);
++                            if (st != NM_EMIT_OK) return st;
++                            copy_run.reset();
++                        }
++                        break;
++                    }
++                }
++                copy_run.reset();
++
+                 // Hardware A2D 2D blit buffer copy (>=4 KiB, matching mod-64 alignment):
+                 // runs on full Adreno 750 2D engine at ~35 GB/s instead of single-threaded SQE CP_MEMCPY (~1 GB/s).
+                 if (is_a2d_copy_buf_cmd(cmd)) {
+@@ -7314,8 +7547,12 @@
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     if (used_a2d) {
++                        // Only full lines here come from the 2D engine, their ends from the CP:
++                        // one that shares a 256B line with the next copy has to be written back first.
+                         const bool next_is_a2d_copy =
+-                            (ci + 1u < hdr.command_count) && is_a2d_copy_buf_cmd(commands[ci + 1u]);
++                            (ci + 1u < hdr.command_count) && is_a2d_copy_buf_cmd(commands[ci + 1u]) &&
++                            ((dst_va | size_bytes | commands[ci + 1u].inline_args[1] |
++                              commands[ci + 1u].inline_args[2]) & 255u) == 0u;
+                         if (!next_is_a2d_copy) {
+                             st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                             if (st != NM_EMIT_OK) return st;
+@@ -8474,6 +8711,13 @@
+             }
+ 
+             case NM_CMD_BARRIER: {
++                if (is_skippable_copy_run_barrier(ci)) {
++                    // Baldur 0038: planner-inserted BLIT->BLIT barrier between disjoint
++                    // Gen8 R2D buffer copies in the same copy_run is redundant.
++                    copy_run.skipped_barrier_ci = ci;
++                    break;
++                }
++                copy_run.reset();
+                 if (t_prof.armed) t_prof.cur_barriers++;
+                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;

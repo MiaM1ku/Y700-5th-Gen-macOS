@@ -1,0 +1,167 @@
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -18,6 +18,17 @@
+ 
+ namespace {
+ 
++// Baldur 0037 (K1ym 3dc4744 / upstream 18d42ca): emit SP_UPDATE_CNTL(.fs_state=true) before
++// disabling FS in BINNING_PASS so queued SB6_FS_TEX loads from an earlier framebuffer-fetch
++// pass cannot corrupt subsequent tile varyings. Always-on bugfix; opt-out NM_A840_GMEM_FS_STATE_FIX=0.
++bool a840_gmem_fs_state_fix_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NM_A840_GMEM_FS_STATE_FIX");
++        return !(e && e[0] == '0' && e[1] == '\0');
++    }();
++    return on;
++}
++
+ constexpr uint32_t align_up_u32(uint32_t v, uint32_t a) {
+     return (v + a - 1u) / a * a;
+ }
+@@ -2371,6 +2382,21 @@
+     st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
+     if (st != NM_EMIT_OK) return st;
+ 
++    // Baldur 0037 (K1ym 3dc4744): flush any queued SB6_FS_TEX load from an earlier framebuffer-fetch
++    // pass before disabling FS & FS early preamble for BINNING_PASS.
++    if (a840_gmem_fs_state_fix_enabled()) {
++        if (!writer.is_a750()) {
++            st = writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .fs_state = true));
++            if (st != NM_EMIT_OK) return st;
++        }
++        st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(SP_PS_CONST_CONFIG(NM_PM4_CHIP, .constlen = 4u, .enabled = false));
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     st = emit_event_write7(writer, VSC_BINNING_START);
+     if (st != NM_EMIT_OK) return st;
+ 
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -286,6 +286,25 @@
+     return count;
+ }
+ 
++// Baldur 0037 (simonpham 0120): keep single-tile (<= 18 MiB) A840 passes in GMEM when
++// silicon-measured faster than SYSMEM (unloaded depth >= 256x256; unloaded 4B color >= 512x512;
++// unloaded wide color >= 512x512 with blending). Coexists cleanly with Wave 2 0030 zero-draw
++// SYSMEM (requires early_draw_count >= 1) and Wave 3 0035 high-MRT persistent LOAD/STORE SYSMEM.
++// Default ON on A840; opt-out via NM_A840_SINGLE_TILE_GMEM=0 (or NM_A840_ONE_TILE=0).
++bool a840_single_tile_gmem_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NM_A840_SINGLE_TILE_GMEM");
++        if (e && e[0] == '0' && e[1] == '\0') return false;
++        const char *e2 = std::getenv("NM_A840_ONE_TILE");
++        if (e2 && e2[0] == '0' && e2[1] == '\0') return false;
++        return true;
++    }();
++    return on;
++}
++constexpr uint64_t kA840SingleTileColorPixels = 512ULL * 512ULL;
++constexpr uint64_t kA840SingleTileDepthPixels = 256ULL * 256ULL;
++constexpr uint32_t kA840GmemLimitBytes = 18u * 1024u * 1024u;
++
+ // S16 K9 NMG-02 census (LOG ONLY; no demotion): how many render passes of the Adreno 840 carry no draw at all, split
+ // into "clear" (some attachment's load action is Clear: the pass only fills the target) and "empty" (nothing to clear
+ // either: load/store only), and how each one was rendered, GMEM or SYSMEM. For the GMEM ones the active tile count is
+@@ -1689,6 +1708,28 @@
+         }
+         return mask;
+     };
++#if NM_PM4_GEN8
++    // Baldur 0037: check whether any render pipeline bound in this pass enables blending on any MRT.
++    auto scan_pass_blends = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
++        for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
++            const NmCommandRecord &c = commands[j];
++            if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE || c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
++                continue;
++            }
++            const uint8_t *at = batch_bytes + hdr.payload_offset + c.payload_offset;
++            NmRenderPipelinePayload p{};
++            std::memcpy(&p, at, sizeof(p));
++            if (p.blend_enable != 0u) return true;
++            if (c.payload_bytes < sizeof(p) + sizeof(NmRenderPipelineMrtExtPayload)) continue;
++            NmRenderPipelineMrtExtPayload mrt{};
++            std::memcpy(&mrt, at + sizeof(p), sizeof(mrt));
++            for (const auto &m : mrt.mrts) {
++                if (m.blend_enable != 0u) return true;
++            }
++        }
++        return false;
++    };
++#endif
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -3480,6 +3521,47 @@
+                                     early_draw_count >= 4u && early_draw_count <= 2048u &&
+                                     ((plan.total_tiles >= 3u) || (plan.total_tiles == 2u && early_draw_count >= 16u)) &&
+                                     plan_gmem_vsc_pipes(plan, a840_vsc_probe);
++                                // Baldur 0037 (simonpham 0120): single-tile (<= 18 MiB) GMEM retention on A840.
++                                // A pass fitting into one A840 GMEM tile has zero draw replay amplification;
++                                // keeping unloaded depth (>=256x256), unloaded <=4B color (>=512x512), or
++                                // unloaded wide blended color (>=512x512) in GMEM runs 0.40-0.90x faster than
++                                // SYSMEM. Requires live VSC BO config (matching live FFI and preserving legacy
++                                // BO-less perf-rule unit tests), early_draw_count >= 1 (Wave 2 0030 zero-draw
++                                // SYSMEM stays intact), and !a840_high_mrt_persistent_ls (Wave 3 0035 stays intact).
++                                bool a840_single_tile_gmem = false;
++                                if (limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                    a840_single_tile_gmem_enabled() &&
++                                    limits.vsc_bo_va != 0ULL &&
++                                    limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
++                                    !has_scissor_cmd &&
++                                    !a840_high_mrt_persistent_ls &&
++                                    resolve_mask == 0u &&
++                                    plan.total_tiles == 1u &&
++                                    plan.gmem_bytes_used <= kA840GmemLimitBytes &&
++                                    early_draw_count >= 1u) {
++                                    const uint64_t pixels =
++                                        static_cast<uint64_t>(rp.render_width) * static_cast<uint64_t>(rp.render_height);
++                                    if (rp.has_depth_stencil) {
++                                        const auto &ds = rp.depth_stencil;
++                                        const bool stencil_loaded =
++                                            ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u &&
++                                             ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u) == NM_LOAD_ACTION_LOAD) ||
++                                            (has_sep_stencil && sep_stencil.load_action == NM_LOAD_ACTION_LOAD);
++                                        a840_single_tile_gmem =
++                                            pixels >= kA840SingleTileDepthPixels &&
++                                            ds.load_action != NM_LOAD_ACTION_LOAD &&
++                                            !stencil_loaded;
++                                    } else if (!any_load && pixels >= kA840SingleTileColorPixels) {
++                                        bool wide = false;
++                                        for (uint32_t k = 0; k < rp.color_count; ++k) {
++                                            if (rp.colors[k].pixel_format != NM_FMT_NONE &&
++                                                pixel_format_bpp(rp.colors[k].pixel_format) > 4u) {
++                                                wide = true;
++                                            }
++                                        }
++                                        a840_single_tile_gmem = !wide || scan_pass_blends(ci, gmem_end_ci);
++                                    }
++                                }
+                                 // FPSPROG-2 / DESKFPS#2: a compositor pass the GMEM stage will
+                                 // bin (a840_vsc_gmem_candidate above) keeps GMEM instead of the
+                                 // compositor sysmem take, unless NM_A840_COMPOSITOR_VSC=0. An
+@@ -3487,7 +3569,9 @@
+                                 // sysmem-first branches below (both keep a candidate in GMEM:
+                                 // small is draws<5 at <=512x512, a 1-tile shape in practice on
+                                 // the A840 binning plan, and sysmem-first leaves candidates).
+-                                if (a840_compositor_pass &&
++                                if (a840_single_tile_gmem) {
++                                    // Keep single-tile pass in GMEM.
++                                } else if (a840_compositor_pass &&
+                                     !(a840_compositor_vsc_enabled() && a840_vsc_gmem_candidate)) {
+                                     batch_a840_compositor_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+@@ -5075,7 +5159,7 @@
+                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
+                             : 0ULL;
+                         const uint64_t vsc_overhead_dw = use_hw_vsc
+-                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
++                            ? (176ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
+                             : 0ULL;
+                         const uint64_t hoisted_fence_dw =
+                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
