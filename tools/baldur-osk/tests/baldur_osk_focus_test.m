@@ -266,6 +266,56 @@ static void testControllerWithoutAX(void) {
     testAXTrusted = NO;
 }
 
+static void testChargingWakeWithPendingTouchLock(void) {
+    __block BaldurOskFocusPolicy policy = {
+        .displayAsleep = YES, .systemLocked = YES, .touchLocked = YES,
+        .autoEnabled = YES, .secureInput = YES,
+    };
+    __block unsigned shows = 0;
+    BaldurOskFocusController *controller = [[BaldurOskFocusController alloc]
+        initWithActionHandler:^(BaldurOskAction action) {
+            if (action == kBaldurOskShow) ++shows;
+            policy.visible = action == kBaldurOskShow;
+        }];
+    controller.policyProvider = ^BaldurOskFocusPolicy{ return policy; };
+    [controller updatePolicy:policy];
+    double since = 0;
+    for (int wake = 0; wake < 2; ++wake) {
+        policy.displayAsleep = NO;
+        for (int tick = 0; tick <= 10; ++tick) {
+            BaldurNativeKeyboardMode mode = baldur_native_keyboard_mode(
+                true, kBaldurNativeScreenLockOff, true, 10.0 + wake * 8 + tick * 0.4, &since);
+            assert(mode == (tick < 3 ? kBaldurNativeKeyboardHidden : kBaldurNativeKeyboardManual));
+            [controller tick];
+            assert(!policy.visible && shows == 0);
+        }
+        policy.displayAsleep = YES;
+        [controller tick];
+        assert(baldur_native_keyboard_mode(true, kBaldurNativeScreenLockOff, false, 0, &since)
+               == kBaldurNativeKeyboardHidden);
+    }
+    // A deliberate tap still opens the keyboard, and dismissing it sticks.
+    policy.displayAsleep = NO;
+    [controller manualShow];
+    [controller tick];
+    assert(policy.visible && shows == 1);
+    [controller dismiss];
+    [controller tick];
+    assert(!policy.visible && shows == 1);
+    // The native password path can explicitly show keys even if a PIN is pending.
+    policy.visible = YES;
+    [controller tick];
+    assert(policy.visible && shows == 1);
+    policy.systemLocked = NO;
+    [controller tick];
+    assert(!policy.visible && shows == 1);
+    policy.touchLocked = NO;
+    policy.systemLocked = YES;
+    [controller tick];
+    assert(policy.visible && shows == 2 && controller.focusQueryCount == 0);
+    [controller stop];
+}
+
 static void waitForWork(BOOL (^done)(void)) {
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 3;
     while (!done() && CFAbsoluteTimeGetCurrent() < deadline) {
@@ -1225,6 +1275,7 @@ int main(void) {
     @autoreleasepool {
         testFocusClassification();
         testControllerWithoutAX();
+        testChargingWakeWithPendingTouchLock();
         testObserverScheduling();
         testPendingFocusDismissal();
         testFocusTransportProvenance();
@@ -1239,7 +1290,7 @@ int main(void) {
         testObserverRetryBackoff();
         testFixtureKeyboardPolicy();
         testFixtureActivationPolicy();
-        puts("baldur_osk_focus_test: 16 test groups passed (11 HID fixtures)");
+        puts("baldur_osk_focus_test: 17 test groups passed (11 HID fixtures)");
     }
     return 0;
 }

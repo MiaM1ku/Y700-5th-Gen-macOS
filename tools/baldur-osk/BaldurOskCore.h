@@ -460,6 +460,10 @@ static inline BaldurOskAction baldur_osk_apply_guards(BaldurOskState *state, Bal
     }
     if (!guards.secureInput || !previous.secureInput) state->secureDismissed = false;
     if (guards.displayAsleep) return baldur_osk_set_visibility(state, kBaldurOskHidden);
+    // A notification wake can leave loginwindow above a pending PIN. In that
+    // case updateLockScreenKeyboard owns automatic presentation. A focus tick
+    // must neither expand the manual summon button nor hide keys opened by hand.
+    if (guards.systemLocked && guards.touchLocked) return kBaldurOskNoChange;
     if (guards.systemLocked) return baldur_osk_set_visibility(state, kBaldurOskNativeLock);
     if (guards.touchLocked || (guards.externalKeyboard && !previous.externalKeyboard)) {
         return baldur_osk_set_visibility(state, kBaldurOskHidden);
@@ -1162,6 +1166,43 @@ static inline BaldurNativeScreenLockState baldur_parse_screenlock_status(const c
     }
 
     return kBaldurNativeScreenLockOn;
+}
+
+// WindowServer can wake the display for a charging banner before BaldurButtons
+// has cleared its old off bit. Keep the raw sample across that notification:
+// only a new edge or a new press should put the display back to sleep.
+typedef struct {
+    uint32_t presses;
+    bool initialized;
+    bool off;
+} BaldurPowerKeyState;
+
+typedef enum {
+    kBaldurPowerKeyNone,
+    kBaldurPowerKeyTurnOff,
+    kBaldurPowerKeyTurnOn,
+    kBaldurPowerKeyWakeIfAsleep,
+} BaldurPowerKeyAction;
+
+static inline BaldurPowerKeyAction baldur_power_key_sample(BaldurPowerKeyState *key,
+                                                            uint32_t presses, bool off, bool screenOff) {
+    bool pressed = key->initialized && presses != key->presses;
+    bool wasOff = key->off;
+    key->initialized = true;
+    key->presses = presses;
+    key->off = off;
+    if (off) return (!wasOff || pressed) ? kBaldurPowerKeyTurnOff : kBaldurPowerKeyNone;
+    if (screenOff) return kBaldurPowerKeyTurnOn;
+    return pressed ? kBaldurPowerKeyWakeIfAsleep : kBaldurPowerKeyNone;
+}
+
+// The short-press counter advances on release. The live power counter
+// advances on key-down, before the display wake command is sent.
+static inline bool baldur_direct_touch_wake(bool armed, uint32_t before, uint32_t current,
+                                            bool asleep, bool pending, bool sessionLocked,
+                                            BaldurNativeScreenLockState nativePolicy) {
+    return armed && current == before + 1u && asleep && pending && sessionLocked &&
+           nativePolicy == kBaldurNativeScreenLockOff;
 }
 
 // The power key starts one screen-off interval. Display sleep is part of that

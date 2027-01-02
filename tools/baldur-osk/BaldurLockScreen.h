@@ -387,9 +387,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 // -----------------------------------------------------------------------------
 // One-Shot Static Blurred Wallpaper Renderer (NO live full-screen NSVisualEffectView)
 // -----------------------------------------------------------------------------
-static inline NSImage *baldurRenderBlurredWallpaper(NSScreen *screen) {
-    NSScreen *scr = screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
-    NSURL *url = scr ? [[NSWorkspace sharedWorkspace] desktopImageURLForScreen:scr] : nil;
+static inline CGImageRef baldurCreateBlurredWallpaper(NSURL *url) CF_RETURNS_RETAINED {
     NSArray<NSString *> *fallbacks = @[
         @"/System/Library/Desktop Pictures/Sequoia Sunrise.heic",
         @"/System/Library/Desktop Pictures/Sonoma Horizon.heic",
@@ -412,10 +410,10 @@ static inline NSImage *baldurRenderBlurredWallpaper(NSScreen *screen) {
             }
         }
     }
-    if (!src) return nil;
+    if (!src) return NULL;
 
     CGRect ext = src.extent;
-    if (ext.size.width < 16.0 || ext.size.height < 16.0) return nil;
+    if (ext.size.width < 16.0 || ext.size.height < 16.0) return NULL;
 
     // Downsample to <= 960px long edge so Gaussian blur runs in < 25ms and uses minimal RAM
     CGFloat maxDim = MAX(ext.size.width, ext.size.height);
@@ -430,14 +428,10 @@ static inline NSImage *baldurRenderBlurredWallpaper(NSScreen *screen) {
     [blur setValue:clamped forKey:kCIInputImageKey];
     [blur setValue:@(22.0) forKey:kCIInputRadiusKey];
     CIImage *outImg = [blur.outputImage imageByCroppingToRect:scaledExt];
-    if (!outImg) return nil;
+    if (!outImg) return NULL;
 
     CIContext *ctx = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer: @NO }];
-    CGImageRef cg = [ctx createCGImage:outImg fromRect:scaledExt];
-    if (!cg) return nil;
-    NSImage *res = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(scaledExt.size.width, scaledExt.size.height)];
-    CGImageRelease(cg);
-    return res;
+    return [ctx createCGImage:outImg fromRect:scaledExt];
 }
 
 // -----------------------------------------------------------------------------
@@ -1650,6 +1644,7 @@ typedef struct {
 @interface BaldurLockScreenController : NSObject
 @property (nonatomic, strong) BaldurUnlockStore *store;
 @property (nonatomic, readonly) BOOL locked;
+- (BaldurLockWindow *)pendingTouchWindow;
 @property (nonatomic, copy) void (^onLockStateChanged)(BOOL locked);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)lockNow;
@@ -1681,6 +1676,12 @@ typedef struct {
 
 // The native lock space can hide our window without authenticating the user.
 - (BOOL)locked { return _win != nil; }
+
+// Only the current PIN/pattern challenge is eligible. Never move a password field.
+- (BaldurLockWindow *)pendingTouchWindow {
+    if (![_activeMode isEqualToString:@"pin"] && ![_activeMode isEqualToString:@"pattern"]) return nil;
+    return _win;
+}
 
 - (NSString *)initialModeForStore {
     BaldurLockoutDecision d = [_store currentLockoutDecision];
@@ -1797,8 +1798,10 @@ typedef struct {
     if (!_win) return;
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     if (!scr) return;
-    [_win setFrame:scr.frame display:YES];
+    if (NSEqualRects(_win.frame, scr.frame)) return;
+    [_win setFrame:scr.frame display:NO];
     [self layoutSubviewsForBounds:_win.contentView.bounds];
+    [_win displayIfNeeded];
 }
 
 - (void)resetPendingInput {
@@ -1816,10 +1819,10 @@ typedef struct {
 - (void)restoreAfterWake {
     if (!_win) return;
     [self relayoutForScreenChange];
-    // A fade started just before display sleep may not have completed.
-    _win.alphaValue = 1.0;
-    [NSApp activateIgnoringOtherApps:YES];
-    [_win makeKeyAndOrderFront:nil];
+    if (_win.isVisible && _win.isKeyWindow) return;
+    if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+    if (_win.isVisible) [_win makeKeyWindow];
+    else [_win makeKeyAndOrderFront:nil];
 }
 
 - (void)unlockSuccess {
@@ -1969,6 +1972,34 @@ typedef struct {
     return YES;
 }
 
+- (void)loadWallpaperForScreen:(NSScreen *)screen {
+    // Let the first opaque frame through before asking the wallpaper service.
+    // Only file access and Core Image rendering run off the main thread.
+    __weak typeof(self) weakSelf = self;
+    __weak BaldurLockBackdropView *weakBackdrop = _backdrop;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurLockScreenController *s = weakSelf;
+        if (!s || !s->_backdrop || s->_backdrop != weakBackdrop) return;
+        NSURL *url = screen ? [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen] : nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                CGImageRef image = baldurCreateBlurredWallpaper(url);
+                if (!image) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    // An old window can still be fading out after a rapid relock.
+                    BaldurLockScreenController *current = weakSelf;
+                    BaldurLockBackdropView *view = weakBackdrop;
+                    if (current && view && current->_backdrop == view) {
+                        view.wallpaper = [[NSImage alloc] initWithCGImage:image size:NSZeroSize];
+                        [view setNeedsDisplay:YES];
+                    }
+                    CGImageRelease(image);
+                });
+            }
+        });
+    });
+}
+
 - (void)lockNow {
     if (self.locked) return;
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
@@ -1982,6 +2013,7 @@ typedef struct {
                                                  backing:NSBackingStoreBuffered
                                                    defer:NO];
     _win.opaque = YES;
+    _win.animationBehavior = NSWindowAnimationBehaviorNone;
     _win.backgroundColor = [NSColor blackColor];
     _win.hasShadow = NO;
     _win.hidesOnDeactivate = NO;
@@ -1994,7 +2026,6 @@ typedef struct {
 
     _backdrop = [[BaldurLockBackdropView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
     _backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _backdrop.wallpaper = baldurRenderBlurredWallpaper(scr);
     _win.contentView = _backdrop;
 
     __weak typeof(self) weakSelf = self;
@@ -2068,13 +2099,13 @@ typedef struct {
     [self applyActiveModeVisibility];
     [self updateClockAndLockout];
 
-    _win.alphaValue = 0.0;
+    // Present an opaque challenge immediately. A fade interrupted by display
+    // sleep can otherwise resume on the first visible frames after wake.
+    _win.alphaValue = 1.0;
+    [_win display];
     [NSApp activateIgnoringOtherApps:YES];
     [_win makeKeyAndOrderFront:nil];
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.16;
-        self->_win.animator.alphaValue = 1.0;
-    } completionHandler:nil];
+    [self loadWallpaperForScreen:scr];
 
     [_clockTimer invalidate];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
