@@ -1,0 +1,108 @@
+Subject: [PATCH] ir3: enable Gen7+ delay slots on A8xx and handle QCTDD10982019 pvtmem
+
+Two Adreno 8xx compiler fixes in Mesa ir3:
+1. ir3_compiler.c: extend the Gen7 reduced delay-slot table
+   {alu_to_alu=2, non_alu=5, cat3_src2_read=1} from `gen == 7` to `gen >= 7`,
+   stopping Adreno 840 (gen 8) from falling back to Gen6 {3, 6, 2} and emitting
+   unnecessary (nop) slots on ALU->ALU, ALU->TEX/SFU/MEM, and mad chains.
+   Opt-out for instant A/B silicon rollback: NM_IR3_A8XX_GEN6_DELAYS=1.
+2. ir3_compiler_nir.c: honor upstream hardware erratum QCTDD10982019 (Mesa
+   MR !46640, commit 791d6d0faf / lenzhang-DirectMetal 0039) on gen >= 8
+   compute shaders using per-wave pvtmem layout: doubles aligned pvtmem_size
+   when QCTDD10982019_double_pvtmem_size is set (a8xx_gen1 / A830), stays 1x
+   by default on a8xx_gen2 (Adreno 840) where freedreno_devices.py clears the
+   quirk, and supports NM_IR3_A8XX_DOUBLE_PVTMEM=1/0 for silicon A/B checks.
+
+References:
+- Upstream Mesa MR !46640 (commit 791d6d0fafe973e8bfbb9af6feed48c88ed252a8)
+- lenzhang-DirectMetal tooling/metal/direct-a830/mesa-ir3/0039-freedreno-a8xx-double-pvtmem-size-per-wave.patch
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index e6198c5..4f9ff76 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -6,6 +6,8 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
++
+ #include "util/u_call_once.h"
+ #include "util/ralloc.h"
+ 
+@@ -224,6 +226,19 @@ ir3_compiler_debug_init(void)
+    util_call_once(&once, __debug_init);
+ }
+ 
++static bool
++nm_ir3_a8xx_gen6_delays(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_A8XX_GEN6_DELAYS");
++      val = (env && env[0] && env[0] != '0') ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ struct ir3_compiler *
+ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+                     const struct fd_dev_info *dev_info,
+@@ -320,7 +335,8 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+ 
+       compiler->has_alias_tex = (compiler->gen >= 7);
+ 
+-      if (compiler->gen == 7) {
++      if (compiler->gen == 7 ||
++          (compiler->gen >= 8 && !nm_ir3_a8xx_gen6_delays())) {
+          compiler->delay_slots.alu_to_alu = 2;
+          compiler->delay_slots.non_alu = 5;
+          compiler->delay_slots.cat3_src2_read = 1;
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 3d3a48c..549d583 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -6485,6 +6486,31 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+ 
+    so->pvtmem_size = align(so->pvtmem_size, compiler->pvtmem_per_fiber_align);
+ 
++   /* QCTDD10982019 (upstream Mesa MR !46640, commit 791d6d0faf):
++    * First-gen a8xx (a8xx_gen1 / A830) calculates per-wave pvtmem addresses
++    * assuming wave128, so per-wave pvtmem allocation must be doubled to avoid
++    * cross-wave corruption on spilling shaders. On a8xx_gen2 (Adreno 840) the
++    * quirk defaults to false in freedreno_devices.py; NM_IR3_A8XX_DOUBLE_PVTMEM
++    * (=1 force / =0 disable) allows instant A/B verification on silicon.
++    */
++   if (so->pvtmem_size > 0 && compiler->gen >= 8 && ir3_shader_compute(so)) {
++      static int cached_double_pvtmem = -2;
++      int ov = __atomic_load_n(&cached_double_pvtmem, __ATOMIC_RELAXED);
++      if (ov == -2) {
++         const char *env = getenv("NM_IR3_A8XX_DOUBLE_PVTMEM");
++         if (!env || !env[0])
++            ov = -1;
++         else
++            ov = (env[0] != '0') ? 1 : 0;
++         __atomic_store_n(&cached_double_pvtmem, ov, __ATOMIC_RELAXED);
++      }
++      bool double_pvtmem =
++         (ov >= 0) ? (ov != 0)
++                   : IR3_QUIRK(compiler, QCTDD10982019_double_pvtmem_size);
++      if (double_pvtmem && so->pvtmem_size <= UINT32_MAX / 2)
++         so->pvtmem_size *= 2;
++   }
++
+    /* Note that max_bary counts inputs that are not bary.f'd for FS: */
+    if (so->type == MESA_SHADER_FRAGMENT)
+       so->total_in = max_bary + 1;

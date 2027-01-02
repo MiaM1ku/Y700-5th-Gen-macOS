@@ -1,0 +1,135 @@
+Subject: [PATCH] ir3/opt_preamble: hoist reorderable load_global into shader preamble
+
+nir_opt_preamble() handles nir_intrinsic_load_global_offset with
+ACCESS_CAN_REORDER, but not bare nir_intrinsic_load_global (used by Metal 3,
+MoltenVK, UE5, and Godot argument-buffer uniform pointer loads). Promote
+reorderable load_global to zero-offset load_global_offset before running
+nir_opt_preamble(), and only defer load_global_offset to ldg.k lowering in
+instr_cost() when its base pointer is actually rematerializable by
+ir3_nir_lower_const_global_loads().
+
+TB323FU silicon reference (simonpham 0135): 1.474 ms -> 0.098 ms (15x faster).
+Opt-out for instant A/B rollback: NM_IR3_NO_GLOBAL_PREAMBLE=1.
+
+References:
+- simonpham-y700-gen5-macos port/patches/nm213/0135-reads-through-pointers-once.patch
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 81180d3..80cb330 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
++
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+ #include "nir_instr_set.h"
+@@ -15,6 +17,19 @@
+  * lowering because it may add copy instructions to the preamble.
+  */
+ 
++static bool
++nm_ir3_no_global_preamble(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_NO_GLOBAL_PREAMBLE");
++      val = (env && env[0] && env[0] != '0') ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ static void
+ def_size(nir_def *def, unsigned *size, unsigned *align,
+          nir_preamble_class *class)
+@@ -183,9 +198,14 @@ instr_cost(nir_instr *instr, const void *data)
+ 
+       case nir_intrinsic_load_global_offset: {
+          /* If we can lower this to ldg.k, that should be preferred as it can
+-          * use shared sources.
++          * use shared sources. Only defer to ldg.k when the base address is
++          * actually rematerializable by ir3_nir_lower_const_global_loads();
++          * otherwise let nir_opt_preamble hoist uniform pointer loads (e.g.
++          * Metal 3 / MoltenVK argument-buffer chains).
+           */
+-         if (ir3_nir_can_lower_to_ldg_k(intrin))
++         if (ir3_nir_can_lower_to_ldg_k(intrin) &&
++             (nm_ir3_no_global_preamble() ||
++              ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa, NULL)))
+             return 0;
+          return 8;
+       }
+@@ -279,6 +299,44 @@ avoid_instr(const nir_instr *instr, const void *data)
+    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
+ }
+ 
++/* nir_opt_preamble() handles nir_intrinsic_load_global_offset with
++ * ACCESS_CAN_REORDER, but not bare nir_intrinsic_load_global. Promote
++ * reorderable load_global (used by Metal 3 / MoltenVK / UE5 / Godot argument
++ * buffer uniform loads) to a zero-offset load_global_offset so nir_opt_preamble
++ * hoists the read and all uniform computations derived from it into the
++ * preamble (see simonpham 0135-reads-through-pointers-once).
++ */
++static bool
++promote_reorderable_load_global_cb(nir_builder *b, nir_intrinsic_instr *intrin,
++                                   void *data)
++{
++   const struct ir3_shader_variant *v = data;
++
++   if (intrin->intrinsic != nir_intrinsic_load_global)
++      return false;
++
++   if (!(nir_intrinsic_access(intrin) & ACCESS_CAN_REORDER))
++      return false;
++
++   if (intrin->def.bit_size < 8 ||
++       (v->compiler->gen < 7 && intrin->def.bit_size >= 64))
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def *replacement = nir_load_global_offset(
++      b, intrin->def.num_components, intrin->def.bit_size,
++      intrin->src[0].ssa, nir_imm_int(b, 0),
++      .base = 0,
++      .access = nir_intrinsic_access(intrin),
++      .align_mul = nir_intrinsic_align_mul(intrin),
++      .align_offset = nir_intrinsic_align_offset(intrin),
++      .offset_shift = 0,
++      .range = 0);
++   nir_def_rewrite_uses(&intrin->def, replacement);
++   nir_instr_remove(&intrin->instr);
++   return true;
++}
++
+ bool
+ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+@@ -296,6 +354,12 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+    if (max_size == 0)
+       return false;
+ 
++   bool promoted = false;
++   if (!nm_ir3_no_global_preamble()) {
++      promoted = nir_shader_intrinsics_pass(
++         nir, promote_reorderable_load_global_cb, nir_metadata_control_flow, v);
++   }
++
+    nir_opt_preamble_options options = {
+       .drawid_uniform = true,
+       .subgroup_size_uniform = true,
+@@ -317,7 +381,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+                       preamble_size_vec4, v->compiler->const_upload_unit);
+    }
+ 
+-   return progress;
++   return progress || promoted;
+ }
+ 
+ /* This isn't nearly as comprehensive as what's done in nir_opt_preamble, but in

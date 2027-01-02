@@ -1,0 +1,381 @@
+Subject: [PATCH] ir3: tighten A8xx FS occupancy cliff and add merge-set-safe spill tracking
+
+Two register-allocation / spilling improvements in ir3_ra.c and ir3_spill.c:
+1. ir3_ra.c: extend A8xx wave-occupancy protection to MESA_SHADER_FRAGMENT on
+   wave-pair-mode hardware (Adreno 840, 128-vec4 file). Crossing 32 vec4s drops
+   FS occupancy from 8 waves (25%) to 4 waves (12.5%). When pre-RA pressure sits
+   in 33..40 vec4s, branchstack allows 8 waves, and min per-instruction pressure
+   fits in 32 vec4s, tighten limit_pressure.full to 32 vec4s (prioritizing free
+   rematerialization first); otherwise keep the allocator tight at reg_count
+   instead of bloating to 48 vec4s. Preserves existing baldur_occupancy.c
+   contract for low-pressure FS shaders. Opt-out: NM_IR3_A8XX_FS_OCC=0.
+2. ir3_spill.c: port Braun & Hack deferred live-in reloading and per-block
+   state->spilled tracking (bobsixsixsix mesa/0064) with critical safety guards
+   eliminating the merge_set spill-slot aliasing and child-interval hazards that
+   caused earlier revert: restrict cross-block already_spilled tracking strictly
+   to dedicated per-def spill slots (!reg->merge_set && reg->spill_slot != ~0u),
+   bounds-check def->name < definitions_count, and require empty children before
+   skipping spill_live_out(). Opt-out: NM_IR3_SPILL_TRACK=0.
+
+References:
+- bobsixsixsix-boop/Y700-Gen5-macOS baldur-turnipmetal.patch -> mesa/0064
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index e80ce25..e33cc1e 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
++
+ #include "ir3_ra.h"
+ #include "util/rb_tree.h"
+ #include "util/u_math.h"
+@@ -2539,6 +2541,19 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+    ctx->blocks[block->index].visited = true;
+ }
+ 
++static bool
++nm_ir3_a8xx_fs_occ(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_A8XX_FS_OCC");
++      val = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ unsigned
+ ir3_ra_calc_target_full_pressure(struct ir3_shader_variant *v,
+                                  unsigned pressure, unsigned limit)
+@@ -2574,6 +2589,20 @@ ir3_ra_calc_target_full_pressure(struct ir3_shader_variant *v,
+        higher_target <= caps.round_robin)
+       target_waves = higher_target;
+ 
++   /* On A8xx fragment shaders with wave-pair mode (e.g. Adreno 840 128-vec4
++    * file), crossing 32 vec4s drops occupancy from 8 waves (25%) to 4 waves
++    * (12.5%). If pre-RA pressure sits in the 33..40 vec4 cliff band and could
++    * not be trimmed to 32 vec4s, keep the allocator tight at reg_count instead
++    * of expanding all the way to 48 vec4s.
++    */
++   unsigned fs_tier_vec4 = v->compiler->reg_size_vec4 / 4;
++   if (v->compiler->gen == 8 && v->type == MESA_SHADER_FRAGMENT &&
++       !double_threadsize && v->compiler->info->props.has_fs_wave_pair_mode &&
++       fs_tier_vec4 >= 32 && reg_count > fs_tier_vec4 &&
++       reg_count <= fs_tier_vec4 + 8 && nm_ir3_a8xx_fs_occ()) {
++      return MIN2(reg_count * 2 * 4, limit);
++   }
++
+    while (target <= limit / (2 * 4) &&
+           ir3_should_double_threadsize(v, target) == double_threadsize &&
+           ir3_get_reg_dependent_max_waves(v->compiler, v->type, target,
+@@ -2888,6 +2917,33 @@ ir3_ra(struct ir3_shader_variant *v)
+               ROUND_DOWN_TO(phys_file_size - limit_pressure.half, 4 * 2));
+    }
+ 
++   /* On A8xx fragment shaders with wave-pair mode, pressure in 33..40 vec4s
++    * falls off the 32-vec4 8-wave cliff into 4-wave (12.5%) occupancy. When
++    * per-instruction minimum footprint fits in 32 vec4s and branchstack allows
++    * 8 waves, tighten limit_pressure.full to 32 vec4s so rematerialization /
++    * light spilling keeps the shader on the 8-wave tier.
++    */
++   if (v->compiler->gen == 8 && v->type == MESA_SHADER_FRAGMENT &&
++       v->mergedregs && v->compiler->reg_size_vec4 >= 128 &&
++       v->compiler->info->props.has_fs_wave_pair_mode &&
++       !(ir3_shader_debug & IR3_DBG_SPILLALL) && nm_ir3_a8xx_fs_occ()) {
++      unsigned reg_count = DIV_ROUND_UP(max_pressure.full, 2 * 4);
++      unsigned tier_vec4 = v->compiler->reg_size_vec4 / 4;
++      unsigned tier_limit = tier_vec4 * 2 * 4;
++      if (reg_count > tier_vec4 && reg_count <= tier_vec4 + 8 &&
++          max_pressure.full <= limit_pressure.full &&
++          tier_limit < limit_pressure.full &&
++          !ir3_should_double_threadsize(v, tier_vec4) &&
++          ir3_get_reg_independent_max_waves(v, false, NULL) >=
++             ir3_get_reg_dependent_max_waves(v->compiler, v->type, tier_vec4,
++                                             false)) {
++         struct ir3_pressure min_pressure;
++         calc_min_limit_pressure(v, live, &min_pressure);
++         if (min_pressure.full <= tier_limit)
++            limit_pressure.full = tier_limit;
++      }
++   }
++
+    d("limit pressure:");
+    d("\tfull: %u", limit_pressure.full);
+    d("\thalf: %u", limit_pressure.half);
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index d119984..17b7610 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
++
+ #include "util/rb_tree.h"
+ #include "ir3_ra.h"
+ #include "ir3_shader.h"
+@@ -94,6 +96,11 @@ struct ra_spill_block_state {
+     */
+    BITSET_WORD *live_out;
+ 
++   /* Non-merge-set values already present in their dedicated spill slot at
++    * exit from this block.
++    */
++   BITSET_WORD *spilled;
++
+    bool visited;
+ };
+ 
+@@ -139,8 +146,23 @@ struct ra_spill_ctx {
+    bool spilling;
+ 
+    bool merged_regs;
++
++   bool track_spilled;
+ };
+ 
++static bool
++nm_ir3_spill_track(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_SPILL_TRACK");
++      val = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ static void
+ add_base_reg(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
+@@ -1511,6 +1533,135 @@ is_live_in_all_preds(struct ra_spill_ctx *ctx, struct ir3_register *def,
+    return true;
+ }
+ 
++static bool
++has_dedicated_spill_slot(const struct ir3_register *reg)
++{
++   /* Only track cross-block spill residency for values with a dedicated
++    * per-definition spill slot. Merge-set members share merge_set->spill_slot
++    * across distinct SSA definitions, so another member can overwrite or
++    * allocate the slot without this definition being resident.
++    */
++   return !reg->merge_set && reg->spill_slot != ~0u;
++}
++
++static bool
++is_pred_spilled(struct ra_spill_ctx *ctx, struct ra_spill_block_state *state,
++                const struct ir3_register *def)
++{
++   return ctx->track_spilled && state->spilled &&
++          has_dedicated_spill_slot(def) &&
++          def->name < ctx->live->definitions_count &&
++          BITSET_TEST(state->spilled, def->name);
++}
++
++static bool
++subtree_live_in_any_pred(struct ra_spill_ctx *ctx,
++                         struct ra_spill_interval *interval,
++                         struct ir3_block *block)
++{
++   struct ir3_register *def = interval->interval.reg;
++   if (is_live_in_phi(def, block))
++      return true;
++   for (unsigned i = 0; i < block->predecessors_count; i++) {
++      if (is_live_in_pred(ctx, def, block, i))
++         return true;
++   }
++   rb_tree_foreach (struct ra_spill_interval, child,
++                    &interval->interval.children, interval.node) {
++      if (subtree_live_in_any_pred(ctx, child, block))
++         return true;
++   }
++   return false;
++}
++
++static bool
++subtree_can_defer(struct ra_spill_interval *interval)
++{
++   struct ir3_register *def = interval->interval.reg;
++   if (interval->cant_spill || interval->needs_reload ||
++       (def->flags & IR3_REG_SHARED))
++      return false;
++   if (!(interval->can_rematerialize && !def->merge_set) &&
++       !has_dedicated_spill_slot(def))
++      return false;
++   rb_tree_foreach (struct ra_spill_interval, child,
++                    &interval->interval.children, interval.node) {
++      if (!subtree_can_defer(child))
++         return false;
++   }
++   return true;
++}
++
++/* Braun & Hack: if all predecessors are visited and a live-through interval
++ * (and its children) is absent from every predecessor's register file, leave
++ * it in its dedicated spill slot (or rematerializable) instead of eagerly
++ * reloading on every incoming edge. insert_src() or a later block reloads on
++ * demand.
++ */
++static void
++defer_spilled_live_ins(struct ra_spill_ctx *ctx, struct ir3_block *block)
++{
++   if (!ctx->track_spilled || block->predecessors_count == 0)
++      return;
++   for (unsigned i = 0; i < block->predecessors_count; i++) {
++      if (!ctx->blocks[block->predecessors[i]->index].visited)
++         return;
++   }
++   rb_tree_foreach_safe (struct ra_spill_interval, it,
++                         &ctx->reg_ctx.intervals, interval.node) {
++      if (it->interval.parent)
++         continue;
++      if (subtree_live_in_any_pred(ctx, it, block))
++         continue;
++      if (!subtree_can_defer(it))
++         continue;
++      ir3_reg_interval_remove_all(&ctx->reg_ctx, &it->interval);
++   }
++}
++
++static void
++mark_interval_already_spilled(struct ra_spill_ctx *ctx,
++                              struct ra_spill_interval *interval,
++                              struct ir3_block *block)
++{
++   struct ir3_register *def = interval->interval.reg;
++   if (!is_live_in_phi(def, block) && !interval->can_rematerialize &&
++       !(def->flags & IR3_REG_SHARED) && has_dedicated_spill_slot(def)) {
++      bool all_spilled = true;
++      for (unsigned i = 0; i < block->predecessors_count; i++) {
++         struct ir3_block *pred = block->predecessors[i];
++         struct ra_spill_block_state *state = &ctx->blocks[pred->index];
++         if (is_live_in_pred(ctx, def, block, i) &&
++             !is_pred_spilled(ctx, state, def)) {
++            all_spilled = false;
++            break;
++         }
++      }
++      if (all_spilled)
++         interval->already_spilled = true;
++   }
++   rb_tree_foreach (struct ra_spill_interval, child,
++                    &interval->interval.children, interval.node) {
++      mark_interval_already_spilled(ctx, child, block);
++   }
++}
++
++static void
++mark_live_in_already_spilled(struct ra_spill_ctx *ctx,
++                             struct ir3_block *block)
++{
++   if (!ctx->track_spilled || block->predecessors_count == 0)
++      return;
++   for (unsigned i = 0; i < block->predecessors_count; i++) {
++      if (!ctx->blocks[block->predecessors[i]->index].visited)
++         return;
++   }
++   rb_tree_foreach (struct ra_spill_interval, it, &ctx->reg_ctx.intervals,
++                    interval.node) {
++      mark_interval_already_spilled(ctx, it, block);
++   }
++}
++
+ static void
+ spill_live_in(struct ra_spill_ctx *ctx, struct ir3_register *def,
+               struct ir3_block *block)
+@@ -1524,6 +1675,11 @@ spill_live_in(struct ra_spill_ctx *ctx, struct ir3_register *def,
+ 
+       struct reg_or_immed *pred_def = read_live_in(ctx, def, block, i);
+       if (pred_def) {
++         if (!is_live_in_phi(def, block) &&
++             def->name < ctx->live->definitions_count &&
++             !ctx->intervals[def->name]->can_rematerialize &&
++             is_pred_spilled(ctx, state, def))
++            continue;
+          spill(ctx, pred_def, get_spill_slot(ctx, def),
+                ir3_before_terminator(pred));
+       }
+@@ -1780,10 +1936,15 @@ spill_single_pred_live_in(struct ra_spill_ctx *ctx,
+       struct ir3_register *reg = ctx->live->definitions[name];
+       struct ra_spill_interval *interval = ctx->intervals[reg->name];
+       struct reg_or_immed *val = read_live_in(ctx, reg, block, 0);
+-      if (val)
++      if (val) {
+          interval->dst = *val;
+-      else
++         struct ra_spill_block_state *pred_state =
++            &ctx->blocks[block->predecessors[0]->index];
++         if (is_pred_spilled(ctx, pred_state, reg))
++            interval->already_spilled = true;
++      } else {
+          ra_spill_ctx_remove(ctx, interval);
++      }
+    }
+ }
+ 
+@@ -1823,9 +1984,12 @@ spill_live_out(struct ra_spill_ctx *ctx, struct ra_spill_interval *interval,
+                struct ir3_block *block)
+ {
+    struct ir3_register *def = interval->interval.reg;
++   bool skip_spill = ctx->track_spilled && interval->already_spilled &&
++                     has_dedicated_spill_slot(def) &&
++                     rb_tree_is_empty(&interval->interval.children);
+ 
+-   if (interval->interval.reg->merge_set ||
+-       !interval->can_rematerialize) {
++   if (!skip_spill &&
++       (interval->interval.reg->merge_set || !interval->can_rematerialize)) {
+       spill(ctx, &interval->dst, get_spill_slot(ctx, def),
+             ir3_before_terminator(block));
+    }
+@@ -1939,6 +2103,11 @@ record_live_out(struct ra_spill_ctx *ctx,
+       *val = interval->dst;
+       _mesa_hash_table_insert(state->remap, interval->interval.reg, val);
+    }
++   if (ctx->track_spilled && state->spilled && interval->already_spilled &&
++       has_dedicated_spill_slot(interval->interval.reg) &&
++       interval->interval.reg->name < ctx->live->definitions_count) {
++      BITSET_SET(state->spilled, interval->interval.reg->name);
++   }
+    rb_tree_foreach (struct ra_spill_interval, child,
+                     &interval->interval.children, interval.node) {
+       record_live_out(ctx, state, child);
+@@ -1950,6 +2119,8 @@ record_live_outs(struct ra_spill_ctx *ctx, struct ir3_block *block)
+ {
+    struct ra_spill_block_state *state = &ctx->blocks[block->index];
+    state->remap = _mesa_pointer_hash_table_create(ctx);
++   if (ctx->track_spilled)
++      state->spilled = BITSET_RZALLOC(ctx, ctx->live->definitions_count);
+ 
+    rb_tree_foreach (struct ra_spill_interval, interval, &ctx->reg_ctx.intervals,
+                     interval.node) {
+@@ -1984,7 +2155,9 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+           block->predecessors[0]->successors[1]) {
+          spill_single_pred_live_in(ctx, block);
+       } else {
++         defer_spilled_live_ins(ctx, block);
+          spill_live_ins(ctx, block);
++         mark_live_in_already_spilled(ctx, block);
+          reload_live_ins(ctx, block);
+          record_pred_live_outs(ctx, block);
+          foreach_instr (instr, &block->instr_list) {
+@@ -2281,6 +2454,7 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
+    spill_ctx_init(ctx, v, *live);
+ 
+    ctx->spilling = true;
++   ctx->track_spilled = nm_ir3_spill_track();
+ 
+    ctx->blocks = rzalloc_array(ctx, struct ra_spill_block_state,
+                                ctx->live->block_count);

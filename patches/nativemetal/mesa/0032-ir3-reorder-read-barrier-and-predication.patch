@@ -1,0 +1,151 @@
+Subject: [PATCH] ir3: remove write barriers on reorderable reads and fix predt/predf predicate scope
+
+Two fixes in ir3_compiler_nir.c:
+1. Stop ACCESS_CAN_REORDER buffer reads (emit_readonly_load_uav ISAM and
+   load_global/load_global_offset LDG/LDG.A) from carrying IR3_BARRIER_BUFFER_R
+   / IR3_BARRIER_BUFFER_W so read-modify-write loops do not serialize reads
+   behind unrelated writes (TB323FU silicon reference: 5.5 -> 27.4 GB/s = 5x).
+   Opt-out: NM_IR3_NO_REORDER_BARRIER=1.
+2. Fix emit_predicated_branch() so predt/predf materialize a private,
+   block-local predicate via cmps.u.ne in ctx->block instead of precoloring a
+   shared or loop-invariant predicate from ctx->predicate_conversions onto
+   REG_P0_X across loop backedges (which caused ir3_ra_validate reaching-def
+   aborts on loop-invariant divergent conditions). Opt-out:
+   NM_IR3_NO_LOCAL_PRED_FIX=1.
+
+References:
+- simonpham-y700-gen5-macos port/patches/nm213/0137-reads-do-not-wait-for-writes.patch
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 549d583..b1c0355 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -23,6 +23,32 @@
+ #include "ir3_context.h"
+ #include "ir3_ra.h"
+ 
++static bool
++nm_ir3_no_reorder_barrier(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_NO_REORDER_BARRIER");
++      val = (env && env[0] && env[0] != '0') ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
++static bool
++nm_ir3_no_local_pred_fix(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      const char *env = getenv("NM_IR3_NO_LOCAL_PRED_FIX");
++      val = (env && env[0] && env[0] != '0') ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ static struct ir3_instruction_rpt
+ rpt_instr(struct ir3_instruction *instr, unsigned nrpt)
+ {
+@@ -2134,8 +2160,15 @@ emit_readonly_load_uav(struct ir3_context *ctx,
+ 
+    ir3_handle_nonuniform(sam, intr);
+ 
+-   sam->barrier_class = IR3_BARRIER_BUFFER_R;
+-   sam->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   /* Only ACCESS_CAN_REORDER reads reach emit_readonly_load_uav(): nothing in
++    * the shader modifies what they return, so they must not serialize behind
++    * buffer writes (simonpham 0137-reads-do-not-wait-for-writes).
++    */
++   assert(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER);
++   if (nm_ir3_no_reorder_barrier()) {
++      sam->barrier_class = IR3_BARRIER_BUFFER_R;
++      sam->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   }
+ 
+    ir3_split_dest(b, dst, sam, 0, num_components);
+ 
+@@ -3063,6 +3096,16 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    case nir_intrinsic_load_global:
+    case nir_intrinsic_load_global_offset:
+       ctx->funcs->emit_intrinsic_load_global(ctx, intr, dst);
++      if ((nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
++          !nm_ir3_no_reorder_barrier()) {
++         struct ir3_instruction *load = dst[0];
++         if (load && load->opc == OPC_META_SPLIT)
++            load = ssa(load->srcs[0]);
++         if (load && (load->opc == OPC_LDG || load->opc == OPC_LDG_A)) {
++            load->barrier_class = 0;
++            load->barrier_conflict = 0;
++         }
++      }
+       break;
+ 
+    case nir_intrinsic_load_ubo:
+@@ -4915,6 +4958,25 @@ nif_can_be_predicated(nir_if *nif)
+  * final prede instruction. Note that we don't insert prede right away to allow
+  * opt_jump to optimize the jump in the false block.
+  */
++static struct ir3_instruction *
++get_branch_condition_gpr(struct ir3_context *ctx, nir_src *src, unsigned comp,
++                         bool *inv)
++{
++   if (nir_def_is_alu(src->ssa)) {
++      nir_alu_instr *nir_cond = nir_def_as_alu(src->ssa);
++
++      if (nir_cond->op == nir_op_inot) {
++         struct ir3_instruction *inv_cond = get_branch_condition_gpr(
++            ctx, &nir_cond->src[0].src, nir_cond->src[0].swizzle[comp], inv);
++         *inv = !*inv;
++         return inv_cond;
++      }
++   }
++
++   *inv = false;
++   return ir3_get_src(ctx, src)[comp];
++}
++
+ static struct ir3_instruction *
+ emit_predicated_branch(struct ir3_context *ctx, nir_if *nif)
+ {
+@@ -4929,8 +4991,30 @@ emit_predicated_branch(struct ir3_context *ctx, nir_if *nif)
+           list_is_empty(&else_block->instr_list));
+ 
+    bool inv;
+-   struct ir3_instruction *condition =
+-      get_branch_condition(ctx, &nif->condition, 0, &inv);
++   struct ir3_instruction *condition;
++   if (nm_ir3_no_local_pred_fix()) {
++      condition = get_branch_condition(ctx, &nif->condition, 0, &inv);
++   } else {
++      /* Emit a private, block-local predicate in ctx->block using cmps.u.ne
++       * (not cached in ctx->predicate_conversions and not hoisted by
++       * ir3_opt_predicates) so precoloring predt/predf to REG_P0_X never
++       * forces a loop-invariant or cross-block predicate def onto p0.x across
++       * loop backedges (preventing ir3_ra_validate reaching-def failures).
++       */
++      struct ir3_instruction *gpr_cond =
++         get_branch_condition_gpr(ctx, &nif->condition, 0, &inv);
++      struct ir3_instruction *zero = create_immed_typed_shared(
++         &ctx->build, 0, is_half(gpr_cond) ? TYPE_U16 : TYPE_U32,
++         gpr_cond->dsts[0]->flags & IR3_REG_SHARED);
++      condition = ir3_CMPS_U(&ctx->build, gpr_cond, 0, zero, 0);
++      condition->cat2.condition = IR3_COND_NE;
++      condition->dsts[0]->flags |= IR3_REG_PREDICATE;
++      if (condition->dsts[0]->flags & IR3_REG_SHARED) {
++         condition->dsts[0]->flags &= ~IR3_REG_SHARED;
++         if (ctx->compiler->info->props.has_scalar_predicates)
++            condition->dsts[0]->flags |= IR3_REG_UNIFORM;
++      }
++   }
+    struct ir3_builder then_build = ir3_builder_at(ir3_after_block(then_block));
+    struct ir3_instruction *pred, *pred_inv;
+ 
